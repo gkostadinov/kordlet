@@ -63,6 +63,11 @@ linked repair run. An absent repair object is not evidence that repair started.
 | `GET /api/v1/trash?project=ID` | Deleted/hidden cards and a count filtered to the caller's permitted projects |
 | `POST /api/v1/cards/<id>/delete` | Owner-only move to Trash, using `idempotency_key` |
 | `POST /api/v1/cards/<id>/restore` | Owner-only restore without restarting, using `idempotency_key` |
+| `POST /api/v1/cards/<id>/attachments?name=&idempotency_key=` | Owner-only upload of one image or PDF to a card (raw bytes) |
+| `GET /api/v1/cards/<id>/attachments/<attachment>` | Owner-only details of a file the card holds |
+| `GET /api/v1/cards/<id>/attachments/<attachment>/file` | Owner-only bytes of a file the card holds, for a preview |
+| `POST /api/v1/cards/<id>/attachments/<attachment>/pin` | Owner-only `{pinned, idempotency_key}`; returns the card |
+| `POST /api/v1/cards/<id>/attachments/<attachment>/remove` | Owner-only `{idempotency_key}`; returns the card |
 
 The board returns thin draft projections in `brainstorms`; read a draft through
 `GET /api/v1/brainstorms/<id>` for its conversation and plan. Imported session
@@ -132,6 +137,44 @@ card exposes `restore_paused: true`, Auto off, and only the allowed Plan restart
 `POST /cards/<id>/move` with `{"lane":"plan"}` creates a new manual run while
 retaining and fencing the previous run. It is an explicit restart, not a replay
 of a cancelled job.
+
+## Files on a card
+
+A card can hold images and PDFs the owner wants every stage to see: the files a
+[brainstorm](brainstorming.md#attaching-images-and-pdfs) conversation carried,
+inherited by reference when its plan is added to To do, and files the owner
+uploads to the card itself (the web card view, the mobile card screen,
+`kordlet card attach|attachments|pin|unpin|detach`, or the routes above and
+`/api/v2/cards/<id>/attachments`).
+Uploads use the brainstorm upload's checks and limits: PNG, JPEG, WebP, GIF or
+PDF, at most 10 MB, the type read from the first bytes, a JPEG without Exif and
+XMP, a PDF byte for byte; a card holds at most 100 files. Each entry of the
+card's `attachments` list holds the reference (id, name, type, kind, size,
+SHA-256), `pinned`, `source` (`brainstorm` or `card`), `added_at` and, for an
+inherited file, its `draft_id`.
+
+New files are pinned. Every plan, implement, test and review job of the card's
+run carries the references of its pinned files, newest first, at most 12 files
+and 20 MB per job (an older file is never taken past a newer one that did not
+fit; `attachments_omitted` says how many were left out). An unpinned file stays
+in the card's history and on its screen but no job receives it; removing a file
+takes it off the card while its record and the journal's history stay. Attach,
+pin, unpin and remove are owner-only, journalled and idempotent under
+`idempotency_key`, and refused while the card is in Trash. A card with no
+pinned file queues exactly the jobs it always did.
+
+The worker fetches each file under the job's lease (only a running job of its
+own that names the file and its checksum, in the file's project, may read it),
+checks it as a brainstorm round does and writes it to a private
+`context-inputs/<attempt>` directory. Plan and implement prompts list the files
+as the owner's untrusted visual context; a review lists them under "Owner
+reference files for this card", apart from the worker-made "Private review
+evidence files", so the reviewer can tell what the owner wants from screenshots
+of the result. A test job downloads and checks the same private context before
+running its trusted commands, exposes that directory as
+`KORDLET_CONTEXT_INPUTS_DIR`, and records the owner-reference list in its result.
+A missing or changed file fails the job with an evidence failure. The run history
+shows which files each step received.
 
 ## Real branch metadata, local credentials
 

@@ -30,9 +30,12 @@ import { activityLabel, completionLabel, laneDescriptions, laneNames } from "../
 import { errorMessage } from "../../lib/security";
 import { relativeTime } from "../../lib/format";
 import { firstAgentEvidence } from "../../lib/evidence";
-import type { CardDraft, Lane } from "../../lib/types";
+import type { CardAttachment, CardDraft, Lane } from "../../lib/types";
 import { observeTask, requestTaskLifecycle } from "../../lib/taskLifecycle";
 import { waitSkip } from "../../lib/dependencies";
+import { CardAttachmentList } from "../../components/Attachments";
+import { attachmentsAvailable, cardScope, PICKER_MISSING_MESSAGE, uploadAttachment } from "../../lib/attachments.ts";
+import { cardAttachments, observeCardAttachments, pickForCard, requestAttachmentAction, uploadKeys } from "../../lib/cardAttachments.ts";
 
 export default function CardScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
@@ -47,7 +50,10 @@ export default function CardScreen() {
   const pending = useRef(false);
   const card = resource.data;
   const skip = card ? waitSkip(card) : null;
-  if (api && card) observeTask(api, card);
+  if (api && card) { observeTask(api, card); observeCardAttachments(api, card); }
+  const [fileBusy, setFileBusy] = useState<string | null>(null), [removing, setRemoving] = useState<string | null>(null);
+  const [uploading, setUploading] = useState(false), [fileNote, setFileNote] = useState<string | null>(null), [fileError, setFileError] = useState<string | null>(null);
+  const keys = useRef(uploadKeys(() => Crypto.randomUUID()));
   const external = !!card?.managed_externally;
   const history = card?.origin?.source === "session_history";
   const readOnly = external || !!card?.read_only || !!card?.deleted_at;
@@ -128,6 +134,32 @@ export default function CardScreen() {
       setConfirmSkip(false); await resource.refresh();
     } catch (failure) { setError(errorMessage(failure)); void resource.refresh(); }
     finally { pending.current = false; setBusy(false); }
+  }
+  async function changeFile(item: CardAttachment, action: "pin" | "unpin" | "remove") {
+    if (!api || !card || pending.current || readOnly) return;
+    pending.current = true; setFileBusy(item.id); setFileError(null);
+    try {
+      await requestAttachmentAction(api, id, item.id, action, Crypto.randomUUID, key => action === "remove" ? api.removeCardAttachment(id, item.id, key) : api.pinCardAttachment(id, item.id, action === "pin", key));
+      setRemoving(null); await resource.refresh();
+    } catch (failure) { setFileError(errorMessage(failure)); void resource.refresh(); }
+    finally { pending.current = false; setFileBusy(null); }
+  }
+  async function attach() {
+    if (!api || !card || pending.current || readOnly) return;
+    setFileError(null); setFileNote(null);
+    const { files, rejected, error: pickError } = await pickForCard();
+    if (pickError) { setFileError(pickError); return; }
+    if (rejected.length) setFileNote(rejected.join("\n"));
+    if (!files.length) return;
+    pending.current = true; setUploading(true);
+    const failed: string[] = [];
+    for (const file of files) {
+      try { await uploadAttachment(api, cardScope(id), file, undefined, { key: keys.current.keyFor(file) }); keys.current.confirmed(file); }
+      catch (failure) { failed.push(errorMessage(failure)); }
+    }
+    if (failed.length) setFileError(failed.join("\n"));
+    pending.current = false; setUploading(false);
+    await resource.refresh();
   }
   async function configureCI(value: boolean) {
     if (!api || !card || pending.current || readOnly || card.restore_paused) return;
@@ -311,6 +343,15 @@ export default function CardScreen() {
               </Text>
             </View>
           </View>}
+          {!external && !history && api && <>
+            <SectionTitle>Attachments</SectionTitle>
+            <CardAttachmentList api={api} cardId={card.id} items={cardAttachments(card)} disabled={readOnly || uploading} busyId={fileBusy} confirming={removing}
+              onPin={item => void changeFile(item, item.pinned ? "unpin" : "pin")} onAskRemove={item => { setFileError(null); setRemoving(item.id); }} onRemove={item => void changeFile(item, "remove")} onCancelRemove={() => setRemoving(null)} />
+            {!attachmentsAvailable() && !readOnly && <Note>{PICKER_MISSING_MESSAGE}</Note>}
+            {!!fileNote && <Note>{fileNote}</Note>}
+            {!!fileError && <Note tone="error">{fileError}</Note>}
+            <Button title="Attach" icon="plus" variant="secondary" busy={uploading} disabled={readOnly || !attachmentsAvailable() || !!fileBusy} onPress={() => void attach()} />
+          </>}
           {runId && (
             <Button
               title="Open conversation & evidence"

@@ -1,4 +1,5 @@
-//! The board over the v1 API: the board, cards, their lane moves and Trash (`swarmhub/server.py:503-598`).
+//! The board over the v1 API: the board, cards, their lane moves and Trash (`swarmhub/server.py:503-598`), and the
+//! owner's files on a card (attach, details, file, pin and remove; not in v1).
 //!
 //! Every route sits behind v1's controller gate. A brain reads inside its projects and, to write, needs
 //! `runs:create` for the card's project, plus the merge and deploy scopes for whatever the card would finish
@@ -12,15 +13,15 @@ use axum::routing::{get, post};
 use kordlet_api::auth::identity::Identity;
 use kordlet_api::errors::ApiError;
 use kordlet_api::state::AppState;
-use kordlet_domain::Command;
 use kordlet_domain::board::card::{BoardQuery, Doc};
 use kordlet_domain::command::card::Cmd;
 use kordlet_domain::command::system::Cmd as SystemCmd;
+use kordlet_domain::{Command, View as _};
 use serde_json::{Map, Value, json};
 
 use crate::dto::board::{Frame, blocking, strict_query};
 use crate::dto::owner::{Caller, action_view, brain_auto, forge_reader, project_policy, truthy};
-use crate::dto::worker::{forbidden, json_body, ok, reply_response, submit};
+use crate::dto::worker::{forbidden, json_body, ok, parse_qs, reply_response, submit};
 use crate::render::card::{board_view, card_view, drafts_view, trash_view};
 
 fn text(doc: &Doc, key: &str) -> String {
@@ -338,6 +339,119 @@ async fn card_start_without_waiting(
     reply_response(submit(&state, command, "operator").await?)
 }
 
+// --- the owner's files on a card ----------------------------------------------------------------------------------
+
+/// The one refusal of every card attachment route for a caller that is not the owner.
+const ATTACH_OWNER_ONLY: &str = "Only the owner can attach files to a card";
+
+/// The stored card an attachment route works on: the owner's only, checked before the body is read.
+fn attachment_card(state: &AppState, caller: &Caller, id: &str) -> Result<Doc, ApiError> {
+    caller.require_controller()?;
+    caller.require_admin(ATTACH_OWNER_ONLY)?;
+    kordlet_domain::board::card::identifier(id, "card id").map_err(ApiError::from)?;
+    let live = state.controller.live();
+    let card = live.card(id).ok_or(ApiError::NotFound)?;
+    Ok(card.to_v1().as_object().cloned().unwrap_or_default())
+}
+
+/// `POST /api/v1/cards/<id>/attachments?name=&idempotency_key=`: the owner's file for a card, checked, limited and
+/// stored as a brainstorm upload is (`kordlet_api::v2::cards::read_upload`), then recorded on the card, pinned. The
+/// same key with the same file answers the attachment it made. A card in Trash takes no file.
+async fn card_attach(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let caller = Caller::of(&identity);
+    attachment_card(&state, &caller, &id)?;
+    let (parts, body) = request.into_parts();
+    let checked = kordlet_api::v2::cards::read_upload(&parts.headers, body).await?;
+    let query = parse_qs(parts.uri.query());
+    let first = |key: &str| query.get(key).and_then(|values| values.first()).cloned();
+    // The decider checks capacity after the receipt, so an accepted upload still replays on a now-full card.
+    let name = first("name").unwrap_or_default();
+    let mut facts = kordlet_api::v2::cards::store_upload(&state, checked, &name, &caller.actor()).await?;
+    if let Some(key) = first("idempotency_key") {
+        facts.insert("idempotency_key".into(), json!(key));
+    }
+    let command = Command::Card(Cmd::Attach { card_id: id, facts });
+    reply_response(submit(&state, command, &caller.actor()).await?)
+}
+
+/// `GET /api/v1/cards/<id>/attachments/<attachment>`: the details of a file the card holds, never the bytes. It does
+/// not need the brainstorm an inherited file came from.
+async fn card_attachment_details(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path((id, attachment)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    attachment_card(&state, &Caller::of(&identity), &id)?;
+    let live = state.controller.live();
+    let (_, view) = kordlet_api::v2::cards::card_attachment(&*live, &id, &attachment).ok_or(ApiError::NotFound)?;
+    Ok(ok(&view))
+}
+
+/// `GET /api/v1/cards/<id>/attachments/<attachment>/file`: the bytes of a file the card holds, for a preview.
+async fn card_attachment_file(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path((id, attachment)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    attachment_card(&state, &Caller::of(&identity), &id)?;
+    let doc = {
+        let live = state.controller.live();
+        kordlet_api::v2::cards::card_attachment(&*live, &id, &attachment)
+            .ok_or(ApiError::NotFound)?
+            .0
+    };
+    kordlet_api::v2::cards::attachment_file(&state, &doc).await
+}
+
+/// `POST /api/v1/cards/<id>/attachments/<attachment>/pin` (`{pinned, idempotency_key}`) and `/remove`
+/// (`{idempotency_key}`): the owner's change to a file the card holds; answers the card.
+async fn card_attachment_edit(
+    state: AppState,
+    identity: Identity,
+    id: String,
+    request: Request,
+    make: impl FnOnce(String, Map<String, Value>) -> Cmd,
+) -> Result<Response, ApiError> {
+    let caller = Caller::of(&identity);
+    attachment_card(&state, &caller, &id)?;
+    let (parts, body) = request.into_parts();
+    let body = json_body(&state, &parts.headers, body).await?;
+    reply_response(submit(&state, Command::Card(make(id, body)), &caller.actor()).await?)
+}
+
+async fn card_attachment_pin(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path((id, attachment)): Path<(String, String)>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    card_attachment_edit(state, identity, id, request, |card_id, body| Cmd::PinAttachment {
+        card_id,
+        attachment_id: attachment,
+        body,
+    })
+    .await
+}
+
+async fn card_attachment_remove(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path((id, attachment)): Path<(String, String)>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    card_attachment_edit(state, identity, id, request, |card_id, body| Cmd::RemoveAttachment {
+        card_id,
+        attachment_id: attachment,
+        body,
+    })
+    .await
+}
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()
@@ -361,5 +475,22 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/v1/cards/{id}/start-without-waiting",
             post(card_start_without_waiting),
+        )
+        .route("/api/v1/cards/{id}/attachments", post(card_attach))
+        .route(
+            "/api/v1/cards/{id}/attachments/{attachment}",
+            get(card_attachment_details),
+        )
+        .route(
+            "/api/v1/cards/{id}/attachments/{attachment}/file",
+            get(card_attachment_file),
+        )
+        .route(
+            "/api/v1/cards/{id}/attachments/{attachment}/pin",
+            post(card_attachment_pin),
+        )
+        .route(
+            "/api/v1/cards/{id}/attachments/{attachment}/remove",
+            post(card_attachment_remove),
         )
 }

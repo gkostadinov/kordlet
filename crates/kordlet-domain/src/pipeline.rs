@@ -877,6 +877,16 @@ pub fn job(
     if stage == "implement" && run.truthy("ci_repair") {
         doc.insert("ci_source_repair_required".into(), Value::Bool(true));
     }
+    // The owner's pinned files of the run's card, newest first and bound to their checksums; a card without any
+    // leaves the step exactly as it was.
+    if crate::brainstorm::CARD_ATTACHMENT_STAGES.contains(&stage)
+        && let Some(card) = Some(run.str("card_id"))
+            .filter(|id| !id.is_empty())
+            .and_then(|id| ctx.view.card(id))
+            .and_then(|card| card.to_v1().as_object().cloned())
+    {
+        crate::brainstorm::put_job_attachments(&mut doc, crate::brainstorm::card_job_attachments(&card));
+    }
     let mut row = Row::new(step::KIND, doc);
     row.put(out);
     event(
@@ -4493,5 +4503,120 @@ mod tests {
         assert_eq!(record["checked_head"], A40);
         assert_eq!(record["overlaps"][0]["card_id"], "card-old");
         assert_eq!(steps, ["plan", "implement"], "a started plan goes on");
+    }
+
+    // --- the owner's pinned files of a card ----------------------------------------------------------------------
+
+    fn card_entry(n: usize, size: u64, pinned: bool) -> Value {
+        json!({"id": format!("attachment-{n:032x}"), "name": format!("f{n}.png"), "type": "image/png",
+            "kind": "image", "size": size, "sha256": "ab".repeat(32), "pinned": pinned,
+            "source": if n.is_multiple_of(2) { "brainstorm" } else { "card" }, "added_at": "2026-12-15T00:00:00Z"})
+    }
+
+    /// A card holding `entries` (oldest first) and a run of it.
+    fn card_run(world: &mut World, entries: Option<Vec<Value>>) -> Run {
+        let mut card = json!({"id": "card-1", "project": "demo", "title": "T", "lane": "plan", "run_id": "run-1"});
+        if let Some(entries) = entries {
+            card["attachments"] = Value::Array(entries);
+        }
+        world.apply(&[crate::view::fields_set(
+            crate::entities::card::KIND,
+            "card-1",
+            card.as_object().cloned().unwrap(),
+            vec![],
+        )]);
+        Run::from_v1(&json!({"id": "run-1", "project": "demo", "cycle": 0, "card_id": "card-1"})).unwrap()
+    }
+
+    fn carried(step: &Step) -> (Vec<String>, Value) {
+        let doc = step.to_v1();
+        let ids = doc["attachments"]
+            .as_array()
+            .map(|list| list.iter().map(|a| a["id"].as_str().unwrap().to_string()).collect())
+            .unwrap_or_default();
+        (ids, doc.get("attachments_omitted").cloned().unwrap_or(Value::Null))
+    }
+
+    #[test]
+    fn a_card_s_plan_implement_test_and_review_jobs_receive_its_pinned_files_newest_first() {
+        let mut world = World::new();
+        // Sixteen files, oldest first; the newest one and #3 are unpinned. The jobs get the newest twelve pinned
+        // ones and say how many pinned ones did not fit; an unpinned file is never sent nor counted.
+        let entries: Vec<Value> = (0..16).map(|n| card_entry(n, 1000, n != 15 && n != 3)).collect();
+        let run = card_run(&mut world, Some(entries));
+        let expected: Vec<String> = [14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 2]
+            .iter()
+            .map(|n| format!("attachment-{n:032x}"))
+            .collect();
+        for stage in ["plan", "implement", "test", "review"] {
+            let (step, _) = queue_step(&mut world.ctx(), &run, stage, "p", StepOptions::default()).unwrap();
+            let (ids, omitted) = carried(&step);
+            assert_eq!(ids, expected, "{stage}");
+            assert_eq!(omitted, json!(2), "{stage}");
+            let first = &step.to_v1()["attachments"][0];
+            assert_eq!(first["sha256"], json!("ab".repeat(32)));
+            assert_eq!(first["source"], "brainstorm");
+            assert_eq!(first["card_id"], "card-1");
+            assert!(
+                first.get("pinned").is_none() && first.get("added_at").is_none(),
+                "{first}"
+            );
+        }
+        // Other stages of the run receive nothing.
+        for stage in ["merge", "deploy"] {
+            if let Ok((step, _)) = queue_step(&mut world.ctx(), &run, stage, "p", StepOptions::default()) {
+                assert_eq!(carried(&step), (Vec::new(), Value::Null), "{stage}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_s_job_receives_at_most_twenty_megabytes_and_skips_no_newer_file_for_an_older_one() {
+        let mut world = World::new();
+        let mb = 1024 * 1024;
+        // Oldest first: 2 MB, 1 MB, 3 MB, 9 MB, 9 MB. The two 9 MB files fit (18 MB) and the 3 MB file does not; the
+        // 1 MB file would, but no older file is taken past one that did not fit: two sent, three omitted.
+        let entries = vec![
+            card_entry(0, 2 * mb, true),
+            card_entry(1, mb, true),
+            card_entry(2, 3 * mb, true),
+            card_entry(3, 9 * mb, true),
+            card_entry(4, 9 * mb, true),
+        ];
+        let run = card_run(&mut world, Some(entries));
+        let (step, _) = queue_step(&mut world.ctx(), &run, "implement", "p", StepOptions::default()).unwrap();
+        let (ids, omitted) = carried(&step);
+        assert_eq!(
+            ids,
+            [format!("attachment-{:032x}", 4), format!("attachment-{:032x}", 3)]
+        );
+        assert_eq!(omitted, json!(3));
+        let total: u64 = step.to_v1()["attachments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["size"].as_u64().unwrap())
+            .sum();
+        assert!(total <= crate::brainstorm::MAX_JOB_ATTACHMENT_BYTES);
+    }
+
+    #[test]
+    fn a_card_without_pinned_files_queues_exactly_the_job_it_always_did() {
+        let queued = |entries: Option<Vec<Value>>, stage: &str| {
+            let mut world = World::new();
+            let run = card_run(&mut world, entries);
+            let (step, events) = queue_step(&mut world.ctx(), &run, stage, "p", StepOptions::default()).unwrap();
+            (step.to_v1(), events)
+        };
+        for stage in ["plan", "implement", "test", "review"] {
+            let (none, none_events) = queued(None, stage);
+            let (unpinned, unpinned_events) =
+                queued(Some(vec![card_entry(1, 10, false), card_entry(2, 10, false)]), stage);
+            let (empty, _) = queued(Some(Vec::new()), stage);
+            assert_eq!(none, unpinned, "{stage}");
+            assert_eq!(none, empty, "{stage}");
+            assert_eq!(none_events, unpinned_events, "{stage}");
+            assert!(none.get("attachments").is_none() && none.get("attachments_omitted").is_none());
+        }
     }
 }

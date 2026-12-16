@@ -74,6 +74,143 @@ fn put<T: V1Entity>(journal: &Journal, entity: &T) -> Result<(), String> {
         .map_err(|e| format!("cannot store {id}: {e}"))
 }
 
+/// A made-up picture for the demo's attachments: a `w`×`h` PNG of horizontal bands in two colours, like a table.
+fn demo_png(w: u32, h: u32, a: [u8; 3], b: [u8; 3]) -> Vec<u8> {
+    use std::io::Write as _;
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+    let chunk = |out: &mut Vec<u8>, kind: &[u8], data: &[u8]| {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend_from_slice(data);
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&crc32(&body).to_be_bytes());
+    };
+    let mut raw = Vec::with_capacity(((w * 3 + 1) * h) as usize);
+    for y in 0..h {
+        raw.push(0);
+        let band = if (y / 16) % 2 == 0 { a } else { b };
+        for x in 0..w {
+            let shade = (x * 40 / w.max(1)) as u8;
+            raw.extend(band.iter().map(|c| c.saturating_sub(shade)));
+        }
+    }
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    let _ = z.write_all(&raw);
+    let idat = z.finish().unwrap_or_default();
+    let mut header = Vec::new();
+    header.extend_from_slice(&w.to_be_bytes());
+    header.extend_from_slice(&h.to_be_bytes());
+    header.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(&mut out, b"IHDR", &header);
+    chunk(&mut out, b"IDAT", &idat);
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+/// The CSV card's made-up owner files (`CARD-ATTACH-01`), in the content store and the journal: two inherited from the
+/// brainstorm that planned the card and two uploaded to the card, one of each unpinned since. Returns the card's
+/// `attachments` list and what its plan and implement steps received when they were queued.
+fn seed_attachments(journal: &Journal, added_at: &str) -> Result<(Value, Value, Value), String> {
+    let pdf = b"%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n".to_vec();
+    let files = [
+        (
+            "attachment-0000000000000000000000000000c501",
+            "invoice-mockup.png",
+            demo_png(360, 220, [70, 110, 190], [225, 232, 245]),
+            "brainstorm",
+            true,
+        ),
+        (
+            "attachment-0000000000000000000000000000c502",
+            "csv-columns.pdf",
+            pdf,
+            "brainstorm",
+            false,
+        ),
+        (
+            "attachment-0000000000000000000000000000c503",
+            "column-order.png",
+            demo_png(360, 220, [60, 150, 110], [230, 244, 236]),
+            "card",
+            true,
+        ),
+        (
+            "attachment-0000000000000000000000000000c504",
+            "old-export.png",
+            demo_png(360, 220, [190, 120, 60], [248, 236, 224]),
+            "card",
+            false,
+        ),
+    ];
+    let mut entries = Vec::new();
+    let mut refs = Vec::new();
+    for (id, name, bytes, source, pinned) in files {
+        let digest = journal
+            .cas()
+            .put(&bytes)
+            .map_err(|e| format!("cannot store {name}: {e}"))?;
+        let (mime, kind) = if name.ends_with(".pdf") {
+            ("application/pdf", "pdf")
+        } else {
+            ("image/png", "image")
+        };
+        let reference = json!({"id": id, "name": name, "type": mime, "kind": kind, "size": bytes.len(),
+            "sha256": digest.hex()});
+        let mut record = reference.clone();
+        record["project"] = json!("billing-api");
+        record["uploaded_by"] = json!("operator");
+        record["created_at"] = json!(added_at);
+        if source == "brainstorm" {
+            record["draft_id"] = json!("brainstorm-csv");
+        } else {
+            record["card_id"] = json!("card-csv");
+        }
+        let doc = kordlet_types::EntityDoc {
+            kind: kordlet_domain::brainstorm::ATTACHMENT_KIND,
+            id: id.to_string(),
+            rev: 1,
+            status: None,
+            doc: record,
+        };
+        journal
+            .writer()
+            .submit(move |tx| tx.put_entity(&doc))
+            .wait()
+            .map_err(|e| format!("cannot store {id}: {e}"))?;
+        let mut entry = reference.clone();
+        entry["pinned"] = json!(pinned);
+        entry["source"] = json!(source);
+        entry["added_at"] = json!(added_at);
+        if source == "brainstorm" {
+            entry["draft_id"] = json!("brainstorm-csv");
+        }
+        entries.push(entry);
+        let mut carried = reference;
+        carried["source"] = json!(source);
+        carried["card_id"] = json!("card-csv");
+        refs.push(carried);
+    }
+    // The plan ran before the owner's uploads, with both inherited files pinned; the implementation after the PDF was
+    // unpinned and the column order uploaded. Newest first.
+    let plan = json!([refs[1], refs[0]]);
+    let implement = json!([refs[2], refs[0]]);
+    Ok((Value::Array(entries), plan, implement))
+}
+
 /// A fresh random token for the demo's one worker.
 fn random_token() -> Result<String, String> {
     let mut bytes = [0u8; 24];
@@ -332,19 +469,18 @@ async fn run(args: Args) -> Result<(), String> {
         put(&journal, &worker)?;
     }
 
+    let (csv_files, csv_plan_files, csv_implement_files) = seed_attachments(&journal, &iso(40 * 60))?;
     for seed in SEEDS {
         let run_id = seed.run_status.map(|_| format!("run-{}", &seed.id[5..]));
         let created = seed.age_min * 60;
-        put(
-            &journal,
-            &Card::from_v1(
-                &json!({"id": seed.id, "project": seed.project, "title": seed.title, "lane": seed.lane,
-                "run_id": run_id, "revision": 1, "run_history": [], "description": seed.title,
-                "completion_action": "verify", "target_branch": "main",
-                "created_at": iso(created), "updated_at": iso(created / 4)}),
-            )
-            .map_err(|e| e.to_string())?,
-        )?;
+        let mut card = json!({"id": seed.id, "project": seed.project, "title": seed.title, "lane": seed.lane,
+            "run_id": run_id, "revision": 1, "run_history": [], "description": seed.title,
+            "completion_action": "verify", "target_branch": "main",
+            "created_at": iso(created), "updated_at": iso(created / 4)});
+        if seed.id == "card-csv" {
+            card["attachments"] = csv_files.clone();
+        }
+        put(&journal, &Card::from_v1(&card).map_err(|e| e.to_string())?)?;
         let (Some(run_id), Some(status)) = (run_id, seed.run_status) else {
             continue;
         };
@@ -376,6 +512,11 @@ async fn run(args: Args) -> Result<(), String> {
             if *step_status == "failed" {
                 step["attempt"] = json!(2);
                 step["result"] = json!({"ok": false, "summary": seed.summary});
+            }
+            match (seed.id, *stage) {
+                ("card-csv", "plan") => step["attachments"] = csv_plan_files.clone(),
+                ("card-csv", "implement") => step["attachments"] = csv_implement_files.clone(),
+                _ => {}
             }
             put(&journal, &Step::from_v1(&step).map_err(|e| e.to_string())?)?;
         }

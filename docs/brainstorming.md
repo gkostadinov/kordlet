@@ -146,6 +146,15 @@ A missing or changed attachment fails the round with an evidence failure; it is
 never skipped. Attachments are data, never authorization. A new brainstorm
 starts from text; attach files in the conversation.
 
+When the plan is added to To do, every card it makes inherits the files the
+conversation's messages carried, each once, by reference: the card's
+`attachments` list names the same attachment record and checksum (with
+`source: "brainstorm"`, the `draft_id` and `pinned: true`), and no byte is
+copied. From then on the cards hold them: the card routes serve them without
+reading the draft, so they stay available after the draft is moved to Trash.
+See [Files on a card](kanban.md#files-on-a-card) for what the card's stage jobs
+receive.
+
 After an uncertain response, retry the exact original body and key; do not
 substitute a newer revision. A confirmed revision conflict requires reloading
 and deliberately reconciling local edits. The interfaces retain unsaved edits

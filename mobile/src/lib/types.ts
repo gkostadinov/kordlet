@@ -101,6 +101,9 @@ export interface Run {
   followup_actions?: FollowupActions;
 }
 export interface Job {
+  /** Pinned card attachments this step received; absent when it received none. */
+  attachments?: StepAttachment[];
+  attachments_omitted?: number;
   retry?: RetryInfo;
   id: string;
   stage: string;
@@ -146,8 +149,15 @@ export interface HarnessSession {
 export interface MessageAttachment { id: string; name: string; type: string; kind: "image" | "pdf"; size: number; sha256: string }
 /** The controller's receipt for one uploaded attachment. */
 export interface AttachmentReceipt extends MessageAttachment {
-  draft_id: string; project: string; pdf_metadata_kept?: boolean; note?: string; created_at?: string;
+  /** A brainstorm upload names its draft, a card upload its card. */
+  draft_id?: string; card_id?: string; project: string; pdf_metadata_kept?: boolean; note?: string; created_at?: string;
 }
+/** One file on a card: inherited from its brainstorm on commit, or attached on the card. Pinned files go to the agents. */
+export interface CardAttachment extends MessageAttachment {
+  pinned: boolean; source: "brainstorm" | "card"; added_at?: string; draft_id?: string;
+}
+/** A file a run step received, as the step records it (newest first, bounded). */
+export interface StepAttachment extends MessageAttachment { source?: "brainstorm" | "card"; card_id?: string }
 export interface Message {
   attachments?: MessageAttachment[];
   answers?: Record<string, string | string[]>;
@@ -271,6 +281,7 @@ export type Lane =
   | "review"
   | "done";
 export interface BoardCard {
+  attachments?: CardAttachment[];
   ci_recovery?: CIRecoveryInfo;
   ci_autofix?: boolean;
   deleted_at?: string | null;

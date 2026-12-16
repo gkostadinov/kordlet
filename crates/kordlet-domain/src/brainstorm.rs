@@ -1345,7 +1345,7 @@ pub fn attachment_view(doc: &Value) -> Value {
         Value::Object(map) => map,
         _ => Map::new(),
     };
-    for key in ["draft_id", "project", "uploaded_by", "created_at"] {
+    for key in ["draft_id", "card_id", "project", "uploaded_by", "created_at"] {
         if let Some(value) = doc.get(key) {
             out.insert(key.to_string(), value.clone());
         }
@@ -1377,6 +1377,22 @@ pub fn attach(ctx: &mut Ctx<'_>, draft_id: &str, facts: &Doc) -> Result<Decision
     if s(&draft, "status") == "committed" {
         return Err(Rejection::Conflict("Committed brainstorms are immutable".into()));
     }
+    let (id, doc) = new_attachment(ctx, facts, ("draft_id", draft_id), s(&draft, "project"))?;
+    let view = attachment_view(&Value::Object(doc.clone()));
+    let mut decision = Decision::events(vec![fields_set(ATTACHMENT_KIND, &id, doc, vec![])]);
+    decision.reply = Reply::V1(view);
+    Ok(decision)
+}
+
+/// The record of a newly uploaded file (a draft's or a card's, named by `owner`: `("draft_id", id)` or
+/// `("card_id", id)`), from the facts the facade gives, which this checks again: the same name, type, size and
+/// checksum rules for every upload. Returns the new attachment id and its document.
+pub(crate) fn new_attachment(
+    ctx: &mut Ctx<'_>,
+    facts: &Doc,
+    owner: (&str, &str),
+    project: &str,
+) -> Result<(String, Doc), Rejection> {
     let name = s(facts, "name");
     if name.is_empty() || name.chars().count() > file::MAX_NAME_CHARS {
         return bad("Invalid attachment name");
@@ -1397,8 +1413,8 @@ pub fn attach(ctx: &mut Ctx<'_>, draft_id: &str, facts: &Doc) -> Result<Decision
     let mut doc = Doc::new();
     for (key, value) in [
         ("id", json!(id)),
-        ("draft_id", json!(draft_id)),
-        ("project", json!(s(&draft, "project"))),
+        (owner.0, json!(owner.1)),
+        ("project", json!(project)),
         ("sha256", json!(sha)),
         ("type", json!(kind.mime())),
         ("kind", json!(kind.label())),
@@ -1409,10 +1425,7 @@ pub fn attach(ctx: &mut Ctx<'_>, draft_id: &str, facts: &Doc) -> Result<Decision
     ] {
         doc.insert(key.to_string(), value);
     }
-    let view = attachment_view(&Value::Object(doc.clone()));
-    let mut decision = Decision::events(vec![fields_set(ATTACHMENT_KIND, &id, doc, vec![])]);
-    decision.reply = Reply::V1(view);
-    Ok(decision)
+    Ok((id, doc))
 }
 
 /// The references a message carries: at most [`file::MAX_PER_MESSAGE`] distinct attachments of this draft (so of its
@@ -1464,30 +1477,133 @@ fn message_attachments(
 /// and [`MAX_JOB_ATTACHMENT_BYTES`] bytes, each bound to its checksum and to the message it came with; and how many
 /// older ones did not fit.
 fn job_attachments(draft: &Doc) -> (Vec<Value>, usize) {
-    let mut out: Vec<Value> = Vec::new();
-    let mut omitted = 0usize;
-    let mut bytes = 0u64;
-    let mut full = false;
-    for message in array(draft, "messages").iter().rev() {
+    let candidates = array(draft, "messages").iter().rev().flat_map(|message| {
         let refs = message
             .get("attachments")
             .and_then(Value::as_array)
             .map_or(&[][..], |a| &a[..]);
-        for reference in refs {
-            let size = reference.get("size").and_then(Value::as_u64).unwrap_or(0);
-            if full || out.len() >= MAX_JOB_ATTACHMENTS || bytes + size > MAX_JOB_ATTACHMENT_BYTES {
-                full = true;
-                omitted += 1;
-                continue;
-            }
-            bytes += size;
+        refs.iter().map(move |reference| {
             let mut item = reference.as_object().cloned().unwrap_or_default();
             item.insert("message_id".into(), message.get("id").cloned().unwrap_or(Value::Null));
             item.insert("role".into(), message.get("role").cloned().unwrap_or(json!("user")));
-            out.push(Value::Object(item));
+            item
+        })
+    });
+    select_job_attachments(candidates)
+}
+
+/// What one job receives of a list of attachment references given newest first: the newest that fit
+/// [`MAX_JOB_ATTACHMENTS`] files and [`MAX_JOB_ATTACHMENT_BYTES`] bytes, and how many did not (once one does not fit,
+/// no older one is taken, so the job never skips over a file to take an older one).
+fn select_job_attachments(candidates: impl Iterator<Item = Map<String, Value>>) -> (Vec<Value>, usize) {
+    let mut out: Vec<Value> = Vec::new();
+    let mut omitted = 0usize;
+    let mut bytes = 0u64;
+    let mut full = false;
+    for item in candidates {
+        let size = item.get("size").and_then(Value::as_u64).unwrap_or(0);
+        if full || out.len() >= MAX_JOB_ATTACHMENTS || bytes + size > MAX_JOB_ATTACHMENT_BYTES {
+            full = true;
+            omitted += 1;
+            continue;
         }
+        bytes += size;
+        out.push(Value::Object(item));
     }
     (out, omitted)
+}
+
+/// Sets a job's `attachments` (and `attachments_omitted` when some did not fit); a job given none is left exactly as
+/// it was, so its spec and prompt do not change.
+pub fn put_job_attachments(job: &mut Map<String, Value>, (attachments, omitted): (Vec<Value>, usize)) {
+    if attachments.is_empty() {
+        return;
+    }
+    job.insert("attachments".into(), Value::Array(attachments));
+    if omitted > 0 {
+        job.insert("attachments_omitted".into(), json!(omitted));
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// Attachments on cards: what a card holds of its files, and what each of its stage jobs receives.
+
+/// The stages of a card's run whose jobs receive the card's pinned attachments.
+pub const CARD_ATTACHMENT_STAGES: [&str; 4] = ["plan", "implement", "test", "review"];
+
+/// Where a card's attachment came from: inherited from the brainstorm whose plan made the card, or uploaded to it.
+pub const SOURCE_BRAINSTORM: &str = "brainstorm";
+/// See [`SOURCE_BRAINSTORM`].
+pub const SOURCE_CARD: &str = "card";
+
+/// What a card's `attachments` list holds of one file: its reference ([`attachment_reference`]), whether every stage
+/// job receives it (`pinned`), where it came from (`source`, and the `draft_id` of an inherited one) and when it was
+/// added. Never the bytes: an inherited file is the draft's own record and blob.
+pub fn card_attachment_entry(reference: &Value, source: &str, draft_id: Option<&str>, added_at: &str) -> Value {
+    let mut out = match attachment_reference(reference) {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    out.insert("pinned".into(), json!(true));
+    out.insert("source".into(), json!(source));
+    if let Some(draft_id) = draft_id {
+        out.insert("draft_id".into(), json!(draft_id));
+    }
+    out.insert("added_at".into(), json!(added_at));
+    Value::Object(out)
+}
+
+/// The files a card inherits from the draft whose plan made it: every attachment its messages carried, once each, in
+/// the order they were sent, by reference.
+pub fn inherited_attachments(draft: &Doc, added_at: &str) -> Vec<Value> {
+    let draft_id = s(draft, "id");
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for message in array(draft, "messages") {
+        for reference in message
+            .get("attachments")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(id) = reference.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if seen.insert(id.to_string()) {
+                out.push(card_attachment_entry(
+                    reference,
+                    SOURCE_BRAINSTORM,
+                    Some(draft_id).filter(|d| !d.is_empty()),
+                    added_at,
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// The attachments a card's stage job receives: its pinned files, newest first (the list is kept in the order they
+/// were added), within the same limits as a planning round, each bound to its checksum, its source and the card; and
+/// how many pinned files did not fit. Unpinned files stay in the card's history only.
+pub fn card_job_attachments(card: &Doc) -> (Vec<Value>, usize) {
+    let card_id = card.get("id").cloned().unwrap_or(Value::Null);
+    let candidates = array(card, "attachments")
+        .iter()
+        .rev()
+        .filter(|entry| entry.get("pinned").and_then(Value::as_bool) == Some(true))
+        .map(|entry| {
+            let mut item = match attachment_reference(entry) {
+                Value::Object(map) => map,
+                _ => Map::new(),
+            };
+            item.insert(
+                "source".into(),
+                entry.get("source").cloned().unwrap_or(json!(SOURCE_CARD)),
+            );
+            item.insert("card_id".into(), card_id.clone());
+            item
+        });
+    select_job_attachments(candidates)
 }
 
 // ------------------------------------------------------------------------------------------------------------
@@ -1838,12 +1954,8 @@ fn queue_round(
         extra["brainstorm_preferred_worker"] = draft.get("brain_worker_id").cloned().unwrap_or(Value::Null);
     }
     // The owner's files of the whole conversation, bound to their checksums; a round without any is unchanged.
-    let (attachments, omitted) = job_attachments(draft);
-    if !attachments.is_empty() {
-        extra["attachments"] = Value::Array(attachments);
-        if omitted > 0 {
-            extra["attachments_omitted"] = json!(omitted);
-        }
+    if let Value::Object(map) = &mut extra {
+        put_job_attachments(map, job_attachments(draft));
     }
     put_step(events, step.id(), extra, &[]);
     draft.insert("active_job_id".into(), json!(step.id()));

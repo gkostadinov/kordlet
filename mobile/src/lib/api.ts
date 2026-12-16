@@ -26,6 +26,8 @@ import type {
   AttachmentReceipt,
   MessageAttachment,
 } from "./types";
+import { scopeBase } from "./attachments.ts";
+import type { AttachmentScope } from "./attachments.ts";
 import { MAX_PREVIEW_BYTES, validateImageArtifact } from "./images.ts";
 
 export class ApiError extends Error {
@@ -137,15 +139,18 @@ export class ApiClient {
       throw new Error("The image could not be loaded privately. Refresh or retry.");
     } finally { clearTimeout(timeout); signal?.removeEventListener("abort", cancel); }
   }
-  /** Raw-byte upload of one brainstorm attachment: same bearer credential, bounded time, no redirects. */
-  async uploadAttachment(draftId: string, name: string, mime: string, body: Blob | Uint8Array, signal?: AbortSignal): Promise<AttachmentReceipt> {
+  /**
+   * Raw-byte upload of one attachment of a brainstorm or a card: same bearer credential, bounded time, no redirects.
+   * A card upload carries its idempotency key, so a retry after a lost reply is the same upload.
+   */
+  async uploadAttachment(scope: AttachmentScope, name: string, mime: string, body: Blob | Uint8Array, signal?: AbortSignal, key?: string): Promise<AttachmentReceipt> {
     const abort = new AbortController();
     const cancel = () => abort.abort();
     if (signal?.aborted) abort.abort();
     signal?.addEventListener("abort", cancel);
     const timeout = setTimeout(cancel, 120000);
     try {
-      const response = await this.transport(`${this.connection.url}/api/v1/brainstorms/${encodeURIComponent(draftId)}/attachments?name=${encodeURIComponent(name)}`, {
+      const response = await this.transport(`${this.connection.url}${scopeBase(scope)}/attachments?name=${encodeURIComponent(name)}${key ? `&idempotency_key=${encodeURIComponent(key)}` : ""}`, {
         method: "POST",
         headers: { Authorization: `Bearer ${this.connection.token}`, Accept: "application/json", "Content-Type": mime },
         body: body as BodyInit, signal: abort.signal, redirect: "error", cache: "no-store",
@@ -168,14 +173,14 @@ export class ApiClient {
     } finally { clearTimeout(timeout); signal?.removeEventListener("abort", cancel); }
   }
   /** Bytes of a recorded attachment, fetched with the bearer credential (never a URL that carries one). */
-  async attachmentFile(draftId: string, attachment: MessageAttachment, signal?: AbortSignal): Promise<Uint8Array> {
+  async attachmentFile(scope: AttachmentScope, attachment: MessageAttachment, signal?: AbortSignal): Promise<Uint8Array> {
     const abort = new AbortController();
     const cancel = () => abort.abort();
     if (signal?.aborted) abort.abort();
     signal?.addEventListener("abort", cancel);
     const timeout = setTimeout(cancel, 30000);
     try {
-      const response = await this.transport(`${this.connection.url}/api/v1/brainstorms/${encodeURIComponent(draftId)}/attachments/${encodeURIComponent(attachment.id)}/file`, {
+      const response = await this.transport(`${this.connection.url}${scopeBase(scope)}/attachments/${encodeURIComponent(attachment.id)}/file`, {
         headers: { Authorization: `Bearer ${this.connection.token}`, Accept: attachment.type },
         signal: abort.signal, redirect: "error", cache: "no-store",
       });
@@ -223,6 +228,10 @@ export class ApiClient {
   brainstorms = (project: string, deleted = false) => this.request<{ drafts: BrainstormDraft[] }>("/api/v1/brainstorms", "GET", undefined, { project, deleted });
   deleteBrainstorm = (id: string, key: string) => this.request<{ draft: BrainstormDraft }>(`/api/v1/brainstorms/${encodeURIComponent(id)}/delete`, "POST", { idempotency_key: key });
   restoreBrainstorm = (id: string, key: string) => this.request<{ draft: BrainstormDraft }>(`/api/v1/brainstorms/${encodeURIComponent(id)}/restore`, "POST", { idempotency_key: key });
+  /** Pin or unpin a card attachment; the reply is the card. */
+  pinCardAttachment = (id: string, attachmentId: string, pinned: boolean, key: string) => this.request<BoardCard>(`/api/v1/cards/${encodeURIComponent(id)}/attachments/${encodeURIComponent(attachmentId)}/pin`, "POST", { pinned, idempotency_key: key });
+  /** Remove an attachment from a card; the reply is the card. */
+  removeCardAttachment = (id: string, attachmentId: string, key: string) => this.request<BoardCard>(`/api/v1/cards/${encodeURIComponent(id)}/attachments/${encodeURIComponent(attachmentId)}/remove`, "POST", { idempotency_key: key });
   configureCardCI = (id: string, ci_autofix: boolean) => this.request<BoardCard>(`/api/v1/cards/${encodeURIComponent(id)}`, "POST", { ci_autofix });
   commitBrainstorm = (id: string, revision: number, key: string) => this.request<{ draft: BrainstormDraft; created_cards: BoardCard[]; idempotent?: boolean }>(`/api/v1/brainstorms/${encodeURIComponent(id)}/commit`, "POST", { revision, idempotency_key: key });
   cancel = (id: string) =>

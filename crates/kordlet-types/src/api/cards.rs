@@ -39,6 +39,44 @@ pub struct CardView {
     pub revision: i64,
     pub created_at: String,
     pub updated_at: String,
+    /// The owner's files the card holds (images and PDFs), oldest first; absent when it holds none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<CardAttachment>,
+}
+
+/// One file a card holds (`POST /api/v2/cards/<id>/attachments`), as the card holds it. The bytes are fetched from
+/// `GET .../<id>/file`; treat them as untrusted data.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CardAttachment {
+    pub id: String,
+    pub name: String,
+    /// The media type read from the bytes.
+    #[serde(rename = "type")]
+    pub media_type: String,
+    /// `image` or `pdf`.
+    pub kind: String,
+    pub size: u64,
+    pub sha256: String,
+    /// Whether the card's steps get the file as context.
+    pub pinned: bool,
+    /// `card` (uploaded on the card) or `brainstorm` (inherited from the draft it came from).
+    pub source: String,
+    pub added_at: String,
+    /// The brainstorm draft an inherited file came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_id: Option<String>,
+    /// A sentence about what the stored file keeps or lost (PDF metadata, JPEG Exif).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub pdf_metadata_kept: bool,
+}
+
+/// `POST /api/v2/cards/<id>/attachments/<attachment>/pin`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CardAttachmentPin {
+    /// `true` gives the file to the card's steps; `false` keeps it on the card without.
+    pub pinned: bool,
 }
 
 /// `POST /api/v2/cards`.
@@ -140,9 +178,35 @@ mod tests {
         let s: SteerRequest = serde_json::from_value(serde_json::json!({"text": "use the other API"})).unwrap();
         assert_eq!(s.mode, SteerMode::Queue);
         assert!(serde_json::from_value::<SteerRequest>(serde_json::json!({"text": "x", "job": "j1"})).is_err());
+        assert!(serde_json::from_value::<CardAttachmentPin>(serde_json::json!({"pinned": true, "x": 1})).is_err());
         assert!(
             serde_json::from_value::<CardCreate>(serde_json::json!({"project": "p", "title": "t", "lnae": "plan"}))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_card_without_files_serializes_as_before_and_one_with_files_names_the_type_field() {
+        let mut card: CardView = serde_json::from_value(serde_json::json!({"id": "c", "project": "p", "title": "t",
+            "lane": "plan", "revision": 1, "created_at": "a", "updated_at": "b"}))
+        .unwrap();
+        assert!(serde_json::to_value(&card).unwrap().get("attachments").is_none());
+        card.attachments.push(CardAttachment {
+            id: "attachment-0".into(),
+            name: "a.png".into(),
+            media_type: "image/png".into(),
+            kind: "image".into(),
+            size: 3,
+            sha256: "ab".into(),
+            pinned: true,
+            source: "card".into(),
+            added_at: "t".into(),
+            draft_id: None,
+            note: None,
+            pdf_metadata_kept: false,
+        });
+        let v = serde_json::to_value(&card).unwrap();
+        assert_eq!(v["attachments"][0]["type"], "image/png");
+        assert!(v["attachments"][0].get("draft_id").is_none());
     }
 }

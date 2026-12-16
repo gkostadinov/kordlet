@@ -1,8 +1,10 @@
 /* The card page, its transcript, changes and time bar, the command palette, landing and quota (P10-03). */
 .card-page { position: fixed; inset: 0 0 0 auto; width: min(960px, 100vw); overflow-y: auto; z-index: 10;
   background: var(--bg); border-left: 1px solid var(--border-strong); padding: var(--space-4);
-  display: grid; gap: var(--space-3); align-content: start; }
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); align-content: start; }
 .card-page[hidden] { display: none; }
+/* A wide transcript line scrolls inside its pane instead of widening the whole page on a narrow screen. */
+.card-page > .panes { overflow-x: auto; }
 .card-head { display: flex; justify-content: space-between; align-items: start; gap: var(--space-3); }
 .card-head h2 { margin: 0; }
 .card-head .card-meta { margin: var(--space-1) 0 0; color: var(--muted); }
@@ -92,3 +94,38 @@
 .quota-windows { list-style: none; padding: 0; display: grid; gap: var(--space-2); }
 .quota-window { display: grid; grid-template-columns: 8em 12em 1fr; gap: var(--space-2); align-items: center; }
 .quota-text { color: var(--muted); font-size: var(--font-size-sm); }
+
+/* Attachments of a card (CARD-ATTACH-01): the list on the card page and what each step received. */
+.card-atts { display: grid; gap: var(--space-2); padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-md); position: relative; }
+.card-atts.is-dragover { border-color: var(--accent); background: var(--running-bg); }
+.card-atts-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); }
+.card-atts-head h3, .step-atts h3 { margin: 0; font-size: var(--font-size-md, 1em); }
+.card-atts-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-2); grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); }
+.card-atts-empty { margin: 0; }
+.card-att { display: flex; gap: var(--space-3); align-items: flex-start; padding: var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-md); min-width: 0; }
+.card-att[data-pinned="false"] { opacity: 0.8; border-style: dashed; }
+.card-att[data-state="error"] { border-color: var(--failed); background: var(--failed-bg); }
+.card-att .sent-frame { width: 96px; height: 72px; }
+.card-att .sent-chip { max-width: 96px; flex-direction: column; justify-content: center; height: 72px; }
+.card-att .sent-chip { gap: var(--space-1); width: 96px; overflow: hidden; }
+.card-att .sent-chip > * { flex-shrink: 0; }
+.card-att .sent-chip .sent-name { max-width: 88px; line-height: 1.2; }
+.card-att-body { flex: 1; min-width: 0; display: grid; gap: var(--space-1); }
+.card-att-main { display: grid; min-width: 0; }
+.card-att-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-att-meta { color: var(--queued); font-size: var(--font-size-sm); overflow-wrap: anywhere; }
+.card-att-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; }
+.card-att-actions button, .card-att-ask button { padding: 2px var(--space-3); font-size: var(--font-size-sm); }
+.card-att-state { font-size: var(--font-size-sm); color: var(--queued); margin-right: auto; }
+.card-att-state[data-pinned="true"] { color: var(--success); font-weight: 600; }
+.card-att-ask { display: grid; gap: var(--space-1); padding: var(--space-2); border: 1px solid var(--failed); border-radius: var(--radius-sm); background: var(--failed-bg); }
+.card-att-ask p { margin: 0; font-size: var(--font-size-sm); }
+.card-att-ask div { display: flex; gap: var(--space-2); }
+.step-atts { display: grid; gap: var(--space-1); }
+.step-atts ul { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-1); }
+.step-atts li { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-3); font-size: var(--font-size-sm); }
+.step-atts-step { font-weight: 600; }
+.step-atts-files { color: var(--queued); overflow-wrap: anywhere; }
+@media (max-width: 520px) {
+  .card-atts-list { grid-template-columns: 1fr; }
+}

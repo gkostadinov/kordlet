@@ -27,7 +27,7 @@ const BY_EXTENSION = /** @type {Record<string, string>} */ ({
 });
 
 /** @typedef {{id: string, name: string, type: string, kind: string, size: number, sha256?: string}} AttachmentRef */
-/** @typedef {AttachmentRef & {draft_id?: string, pdf_metadata_kept?: boolean, note?: string, created_at?: string}} Attachment */
+/** @typedef {AttachmentRef & {draft_id?: string, card_id?: string, pinned?: boolean, source?: string, added_at?: string, pdf_metadata_kept?: boolean, note?: string, created_at?: string}} Attachment */
 
 /** A size in words: "812 B", "12.4 KB", "10 MB". @param {number} bytes */
 export function formatSize(bytes) {
@@ -82,14 +82,33 @@ export function pastedName(type, n) {
   return `pasted-${kindOf(type) === "pdf" ? "document" : "image"}-${n}.${ext}`;
 }
 
-/** The route that stores a file. @param {string} draftId @param {string} name */
-export function uploadPath(draftId, name) {
-  return `/api/v1/brainstorms/${encodeURIComponent(draftId)}/attachments?name=${encodeURIComponent(name)}`;
+/**
+ * The base path of a scope's attachments: a brainstorm draft's, or a card's. A scope is a draft id (the brainstorm
+ * routes, as before) or a base path that starts with `/api/` (`/api/v1/cards/<id>`), so the helpers below serve both.
+ * @param {string} scope
+ */
+export function scopeBase(scope) {
+  return scope.startsWith("/api/") ? scope : brainstormBase(scope);
 }
 
-/** The route of a stored file's bytes. @param {string} draftId @param {string} id */
-export function filePath(draftId, id) {
-  return `/api/v1/brainstorms/${encodeURIComponent(draftId)}/attachments/${encodeURIComponent(id)}/file`;
+/** The base path of a draft. @param {string} draftId */
+export function brainstormBase(draftId) {
+  return `/api/v1/brainstorms/${encodeURIComponent(draftId)}`;
+}
+
+/** The base path of a card. @param {string} cardId */
+export function cardBase(cardId) {
+  return `/api/v1/cards/${encodeURIComponent(cardId)}`;
+}
+
+/** The route that stores a file; `key` makes a repeat of the same upload one upload. @param {string} scope @param {string} name @param {string} [key] */
+export function uploadPath(scope, name, key) {
+  return `${scopeBase(scope)}/attachments?name=${encodeURIComponent(name)}${key ? `&idempotency_key=${encodeURIComponent(key)}` : ""}`;
+}
+
+/** The route of a stored file's bytes. @param {string} scope @param {string} id */
+export function filePath(scope, id) {
+  return `${scopeBase(scope)}/attachments/${encodeURIComponent(id)}/file`;
 }
 
 /**
@@ -114,12 +133,14 @@ export function errorText(status, text) {
 /**
  * Uploads one file with its progress. `XMLHttpRequest` is used for `upload.onprogress`; the session cookie is sent
  * as it is for every same-origin request of the app.
- * @param {{draftId: string, file: File, onProgress?: (loaded: number, total: number) => void, xhr?: XMLHttpRequest}} o
+ * The file goes to a draft (`draftId`) or to any scope's base path (`base`, such as `cardBase(id)`), with an optional
+ * idempotency `key`.
+ * @param {{draftId?: string, base?: string, key?: string, file: File, onProgress?: (loaded: number, total: number) => void, xhr?: XMLHttpRequest}} o
  * @returns {{promise: Promise<Attachment>, abort: () => void}}
  */
-export function upload({ draftId, file, onProgress, xhr = new XMLHttpRequest() }) {
+export function upload({ draftId, base, key, file, onProgress, xhr = new XMLHttpRequest() }) {
   const promise = new Promise((resolve, reject) => {
-    xhr.open("POST", uploadPath(draftId, file.name));
+    xhr.open("POST", uploadPath(base ?? draftId ?? "", file.name, key));
     xhr.setRequestHeader("Content-Type", declaredType(file));
     xhr.setRequestHeader("Accept", "application/json");
     xhr.upload.onprogress = (e) => onProgress?.(e.loaded, e.lengthComputable ? e.total : file.size);
@@ -150,7 +171,7 @@ export function upload({ draftId, file, onProgress, xhr = new XMLHttpRequest() }
 /**
  * A stored file as a blob, for a thumbnail or a new tab. The blob carries the type the message declared for it, and
  * only if that is one the server accepts: a file served as anything else (HTML, say) is never turned into a page of
- * this app. @param {string} draftId @param {AttachmentRef} ref @param {typeof fetch} [doFetch]
+ * this app. @param {string} draftId a draft id or a scope base path @param {AttachmentRef} ref @param {typeof fetch} [doFetch]
  * @returns {Promise<Blob>}
  */
 export async function fetchBlob(draftId, ref, doFetch = globalThis.fetch.bind(globalThis)) {

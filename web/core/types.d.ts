@@ -8,6 +8,46 @@ export interface CardAccept {
   phase: string;
 }
 
+/**
+ * One file a card holds (`POST /api/v2/cards/<id>/attachments`), as the card holds it. The bytes are fetched from
+ * `GET .../<id>/file`; treat them as untrusted data.
+ */
+export interface CardAttachment {
+  added_at: string;
+  /** The brainstorm draft an inherited file came from. */
+  draft_id?: string | null;
+  id: string;
+  /** `image` or `pdf`. */
+  kind: string;
+  name: string;
+  /** A sentence about what the stored file keeps or lost (PDF metadata, JPEG Exif). */
+  note?: string | null;
+  pdf_metadata_kept: boolean;
+  /** Whether the card's steps get the file as context. */
+  pinned: boolean;
+  sha256: string;
+  size: number;
+  /** `card` (uploaded on the card) or `brainstorm` (inherited from the draft it came from). */
+  source: string;
+  /** The media type read from the bytes. */
+  type: string;
+}
+
+/** One page of a list, newest first. */
+export interface CardAttachmentPage {
+  items: CardAttachment[];
+  /** Pass as `cursor` for the next page; absent on the last one. */
+  next?: string | null;
+  /** The journal sequence the page was read at or after: following the stream from it misses nothing. */
+  seq?: number | null;
+}
+
+/** `POST /api/v2/cards/<id>/attachments/<attachment>/pin`. */
+export interface CardAttachmentPin {
+  /** `true` gives the file to the card's steps; `false` keeps it on the card without. */
+  pinned: boolean;
+}
+
 /** `POST /api/v2/cards`. */
 export interface CardCreate {
   /** What the card asks for, 1–20000 characters. */
@@ -32,6 +72,8 @@ export interface CardMove {
 
 /** A card as the board and the card page show it. */
 export interface CardView {
+  /** The owner's files the card holds (images and PDFs), oldest first; absent when it holds none. */
+  attachments?: CardAttachment[];
   created_at: string;
   /**
    * `PlanDedupe`: the duplicate check's explain record (`kind: "plan.dedupe"`, `checked_head`, `searched`,
@@ -142,8 +184,25 @@ export interface SteerView {
   step_id?: string | null;
 }
 
+/** A file a step was given as context. */
+export interface StepAttachment {
+  id: string;
+  /** `image` or `pdf`. */
+  kind: string;
+  name: string;
+  sha256: string;
+  size: number;
+  /** `card` or `brainstorm`. */
+  source: string;
+  type: string;
+}
+
 /** One phase instance of a run. */
 export interface StepView {
+  /** The owner's files the step was given as context (newest first), when the card had pinned files. */
+  attachments?: StepAttachment[];
+  /** How many pinned files did not fit the step's limit (12 files, 20 MB); absent when none were left out. */
+  attachments_omitted?: number;
   attempt: number;
   /** The router chose a lower model or effort than the owner's profile for this attempt. */
   auto_profile?: boolean | null;

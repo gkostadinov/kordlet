@@ -30,6 +30,21 @@ pub enum Cmd {
     /// `POST /api/v1/cards/<id>/start-without-waiting` (owner only, not v1): the card stops waiting for a prerequisite
     /// that is in Trash or was cancelled (`board::deps::start_without_waiting`).
     StartWithoutWaiting { card_id: String, body: Map<String, Value> },
+    /// `POST /api/v1/cards/<id>/attachments` and `POST /api/v2/cards/<id>/attachments` (owner only): records a file
+    /// whose bytes the facade checked and stored, pinned, on the card.
+    Attach { card_id: String, facts: Map<String, Value> },
+    /// `POST /api/v1/cards/<id>/attachments/<attachment>/pin` (owner only): `{pinned, idempotency_key}`.
+    PinAttachment {
+        card_id: String,
+        attachment_id: String,
+        body: Map<String, Value>,
+    },
+    /// `POST /api/v1/cards/<id>/attachments/<attachment>/remove` (owner only): `{idempotency_key}`.
+    RemoveAttachment {
+        card_id: String,
+        attachment_id: String,
+        body: Map<String, Value>,
+    },
     /// `WorkflowTemplates`: a template run's phase approval was decided or expired; the run records the verified
     /// approval and moves on, or fails at the phase (`workflow::engine::resume`). Submitted by [`react`].
     WorkflowResume { run_id: String },
@@ -70,6 +85,17 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
         Cmd::Delete { card_id, body } => crate::board::trash::delete(ctx, &card_id, &body),
         Cmd::Restore { card_id, body } => crate::board::trash::restore(ctx, &card_id, &body),
         Cmd::StartWithoutWaiting { card_id, body } => crate::board::deps::start_without_waiting(ctx, &card_id, &body),
+        Cmd::Attach { card_id, facts } => crate::board::card::attach(ctx, &card_id, &facts),
+        Cmd::PinAttachment {
+            card_id,
+            attachment_id,
+            body,
+        } => crate::board::card::pin_attachment(ctx, &card_id, &attachment_id, &body),
+        Cmd::RemoveAttachment {
+            card_id,
+            attachment_id,
+            body,
+        } => crate::board::card::remove_attachment(ctx, &card_id, &attachment_id, &body),
         Cmd::WorkflowResume { run_id } => crate::workflow::engine::resume(ctx, &run_id),
         Cmd::WorkflowAccept {
             card_id,

@@ -117,17 +117,30 @@ export async function readLocalFile(uri: string): Promise<Blob> {
   return await response.blob();
 }
 
-/** The upload surface of the authenticated API client. */
+/** What a file is attached to. A bare string is a brainstorm draft id, as before cards could carry files. */
+export type AttachmentScope = string | { kind: "brainstorm" | "card"; id: string };
+export const cardScope = (id: string): AttachmentScope => ({ kind: "card", id });
+export const scopeId = (scope: AttachmentScope): string => typeof scope === "string" ? scope : scope.id;
+/** Controller path of the scope's own resource: `/api/v1/brainstorms/<id>` or `/api/v1/cards/<id>`. No credential. */
+export function scopeBase(scope: AttachmentScope): string {
+  const kind = typeof scope === "string" ? "brainstorm" : scope.kind;
+  return `/api/v1/${kind === "card" ? "cards" : "brainstorms"}/${encodeURIComponent(scopeId(scope))}`;
+}
+/** Whether a receipt names this scope as its owner. */
+const receiptBelongs = (receipt: AttachmentReceipt, scope: AttachmentScope): boolean =>
+  typeof scope !== "string" && scope.kind === "card" ? receipt.card_id === scope.id : receipt.draft_id === scopeId(scope);
+
+/** The upload surface of the authenticated API client. `key` makes a retried card upload the same request. */
 export interface AttachmentApi {
-  uploadAttachment(draftId: string, name: string, mime: string, body: Blob | Uint8Array, signal?: AbortSignal): Promise<AttachmentReceipt>;
-  attachmentFile(draftId: string, attachment: MessageAttachment, signal?: AbortSignal): Promise<Uint8Array>;
+  uploadAttachment(scope: AttachmentScope, name: string, mime: string, body: Blob | Uint8Array, signal?: AbortSignal, key?: string): Promise<AttachmentReceipt>;
+  attachmentFile(scope: AttachmentScope, attachment: MessageAttachment, signal?: AbortSignal): Promise<Uint8Array>;
 }
 
 /**
  * Uploads one picked file as raw bytes with its declared type. Progress is coarse (0 when reading starts, 1 when the
  * controller has acknowledged it): the platform fetch exposes no upload progress.
  */
-export async function uploadAttachment(api: Pick<AttachmentApi, "uploadAttachment">, draftId: string, file: PickedFile, onProgress?: (fraction: number) => void, options: { signal?: AbortSignal; read?: (uri: string) => Promise<Blob> } = {}): Promise<AttachmentReceipt> {
+export async function uploadAttachment(api: Pick<AttachmentApi, "uploadAttachment">, scope: AttachmentScope, file: PickedFile, onProgress?: (fraction: number) => void, options: { signal?: AbortSignal; read?: (uri: string) => Promise<Blob>; key?: string } = {}): Promise<AttachmentReceipt> {
   const problem = attachmentProblem({ name: file.name, type: file.type, size: file.size || undefined });
   if (problem) throw new Error(problem);
   onProgress?.(0);
@@ -135,29 +148,29 @@ export async function uploadAttachment(api: Pick<AttachmentApi, "uploadAttachmen
   try { body = await (options.read ?? readLocalFile)(file.uri); } catch { throw new Error(`${file.name}: This file could not be read from the device.`); }
   const sizeProblem = attachmentProblem({ name: file.name, type: file.type, size: body.size });
   if (sizeProblem) throw new Error(sizeProblem);
-  const receipt = await api.uploadAttachment(draftId, safeAttachmentName(file.name), declaredType(file), body, options.signal);
-  if (!receipt || !/^attachment-[a-f0-9]{32}$/.test(receipt.id) || receipt.draft_id !== draftId)
+  const receipt = await api.uploadAttachment(scope, safeAttachmentName(file.name), declaredType(file), body, options.signal, options.key);
+  if (!receipt || !/^attachment-[a-f0-9]{32}$/.test(receipt.id) || !receiptBelongs(receipt, scope))
     throw new Error("The controller returned an incomplete attachment receipt. Remove the file and attach it again.");
   onProgress?.(1);
   return receipt;
 }
 
-const attachmentPath = (draftId: string, id: string): string => {
+const attachmentPath = (scope: AttachmentScope, id: string): string => {
   if (!/^attachment-[a-f0-9]{32}$/.test(id)) throw new Error("This attachment has an unrecognised identifier.");
-  return `/api/v1/brainstorms/${encodeURIComponent(draftId)}/attachments/${encodeURIComponent(id)}`;
+  return `${scopeBase(scope)}/attachments/${encodeURIComponent(id)}`;
 };
 /** Controller path of an attachment's bytes. It carries no credential: fetch it with the bearer header. */
-export const attachmentFilePath = (draftId: string, id: string): string => `${attachmentPath(draftId, id)}/file`;
+export const attachmentFilePath = (scope: AttachmentScope, id: string): string => `${attachmentPath(scope, id)}/file`;
 /** Absolute controller URL of an attachment's bytes, for display and diagnostics only; it is not directly fetchable. */
-export const attachmentFileURL = (baseUrl: string, draftId: string, id: string): string => `${baseUrl.replace(/\/+$/, "")}${attachmentFilePath(draftId, id)}`;
+export const attachmentFileURL = (baseUrl: string, scope: AttachmentScope, id: string): string => `${baseUrl.replace(/\/+$/, "")}${attachmentFilePath(scope, id)}`;
 
 /** Authenticated bytes of an attachment, verified against its recorded size by the client. */
-export async function fetchAttachmentBytes(api: Pick<AttachmentApi, "attachmentFile">, draftId: string, attachment: MessageAttachment, signal?: AbortSignal): Promise<Uint8Array> {
-  attachmentPath(draftId, attachment.id);
-  return await api.attachmentFile(draftId, attachment, signal);
+export async function fetchAttachmentBytes(api: Pick<AttachmentApi, "attachmentFile">, scope: AttachmentScope, attachment: MessageAttachment, signal?: AbortSignal): Promise<Uint8Array> {
+  attachmentPath(scope, attachment.id);
+  return await api.attachmentFile(scope, attachment, signal);
 }
 /** A data URI for an image attachment: the fetched bytes must match the recorded type, or nothing is shown. */
-export async function loadAttachmentPreview(api: Pick<AttachmentApi, "attachmentFile">, draftId: string, attachment: MessageAttachment, signal?: AbortSignal): Promise<string> {
+export async function loadAttachmentPreview(api: Pick<AttachmentApi, "attachmentFile">, scope: AttachmentScope, attachment: MessageAttachment, signal?: AbortSignal): Promise<string> {
   validateImageAttachment(attachment);
-  return imageDataURI(await fetchAttachmentBytes(api, draftId, attachment, signal), attachment.type);
+  return imageDataURI(await fetchAttachmentBytes(api, scope, attachment, signal), attachment.type);
 }

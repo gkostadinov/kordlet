@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, Image, Pressable, Text, View } from "react-native";
 import { attachmentLabel, attachmentNote, canPreviewAttachment, formatBytes, isPDF, loadAttachmentPreview } from "../lib/attachments.ts";
-import type { AttachmentApi, PendingAttachment } from "../lib/attachments.ts";
-import type { MessageAttachment } from "../lib/types";
+import type { AttachmentApi, AttachmentScope, PendingAttachment } from "../lib/attachments.ts";
+import { cardAttachmentSummary, pinLabel, removeAttachmentPrompt, sourceLabel, stepAttachmentReceipt } from "../lib/cardAttachments.ts";
+import type { CardAttachment, Job, MessageAttachment } from "../lib/types";
 import { errorMessage } from "../lib/security";
-import { colors, Icon, s } from "./ui";
+import { Button, colors, Icon, Note, s } from "./ui";
 
 const tile = { borderWidth: 1, borderColor: colors.line, borderRadius: 10, backgroundColor: colors.soft } as const;
 
@@ -48,16 +49,22 @@ export function PendingAttachmentList({ items, onRemove, onRetry }: { items: Pen
 }
 
 /** An image attachment of a sent message: fetched with the bearer credential, shown only if its bytes match the recorded type. */
-function AttachmentImage({ api, draftId, attachment }: { api: AttachmentApi; draftId: string; attachment: MessageAttachment }) {
-  const [state, setState] = useState<{ uri?: string; error?: string }>({}), [attempt, setAttempt] = useState(0);
-  // The draft is polled, so the object changes every few seconds; the bytes only change with the recorded checksum.
-  const latest = useRef(attachment); latest.current = attachment;
+function AttachmentImage({ api, scope, attachment }: { api: AttachmentApi; scope: AttachmentScope; attachment: MessageAttachment }) {
+  // The scope as plain values, so a new object for the same draft or card does not load the bytes again.
+  const scopeKind = typeof scope === "string" ? "brainstorm" : scope.kind, scopeId = typeof scope === "string" ? scope : scope.id;
+  const [attempt, setAttempt] = useState(0);
+  const { id, sha256, name, type, kind, size } = attachment;
+  // Polling replaces the attachment object without changing its bytes. A new request identity hides an earlier
+  // image immediately, including when the owner switches controller, without resetting state inside the effect.
+  const request = useMemo(() => ({ api, scope: { kind: scopeKind, id: scopeId }, attachment: { id, sha256, name, type, kind, size }, attempt }),
+    [api, scopeKind, scopeId, id, sha256, name, type, kind, size, attempt]);
+  const [loaded, setLoaded] = useState<{ request?: typeof request; uri?: string; error?: string }>({});
+  const state = loaded.request === request ? loaded : {};
   useEffect(() => {
     const abort = new AbortController();
-    setState({});
-    loadAttachmentPreview(api, draftId, latest.current, abort.signal).then(uri => { if (!abort.signal.aborted) setState({ uri }); }, failure => { if (!abort.signal.aborted) setState({ error: errorMessage(failure) }); });
+    loadAttachmentPreview(request.api, request.scope, request.attachment, abort.signal).then(uri => { if (!abort.signal.aborted) setLoaded({ request, uri }); }, failure => { if (!abort.signal.aborted) setLoaded({ request, error: errorMessage(failure) }); });
     return () => abort.abort();
-  }, [api, draftId, attachment.id, attachment.sha256, attempt]);
+  }, [request]);
   const retry = useCallback(() => setAttempt(value => value + 1), []);
   if (state.uri) return <Image accessibilityLabel={`Image ${attachment.name}`} source={{ uri: state.uri }} style={{ width: 160, height: 160, borderRadius: 10, backgroundColor: colors.soft }} resizeMode="cover" />;
   return <Pressable accessibilityRole="button" accessibilityLabel={state.error ? `Retry loading ${attachment.name}` : `Loading ${attachment.name}`} disabled={!state.error} onPress={retry} style={[tile, { width: 160, minHeight: 96, padding: 10, gap: 4, justifyContent: "center" }]}>
@@ -68,9 +75,49 @@ function AttachmentImage({ api, draftId, attachment }: { api: AttachmentApi; dra
 /** Attachments of a sent message: image thumbnails and PDF chips. */
 export function MessageAttachmentList({ api, draftId, items }: { api: AttachmentApi; draftId: string; items?: MessageAttachment[] }) {
   if (!items?.length) return null;
-  return <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-    {items.map(item => item.kind === "image" && canPreviewAttachment(item) ? <AttachmentImage key={item.id} api={api} draftId={draftId} attachment={item} /> :
-      item.kind === "image" ? <View key={item.id} style={[tile, { padding: 10, flexShrink: 1 }]}><Text numberOfLines={1} style={s.body}>{item.name}</Text><Text style={s.tiny}>{formatBytes(item.size)} · Too large or unsupported to preview here</Text></View> :
-      <Chip key={item.id} name={item.name} size={item.size} />)}
+  return <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}><AttachmentTiles api={api} scope={draftId} items={items} /></View>;
+}
+function AttachmentTiles({ api, scope, items }: { api: AttachmentApi; scope: AttachmentScope; items: MessageAttachment[] }) {
+  return <>{items.map(item => item.kind === "image" && canPreviewAttachment(item) ? <AttachmentImage key={item.id} api={api} scope={scope} attachment={item} /> :
+    item.kind === "image" ? <View key={item.id} style={[tile, { padding: 10, flexShrink: 1 }]}><Text numberOfLines={1} style={s.body}>{item.name}</Text><Text style={s.tiny}>{formatBytes(item.size)} · Too large or unsupported to preview here</Text></View> :
+    <Chip key={item.id} name={item.name} size={item.size} />)}</>;
+}
+
+/** The files on a card: thumbnails and PDF chips, each with its source, pinned state, a pin control and an inline Remove. */
+export function CardAttachmentList({ api, cardId, items, disabled, busyId, confirming, onPin, onAskRemove, onRemove, onCancelRemove }: {
+  api: AttachmentApi; cardId: string; items: CardAttachment[]; disabled: boolean; busyId: string | null; confirming: string | null;
+  onPin: (item: CardAttachment) => void; onAskRemove: (item: CardAttachment) => void; onRemove: (item: CardAttachment) => void; onCancelRemove: () => void;
+}) {
+  const scope: AttachmentScope = { kind: "card", id: cardId };
+  if (!items.length) return <Text style={s.bodyMuted}>{cardAttachmentSummary(items)}</Text>;
+  return <View style={{ gap: 10 }}>
+    <Text style={s.tiny}>{cardAttachmentSummary(items)}</Text>
+    {items.map(item => {
+      const busy = busyId === item.id, note = attachmentNote(item);
+      return <View key={item.id} style={[s.card, { gap: 8 }]}>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}><AttachmentTiles api={api} scope={scope} items={[item]} /></View>
+        <Text style={s.tiny}>{attachmentLabel(item)}</Text>
+        <Text style={s.tiny}>{sourceLabel(item)} · {pinLabel(item)}</Text>
+        {!!note && <Text style={s.tiny}>{note}</Text>}
+        {confirming === item.id ? <View style={{ gap: 8 }}>
+          <Note>{removeAttachmentPrompt(item)}</Note>
+          <Button title="Remove" busy={busy} disabled={disabled} onPress={() => onRemove(item)} />
+          <Button title="Keep" variant="quiet" disabled={busy} onPress={onCancelRemove} />
+        </View> : <View style={s.row}>
+          <Button title={item.pinned ? "Unpin" : "Pin"} variant="secondary" busy={busy} disabled={disabled || busy} onPress={() => onPin(item)} style={{ flex: 1 }} />
+          <Button title="Remove" variant="quiet" disabled={disabled || busy} onPress={() => onAskRemove(item)} style={{ flex: 1 }} />
+        </View>}
+      </View>;
+    })}
+  </View>;
+}
+
+/** Which files a run step received and how many it left out. Nothing when it received none. */
+export function StepAttachments({ job }: { job: Pick<Job, "attachments" | "attachments_omitted"> }) {
+  const receipt = stepAttachmentReceipt(job);
+  if (!receipt) return null;
+  return <View accessibilityLabel={receipt.summary} style={{ gap: 2 }}>
+    <Text style={s.tiny}>{receipt.summary}</Text>
+    {receipt.detail.map((line, index) => <Text key={index} numberOfLines={1} style={s.tiny}>{line}</Text>)}
   </View>;
 }

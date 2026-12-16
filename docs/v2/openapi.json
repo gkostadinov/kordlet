@@ -20,6 +20,118 @@
         ],
         "type": "object"
       },
+      "CardAttachment": {
+        "description": "One file a card holds (`POST /api/v2/cards/<id>/attachments`), as the card holds it. The bytes are fetched from\n`GET .../<id>/file`; treat them as untrusted data.",
+        "properties": {
+          "added_at": {
+            "type": "string"
+          },
+          "draft_id": {
+            "description": "The brainstorm draft an inherited file came from.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "`image` or `pdf`.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "note": {
+            "description": "A sentence about what the stored file keeps or lost (PDF metadata, JPEG Exif).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pdf_metadata_kept": {
+            "type": "boolean"
+          },
+          "pinned": {
+            "description": "Whether the card's steps get the file as context.",
+            "type": "boolean"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "size": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source": {
+            "description": "`card` (uploaded on the card) or `brainstorm` (inherited from the draft it came from).",
+            "type": "string"
+          },
+          "type": {
+            "description": "The media type read from the bytes.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "type",
+          "kind",
+          "size",
+          "sha256",
+          "pinned",
+          "source",
+          "added_at",
+          "pdf_metadata_kept"
+        ],
+        "type": "object"
+      },
+      "CardAttachmentPage": {
+        "description": "One page of a list, newest first.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/CardAttachment"
+            },
+            "type": "array"
+          },
+          "next": {
+            "description": "Pass as `cursor` for the next page; absent on the last one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seq": {
+            "description": "The journal sequence the page was read at or after: following the stream from it misses nothing.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "CardAttachmentPin": {
+        "additionalProperties": false,
+        "description": "`POST /api/v2/cards/<id>/attachments/<attachment>/pin`.",
+        "properties": {
+          "pinned": {
+            "description": "`true` gives the file to the card's steps; `false` keeps it on the card without.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "pinned"
+        ],
+        "type": "object"
+      },
       "CardCreate": {
         "additionalProperties": false,
         "description": "`POST /api/v2/cards`.",
@@ -79,6 +191,13 @@
       "CardView": {
         "description": "A card as the board and the card page show it.",
         "properties": {
+          "attachments": {
+            "description": "The owner's files the card holds (images and PDFs), oldest first; absent when it holds none.",
+            "items": {
+              "$ref": "#/components/schemas/CardAttachment"
+            },
+            "type": "array"
+          },
           "created_at": {
             "type": "string"
           },
@@ -424,9 +543,62 @@
         ],
         "type": "object"
       },
+      "StepAttachment": {
+        "description": "A file a step was given as context.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "`image` or `pdf`.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "size": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source": {
+            "description": "`card` or `brainstorm`.",
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "type",
+          "kind",
+          "size",
+          "sha256",
+          "source"
+        ],
+        "type": "object"
+      },
       "StepView": {
         "description": "One phase instance of a run.",
         "properties": {
+          "attachments": {
+            "description": "The owner's files the step was given as context (newest first), when the card had pinned files.",
+            "items": {
+              "$ref": "#/components/schemas/StepAttachment"
+            },
+            "type": "array"
+          },
+          "attachments_omitted": {
+            "description": "How many pinned files did not fit the step's limit (12 files, 20 MB); absent when none were left out.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "attempt": {
             "format": "int64",
             "type": "integer"
@@ -719,6 +891,361 @@
               }
             },
             "description": "The card after the owner's acceptance"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The v2 error envelope"
+          }
+        }
+      }
+    },
+    "/api/v2/cards/{id}/attachments": {
+      "get": {
+        "operationId": "listCardAttachments",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardAttachmentPage"
+                }
+              }
+            },
+            "description": "The files the card holds, oldest first"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The v2 error envelope"
+          }
+        }
+      },
+      "post": {
+        "description": "Raw bytes of a PNG, JPEG, WebP, GIF or PDF file (at most 10 MB) with its media type as Content-Type; the type is read from the bytes. 201 for a new file, 200 when the key was seen before.",
+        "operationId": "attachToCard",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Origin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "name",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/pdf": {
+              "schema": {
+                "format": "binary",
+                "type": "string"
+              }
+            },
+            "image/gif": {
+              "schema": {
+                "format": "binary",
+                "type": "string"
+              }
+            },
+            "image/jpeg": {
+              "schema": {
+                "format": "binary",
+                "type": "string"
+              }
+            },
+            "image/png": {
+              "schema": {
+                "format": "binary",
+                "type": "string"
+              }
+            },
+            "image/webp": {
+              "schema": {
+                "format": "binary",
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardAttachment"
+                }
+              }
+            },
+            "description": "The file, pinned"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The v2 error envelope"
+          }
+        }
+      }
+    },
+    "/api/v2/cards/{id}/attachments/{attachment}": {
+      "delete": {
+        "operationId": "removeCardAttachment",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "attachment",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Origin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardView"
+                }
+              }
+            },
+            "description": "The card without the file"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The v2 error envelope"
+          }
+        }
+      },
+      "get": {
+        "operationId": "getCardAttachment",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "attachment",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardAttachment"
+                }
+              }
+            },
+            "description": "The file's details"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The v2 error envelope"
+          }
+        }
+      }
+    },
+    "/api/v2/cards/{id}/attachments/{attachment}/file": {
+      "get": {
+        "operationId": "getCardAttachmentFile",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "attachment",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The file's bytes under their own media type"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The v2 error envelope"
+          }
+        }
+      }
+    },
+    "/api/v2/cards/{id}/attachments/{attachment}/pin": {
+      "post": {
+        "operationId": "pinCardAttachment",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "attachment",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Origin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CardAttachmentPin"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardView"
+                }
+              }
+            },
+            "description": "The card with the file pinned or unpinned"
           },
           "default": {
             "content": {

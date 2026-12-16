@@ -1,0 +1,10 @@
+# Rust tests added by work package CARD-ATTACH-01 (brainstorm attachments carried onto cards: the files a committed plan's cards inherit by reference, the owner's attach, pin, unpin and remove on a card over v1, v2 and the CLI, the per-job cut of pinned files for plan, implement, test and review jobs, the worker's access under a card's stage job, and the checked download and prompt sections of card jobs), per crate; counted on every Unix platform.
+package = "CARD-ATTACH-01"
+
+[added]
+kordlet-types = 1
+kordlet-domain = 6
+kordlet-api = 7
+kordlet-compat-v1 = 7
+kordlet-worker = 10
+kordlet-cli = 3

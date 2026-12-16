@@ -59,4 +59,29 @@ pub struct StepView {
     /// The router chose a lower model or effort than the owner's profile for this attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_profile: Option<bool>,
+    /// The owner's files the step was given as context (newest first), when the card had pinned files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<StepAttachment>,
+    /// How many pinned files did not fit the step's limit (12 files, 20 MB); absent when none were left out.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub attachments_omitted: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// A file a step was given as context.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct StepAttachment {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub media_type: String,
+    /// `image` or `pdf`.
+    pub kind: String,
+    pub size: u64,
+    pub sha256: String,
+    /// `card` or `brainstorm`.
+    pub source: String,
 }

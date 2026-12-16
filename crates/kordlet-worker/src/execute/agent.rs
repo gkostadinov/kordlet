@@ -1529,6 +1529,13 @@ impl WorkerHost {
         let cancel = ctx.cancel.clone();
         let cancelled_fn = move || cancel.is_cancelled();
         let refs = self.secret_refs();
+        // A test is a trusted-command stage, with no agent session. Check its owner inputs before any command runs,
+        // and make their private directory readable to those commands as well as recording the usual context list.
+        let test_inputs = if stage == "test" && truthy(spec.get("attachments")) {
+            Some(self.checked_context_inputs(job)?)
+        } else {
+            None
+        };
         // The job's trusted commands run under Kordlet's OS profile when its sessions do. The checkout's own pin already
         // holds the worker's Git to the Git directory checked at allocation, whatever such a command writes to `.git`;
         // since such a command could also fill a nested repository, the worker's Git in the worktree runs from now on
@@ -1719,6 +1726,14 @@ impl WorkerHost {
                 return Ok(early);
             }
         }
+        if let Some((_, inputs)) = test_inputs {
+            let omitted = spec.get("attachments_omitted").and_then(Value::as_u64).unwrap_or(0);
+            data(&mut result).insert(
+                "owner_reference_context".into(),
+                json!(evidence::card_inputs_section(&inputs, omitted)),
+            );
+            data(&mut result).insert("owner_reference_files".into(), json!(inputs));
+        }
         let git_data = if stage == "implement" && data(&mut result).contains_key("git") {
             None
         } else if stage == "test" {
@@ -1777,6 +1792,12 @@ impl WorkerHost {
         });
         let mut env =
             evidence::command_environment(&job.spec, local, &evidence, source.as_deref(), &self.secret_refs());
+        if job.stage == "test" && truthy(job.spec.get("attachments")) {
+            env.push((
+                "KORDLET_CONTEXT_INPUTS_DIR".into(),
+                self.context_input_dir(&job.spec)?.to_string_lossy().into_owned(),
+            ));
+        }
         if let Some(rt) = runtime.filter(|r| r.ready) {
             for (k, v) in &rt.env {
                 env.retain(|(n, _)| n != k);
@@ -1854,13 +1875,18 @@ impl WorkerHost {
             worktrees: &self.worktrees,
             private: &self.private_files,
         };
+        let handed = if job.stage == "test" && truthy(spec.get("attachments")) {
+            vec![self.context_input_dir(spec)?]
+        } else {
+            Vec::new()
+        };
         let env = |name: &str| std::env::var_os(name);
         let mut profile = places.confine(
             SandboxProfile::workspace_write(cwd, Vec::new()),
             worker,
             cwd,
             owner,
-            &[],
+            &handed,
             &writes,
             &git_roots,
             &env,
@@ -2116,6 +2142,27 @@ impl WorkerHost {
             return Ok(Some(out));
         }
         Ok(None)
+    }
+
+    fn context_input_dir(&self, spec: &Value) -> Result<PathBuf, StageError> {
+        Ok(self.state.join("context-inputs").join(evidence::attempt_name(spec)?))
+    }
+
+    /// The one checked download of owner-provided files used by agent stages and the command-only test stage.
+    fn checked_context_inputs(&self, job: &Job) -> Result<(PathBuf, Vec<Value>), JobResult> {
+        let output = self
+            .context_input_dir(&job.spec)
+            .map_err(|e| e.to_result(None, &self.secret_refs()))?;
+        let fetch = self.fetch.clone();
+        let inputs = evidence::download_context_inputs(&job.spec, &output, &mut |p| fetch(p)).map_err(|e| {
+            let mut out = JobResult::failure(&e.message, "evidence_unverified");
+            out.extra.insert(
+                "data".into(),
+                json!({"failure": {"category": "evidence", "reason": e.reason, "message": e.message}}),
+            );
+            out
+        })?;
+        Ok((output, inputs))
     }
 
     fn test_stage(
@@ -2882,25 +2929,24 @@ impl WorkerHost {
                 clip(diff.text(), 24_000)
             ));
         }
-        if stage == "brainstorm" && truthy(spec.get("attachments")) {
-            // The owner's files of the conversation: checked, then written to a private per-attempt directory the
-            // session may read. A missing or changed file fails the round; none is skipped.
-            let output = self
-                .state
-                .join("context-inputs")
-                .join(evidence::attempt_name(spec).map_err(|e| e.to_result(None, &refs))?);
-            session_inputs.push(output.clone());
-            let fetch = self.fetch.clone();
-            let inputs = evidence::download_context_inputs(spec, &output, &mut |p| fetch(p)).map_err(|e| {
-                let mut out = JobResult::failure(&e.message, "evidence_unverified");
-                out.extra.insert(
-                    "data".into(),
-                    json!({"failure": {"category": "evidence", "reason": e.reason, "message": e.message}}),
-                );
-                out
-            })?;
+        if matches!(stage, "brainstorm" | "plan" | "implement" | "review") && truthy(spec.get("attachments")) {
+            // The owner's files of the conversation, or the ones pinned to the card: checked in the same private
+            // per-attempt directory. A missing or changed file fails the job; none is skipped. A review keeps them
+            // apart from its own evidence (`review-inputs`) and says so.
+            let (output, inputs) = self.checked_context_inputs(job)?;
+            session_inputs.push(output);
             let omitted = spec.get("attachments_omitted").and_then(Value::as_u64).unwrap_or(0);
-            context_text.push_str(&evidence::context_inputs_section(&inputs, omitted));
+            context_text.push_str(&if stage == "brainstorm" {
+                evidence::context_inputs_section(&inputs, omitted)
+            } else if stage == "review" {
+                // Not evidence of the result: what the owner wants, so the reviewer can tell the two apart.
+                format!(
+                    "\nOwner reference files for this card (what the owner wants, not evidence of the result):{}",
+                    evidence::card_inputs_section(&inputs, omitted)
+                )
+            } else {
+                evidence::card_inputs_section(&inputs, omitted)
+            });
         }
         let timeout = stage_timeout(spec, 1800.0);
         let title = spec.get("title").and_then(Value::as_str).unwrap_or(&job.id).to_string();
@@ -7800,6 +7846,56 @@ pub(crate) mod tests {
             seen.push(names);
         }
         assert!(seen.windows(2).all(|w| w[0] == w[1]), "{seen:?}");
+    }
+
+    #[test]
+    fn a_confined_test_command_can_read_only_its_attempts_owner_reference_directory() {
+        let profiles: Arc<Mutex<Vec<SandboxProfile>>> = Arc::default();
+        let exec = Arc::new(RecordingExec::default());
+        let raw = b"\x89PNG\r\n\x1a\nthe owner reference";
+        let id = "attachment-00000000000000000000000000000001";
+        let digest = kordlet_types::hash::sha256_hex(raw);
+        let rig = rig(Script::default(), |host| {
+            confined(host);
+            host.fetch = Arc::new(move |_| {
+                Ok(
+                    json!({"id": id, "sha256": digest, "type": "image/png", "size": raw.len(),
+                "run_id": "run-1", "project": "demo", "job_id": "job-1", "name": "ref.png", "data": evidence::base64_encode(raw)}),
+                )
+            });
+            let (profiles, exec) = (profiles.clone(), exec.clone());
+            host.confined_exec = Arc::new(move |profile| {
+                profiles.lock().unwrap().push(profile);
+                exec.clone()
+            });
+        });
+        let result = rig.run(rig.job("test", json!({"project_config": {"test_commands": [["true"]]},
+            "attachments": [{"id": id, "sha256": kordlet_types::hash::sha256_hex(raw), "type": "image/png", "size": raw.len()}]})));
+        assert_eq!(result["ok"], true, "{result}");
+        let inputs = rig.host.state.join("context-inputs/job-1-attempt-1");
+        let inputs = std::fs::canonicalize(inputs).unwrap();
+        let profiles = profiles.lock().unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert!(profiles[0].reads.contains(&inputs), "{:?}", profiles[0]);
+        assert!(
+            !profiles[0]
+                .reads
+                .iter()
+                .any(|path| path.as_path() == inputs.parent().unwrap().parent().unwrap())
+        );
+        assert!(
+            !profiles[0].session_roots().contains(&inputs),
+            "owner references are read-only"
+        );
+        let calls = exec.0.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(
+            calls[0]
+                .set
+                .iter()
+                .any(|(name, path)| name == "KORDLET_CONTEXT_INPUTS_DIR"
+                    && std::fs::canonicalize(path).ok().as_ref() == Some(&inputs))
+        );
     }
 
     // SANDBOX-COMMANDS-01: a confined job's command gets v1's request plus the variables that name the job's own

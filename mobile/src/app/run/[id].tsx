@@ -40,6 +40,7 @@ import { useResource } from "../../lib/useResource";
 import { errorMessage } from "../../lib/security";
 import { relativeTime } from "../../lib/format";
 import type { FollowupKind, Job } from "../../lib/types";
+import { StepAttachments } from "../../components/Attachments";
 import { conversationMessages, followupState } from "../../lib/conversation";
 import { acceptFollowup, actionAvailable, beginFollowup, completionText, editFollowup, failFollowup, followupDraft, subscribeFollowup, hasPublishedTarget, observeRun } from "../../lib/followups";
 
@@ -73,6 +74,7 @@ function JobDetail({ job }: { job: Job }) {
         <Icon name={open ? "close" : "plus"} size={17} color={colors.muted} />
       </Pressable>
       <Pill status={job.status} />
+      <StepAttachments job={job} />
       {open && (
         <View style={{ gap: 10 }}>
           {job.result?.summary ? (

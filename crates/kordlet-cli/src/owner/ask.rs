@@ -187,6 +187,47 @@ pub fn send(endpoint: &Endpoint, path: &str, body: &Value, key: &str) -> Result<
     })
 }
 
+/// One authenticated v2 mutation with a raw body (a file: its media type is the `Content-Type`) or none, by `POST`
+/// or `DELETE`, with an idempotency key and the endpoint's origin.
+pub fn send_raw(
+    endpoint: &Endpoint,
+    method: &str,
+    path: &str,
+    body: Option<(&str, Vec<u8>)>,
+    key: &str,
+) -> Result<(u16, Value), String> {
+    let origin = std::env::var("KORDLET_ORIGIN").unwrap_or_else(|_| origin_of(&endpoint.url));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("no runtime: {e}"))?;
+    runtime.block_on(async {
+        let client = Client::new(NetPolicy::new());
+        let grant = LiveGrant::issue("owner command");
+        let url = format!("{}{}", endpoint.url, path);
+        let request = if method == "DELETE" {
+            Request::delete(&url)
+        } else {
+            Request::post(&url)
+        }
+        .and_then(|r| r.bearer(&endpoint.token))
+        .and_then(|r| r.header("origin", &origin))
+        .and_then(|r| r.header("idempotency-key", key))
+        .and_then(|r| r.header("accept", "application/json"))
+        .map_err(|e| e.to_string())?;
+        let request = match body {
+            Some((content_type, bytes)) => request
+                .header("content-type", content_type)
+                .map_err(|e| e.to_string())?
+                .body(bytes),
+            None => request,
+        }
+        .timeout(Duration::from_secs(60));
+        let response = client.send(&grant, request).await.map_err(|e| e.to_string())?;
+        Ok((response.status.as_u16(), response.json().unwrap_or(Value::Null)))
+    })
+}
+
 /// The text of an answer card: its markdown, then where it came from.
 pub fn render_answer(card: &Value) -> String {
     let text = card.get("text").and_then(Value::as_str).unwrap_or_default();

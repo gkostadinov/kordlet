@@ -7,8 +7,7 @@
 
 use axum::Router;
 use axum::extract::{Path, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse as _, Response};
+use axum::response::Response;
 use axum::routing::{get, post};
 use kordlet_api::auth::identity::Identity;
 use kordlet_api::errors::ApiError;
@@ -16,7 +15,6 @@ use kordlet_api::state::AppState;
 use kordlet_domain::brainstorm::{ATTACHMENT_KIND, attachment_view};
 use kordlet_domain::command::brainstorm::Cmd;
 use kordlet_domain::{Command, Reply, View};
-use kordlet_journal::cas::Sha256;
 use kordlet_types::api::common::attachment as file;
 use serde_json::{Map, Value, json};
 
@@ -167,34 +165,9 @@ const MAX_ATTACHMENTS_PER_DRAFT: usize = 100;
 /// The one refusal of every attachment route for a caller that is not the owner.
 const OWNER_ONLY: &str = "Only the owner can attach files to a brainstorm";
 
-/// The largest declared body an oversized upload has read and dropped before it is refused. Answering with the body
-/// unread makes the closing socket reset the connection, and the reset can throw away the answer before the client
-/// reads it: the client then sees a broken connection instead of "The file is larger than 10 MB", most often under
-/// load. A body declared larger than this is refused unread.
-const DRAIN_MAX_BYTES: usize = 4 * file::MAX_BYTES;
-
-/// How long an oversized upload may take to be read and dropped before it is refused anyway.
-const DRAIN_FOR: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Reads and drops the owner's oversized body, up to its declared length, [`DRAIN_MAX_BYTES`] or [`DRAIN_FOR`],
-/// whichever comes first, so the refusal reaches the client on a connection that closes cleanly.
-async fn drain(body: axum::body::Body, declared: usize) {
-    use futures_util::StreamExt as _;
-    if declared > DRAIN_MAX_BYTES {
-        return;
-    }
-    let mut chunks = body.into_data_stream();
-    let read_all = async {
-        let mut read = 0usize;
-        while read < declared {
-            match chunks.next().await {
-                Some(Ok(chunk)) => read += chunk.len(),
-                Some(Err(_)) | None => break,
-            }
-        }
-    };
-    let _ = tokio::time::timeout(DRAIN_FOR, read_all).await;
-}
+/// The shared upload bounds and drain (`kordlet_api::v2::cards`), used here by the tests that pin them.
+#[cfg(test)]
+use kordlet_api::v2::cards::{DRAIN_MAX_BYTES, drain};
 
 /// `POST /api/v1/brainstorms/<id>/attachments?name=`: the raw bytes of one PNG, JPEG, WebP, GIF or PDF file, at most
 /// 10 MB, with its declared type as `Content-Type`. The type is read from the first bytes and must be the declared
@@ -211,54 +184,13 @@ async fn attach(
     caller.require_admin(OWNER_ONLY)?;
     project_of(&state, &id)?;
     let (parts, body) = request.into_parts();
-    let bad = |text: &str| ApiError::BadRequest(text.to_string());
-    if parts.headers.contains_key(header::TRANSFER_ENCODING) {
-        return Err(bad("Transfer-Encoding is not supported"));
-    }
-    // A declared length is checked before a byte is kept: a declared length over the limit is refused, after its body
-    // is read and dropped (see `drain`); without one (an empty body often carries none) at most the limit and one byte
-    // more is read, so an oversized body is still refused.
-    let declared_length = match parts.headers.get(header::CONTENT_LENGTH) {
-        None => None,
-        Some(v) => Some(
-            v.to_str()
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .ok_or_else(|| bad("Content-Length is invalid"))?,
-        ),
-    };
-    if let Some(n) = declared_length.filter(|&n| n > file::MAX_BYTES) {
-        drain(body, n).await;
-        return Err(ApiError::BadRequest(file::Refusal::TooLarge.message()));
-    }
-    let declared = parts
-        .headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .to_string();
+    let checked = kordlet_api::v2::cards::read_upload(&parts.headers, body).await?;
     let query = parse_qs(parts.uri.query());
     let name = query
         .get("name")
         .and_then(|values| values.first())
         .cloned()
         .unwrap_or_default();
-    let raw = axum::body::to_bytes(body, declared_length.unwrap_or(file::MAX_BYTES + 1))
-        .await
-        .map_err(|_| match declared_length {
-            Some(_) => bad("Incomplete request"),
-            None => ApiError::BadRequest(file::Refusal::TooLarge.message()),
-        })?;
-    if declared_length.is_some_and(|n| n != raw.len()) {
-        return Err(bad("Incomplete request"));
-    }
-    if raw.is_empty() {
-        return Err(ApiError::BadRequest(file::Refusal::Empty.message()));
-    }
-    if raw.len() > file::MAX_BYTES {
-        return Err(ApiError::BadRequest(file::Refusal::TooLarge.message()));
-    }
-    let checked = file::check_upload(&declared, &raw).map_err(|r| ApiError::BadRequest(r.message()))?;
     let uploaded = state
         .controller
         .live()
@@ -271,23 +203,8 @@ async fn attach(
             "This brainstorm reached its file limit; start a new brainstorm".into(),
         ));
     }
-    let name = file::clean_name(
-        &name,
-        &|text| kordlet_secrets::redact::redact(text).into_owned(),
-        &format!("attachment{}", checked.kind.extension()),
-    );
-    let cas = state.controller.journal().cas();
-    let (kind, size) = (checked.kind, checked.bytes.len());
-    let digest = tokio::task::spawn_blocking(move || cas.put(&checked.bytes))
-        .await
-        .map_err(|_| ApiError::Internal)?
-        .map_err(|_| ApiError::Internal)?;
-    let facts = json!({"name": name, "type": kind.mime(), "size": size, "sha256": digest.hex(),
-        "uploader": caller.actor()});
-    let command = Command::Brainstorm(Cmd::Attach {
-        draft_id: id,
-        facts: facts.as_object().cloned().unwrap_or_default(),
-    });
+    let facts = kordlet_api::v2::cards::store_upload(&state, checked, &name, &caller.actor()).await?;
+    let command = Command::Brainstorm(Cmd::Attach { draft_id: id, facts });
     reply_response(submit(&state, command, &caller.actor()).await?)
 }
 
@@ -317,62 +234,24 @@ async fn attachment_details(
     Ok(ok(&attachment_view(&doc)))
 }
 
-/// The bytes of a recorded attachment, read from the content store, whose hash is checked again; a changed byte is a
-/// conflict, a missing blob an internal error.
-pub(crate) async fn attachment_bytes(state: &AppState, doc: &Value) -> Result<Vec<u8>, ApiError> {
-    let digest = doc
-        .get("sha256")
-        .and_then(Value::as_str)
-        .and_then(Sha256::from_hex)
-        .ok_or(ApiError::Internal)?;
-    let cas = state.controller.journal().cas();
-    tokio::task::spawn_blocking(move || cas.get(&digest))
-        .await
-        .map_err(|_| ApiError::Internal)?
-        .map_err(|e| match e {
-            kordlet_journal::JournalError::Corrupt(_) => {
-                ApiError::Conflict("Stored attachment checksum mismatch".into())
-            }
-            _ => ApiError::Internal,
-        })?
-        .ok_or(ApiError::Internal)
-}
-
 /// `GET /api/v1/brainstorms/<id>/attachments/<attachment>/file`: the bytes under their own media type, for a preview.
-/// The browser may show them but never run them: `nosniff` and a sandboxed, empty content policy.
+/// The browser may show them but never run them (`kordlet_api::v2::cards::attachment_file`).
 async fn attachment_file(
     State(state): State<AppState>,
     identity: Identity,
     Path((id, attachment)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
     let doc = attachment_of(&state, &Caller::of(&identity), &id, &attachment)?;
-    let raw = attachment_bytes(&state, &doc).await?;
-    let mime = doc
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("application/octet-stream");
-    let mut response = (StatusCode::OK, raw).into_response();
-    let headers = response.headers_mut();
-    for (name, value) in [
-        (header::CONTENT_TYPE, mime),
-        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        (
-            header::CONTENT_SECURITY_POLICY,
-            "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:",
-        ),
-        (header::CACHE_CONTROL, "private, no-store"),
-        (header::CONTENT_DISPOSITION, "inline"),
-    ] {
-        if let Ok(value) = HeaderValue::from_str(value) {
-            headers.insert(name, value);
-        }
-    }
-    Ok(response)
+    kordlet_api::v2::cards::attachment_file(&state, &doc).await
 }
 
-/// What the worker holding a brainstorm job's lease may read of an attachment: only a file the running job names,
-/// bound to the checksum the job recorded. `None` when `attachment` is not an attachment at all, so the artifact
-/// route answers as it always did.
+/// The stages whose running job may name an owner's attachment: a planning round, and a card's plan, implement,
+/// test and review jobs.
+const ATTACHMENT_STAGES: [&str; 5] = ["brainstorm", "plan", "implement", "test", "review"];
+
+/// What the worker holding a job's lease may read of an owner's attachment: only a file its running brainstorm, plan,
+/// implement, test or review job names, in the job's project, bound to the checksum the job recorded. `None` when
+/// `attachment` is not an attachment at all, so the artifact route answers as it always did.
 pub(crate) async fn attachment_for_worker(
     state: &AppState,
     identity: &Identity,
@@ -387,23 +266,48 @@ pub(crate) async fn attachment_for_worker(
         return Err(refuse());
     }
     let name = identity.name.as_deref().unwrap_or_default();
-    let holds = live.running_steps().into_iter().map(|s| s.to_v1()).find(|step| {
-        step.get("stage").and_then(Value::as_str) == Some("brainstorm")
-            && step.get("worker_id").and_then(Value::as_str) == Some(name)
-            && step.get("project") == doc.get("project")
-            && step.get("attachments").and_then(Value::as_array).is_some_and(|list| {
-                list.iter().any(|a| {
-                    a.get("id").and_then(Value::as_str) == Some(attachment) && a.get("sha256") == doc.get("sha256")
+    let holds: Vec<Value> = live
+        .running_steps()
+        .into_iter()
+        .map(|s| s.to_v1())
+        .filter(|step| {
+            step.get("stage")
+                .and_then(Value::as_str)
+                .is_some_and(|stage| ATTACHMENT_STAGES.contains(&stage))
+                && step.get("worker_id").and_then(Value::as_str) == Some(name)
+                && step.get("project") == doc.get("project")
+                && step.get("attachments").and_then(Value::as_array).is_some_and(|list| {
+                    list.iter().any(|a| {
+                        a.get("id").and_then(Value::as_str) == Some(attachment) && a.get("sha256") == doc.get("sha256")
+                    })
                 })
-            })
-    });
-    let Some(step) = holds else {
+        })
+        .collect();
+    let Some(step) = holds.first() else {
         return Err(refuse());
     };
-    let raw = attachment_bytes(state, &Value::Object(doc.clone())).await?;
+    let raw = kordlet_api::v2::cards::attachment_bytes(state, &Value::Object(doc.clone())).await?;
     let mut metadata = doc;
     metadata.insert("run_id".into(), step.get("run_id").cloned().unwrap_or(Value::Null));
     metadata.insert("job_id".into(), step.get("id").cloned().unwrap_or(Value::Null));
+    // Inherited references can be shared by two cards whose jobs run concurrently on this worker. The artifact
+    // URL predates job-scoped downloads, so carry every matching active binding instead of arbitrarily binding the
+    // response to only the first job. A reader still checks its exact project, run and job against this list.
+    if holds.len() > 1 {
+        metadata.insert(
+            "job_bindings".into(),
+            Value::Array(
+                holds
+                    .iter()
+                    .map(|step| {
+                        json!({
+                            "project": step.get("project"), "run_id": step.get("run_id"), "job_id": step.get("id")
+                        })
+                    })
+                    .collect(),
+            ),
+        );
+    }
     Ok(Some(crate::render::job::artifact_json(&metadata, &raw)))
 }
 

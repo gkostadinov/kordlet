@@ -21,10 +21,11 @@ use axum::routing::{get, post};
 use http::{HeaderMap, StatusCode};
 use kordlet_domain::{Actor, Command, Reply, Submission, View};
 use kordlet_types::api::cards::{
-    CardAccept, CardCreate, CardMove, CardView, SteerDelivery, SteerMode, SteerRequest, SteerView,
+    CardAccept, CardAttachment, CardAttachmentPin, CardCreate, CardMove, CardView, SteerDelivery, SteerMode,
+    SteerRequest, SteerView,
 };
-use kordlet_types::api::common::{IDEMPOTENCY_HEADER, Page, valid_idempotency_key};
-use kordlet_types::api::runs::{RunView, StepView};
+use kordlet_types::api::common::{IDEMPOTENCY_HEADER, Page, attachment, valid_idempotency_key};
+use kordlet_types::api::runs::{RunView, StepAttachment, StepView};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -75,7 +76,40 @@ pub fn card_view(view: &dyn View, doc: &Value) -> CardView {
         revision: doc.get("revision").and_then(Value::as_i64).unwrap_or(0),
         created_at: text(doc, "created_at").to_string(),
         updated_at: text(doc, "updated_at").to_string(),
+        attachments: doc
+            .get("attachments")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let id = entry.get("id").and_then(Value::as_str)?;
+                let shown = kordlet_domain::board::card::attachment_entry_view(view, text(doc, "id"), entry);
+                attachment_of_value(&shown, id)
+            })
+            .collect(),
     }
+}
+
+fn number(doc: &Value, key: &str) -> u64 {
+    doc.get(key).and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// The v2 shape of one entry view (`attachment_entry_view`); `None` when it has no usable id.
+fn attachment_of_value(shown: &Value, id: &str) -> Option<CardAttachment> {
+    (!id.is_empty()).then(|| CardAttachment {
+        id: id.to_string(),
+        name: text(shown, "name").to_string(),
+        media_type: text(shown, "type").to_string(),
+        kind: text(shown, "kind").to_string(),
+        size: number(shown, "size"),
+        sha256: text(shown, "sha256").to_string(),
+        pinned: shown.get("pinned").and_then(Value::as_bool).unwrap_or(false),
+        source: opt(shown, "source").unwrap_or_else(|| "card".into()),
+        added_at: text(shown, "added_at").to_string(),
+        draft_id: opt(shown, "draft_id"),
+        note: opt(shown, "note"),
+        pdf_metadata_kept: shown.get("pdf_metadata_kept").and_then(Value::as_bool).unwrap_or(false),
+    })
 }
 
 /// The v2 shape of a step document; private fields never leave.
@@ -105,6 +139,27 @@ pub fn step_view(doc: &Value) -> StepView {
             .and_then(Value::as_str)
             .map(|e| e.chars().take(32).collect()),
         auto_profile: doc.get("auto_profile").filter(|a| a.is_object()).map(|_| true),
+        attachments: doc
+            .get("attachments")
+            .and_then(Value::as_array)
+            .map(|files| {
+                files
+                    .iter()
+                    .filter_map(|f| {
+                        Some(StepAttachment {
+                            id: opt(f, "id")?,
+                            name: text(f, "name").to_string(),
+                            media_type: text(f, "type").to_string(),
+                            kind: text(f, "kind").to_string(),
+                            size: number(f, "size"),
+                            sha256: text(f, "sha256").to_string(),
+                            source: text(f, "source").to_string(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        attachments_omitted: number(doc, "attachments_omitted"),
     }
 }
 
@@ -610,6 +665,351 @@ pub(crate) async fn steer_card(
     Ok(view)
 }
 
+// --- owner attachments: the upload, check, store and file answer every attachment route shares ---------------------
+//
+// The brainstorm and card routes of `/api/v1` (kordlet-compat-v1) and the card routes here take an owner's file the
+// same way: one raw body, its type read from its first bytes, the same limits and refusals, the bytes in the
+// content store under their checksum, and a file answer the browser may show but never run.
+
+/// The largest declared body an oversized upload has read and dropped before it is refused. Answering with the body
+/// unread makes the closing socket reset the connection, and the reset can throw away the answer before the client
+/// reads it: the client then sees a broken connection instead of "The file is larger than 10 MB", most often under
+/// load. A body declared larger than this is refused unread.
+pub const DRAIN_MAX_BYTES: usize = 4 * attachment::MAX_BYTES;
+
+/// How long an oversized upload may take to be read and dropped before it is refused anyway.
+pub const DRAIN_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Reads and drops the owner's oversized body, up to its declared length, [`DRAIN_MAX_BYTES`] or [`DRAIN_FOR`],
+/// whichever comes first, so the refusal reaches the client on a connection that closes cleanly.
+pub async fn drain(body: axum::body::Body, declared: usize) {
+    use futures_util::StreamExt as _;
+    if declared > DRAIN_MAX_BYTES {
+        return;
+    }
+    let mut chunks = body.into_data_stream();
+    let read_all = async {
+        let mut read = 0usize;
+        while read < declared {
+            match chunks.next().await {
+                Some(Ok(chunk)) => read += chunk.len(),
+                Some(Err(_)) | None => break,
+            }
+        }
+    };
+    let _ = tokio::time::timeout(DRAIN_FOR, read_all).await;
+}
+
+/// Reads one uploaded file: the raw bytes of a PNG, JPEG, WebP, GIF or PDF file, at most 10 MB, with its declared
+/// type as `Content-Type`. The type is read from the first bytes and must be the declared one; a JPEG loses its Exif
+/// and XMP. A declared length over the limit is refused after its body is read and dropped (see [`drain`]); without
+/// one (an empty body often carries none) at most the limit and one byte more is read. The caller has checked the
+/// role, so only the owner's oversized body is ever drained.
+pub async fn read_upload(headers: &HeaderMap, body: axum::body::Body) -> Result<attachment::Checked, ApiError> {
+    let bad = |text: &str| ApiError::BadRequest(text.to_string());
+    if headers.contains_key(http::header::TRANSFER_ENCODING) {
+        return Err(bad("Transfer-Encoding is not supported"));
+    }
+    let declared_length = match headers.get(http::header::CONTENT_LENGTH) {
+        None => None,
+        Some(v) => Some(
+            v.to_str()
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .ok_or_else(|| bad("Content-Length is invalid"))?,
+        ),
+    };
+    if let Some(n) = declared_length.filter(|&n| n > attachment::MAX_BYTES) {
+        drain(body, n).await;
+        return Err(ApiError::BadRequest(attachment::Refusal::TooLarge.message()));
+    }
+    let declared = headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let raw = axum::body::to_bytes(body, declared_length.unwrap_or(attachment::MAX_BYTES + 1))
+        .await
+        .map_err(|_| match declared_length {
+            Some(_) => bad("Incomplete request"),
+            None => ApiError::BadRequest(attachment::Refusal::TooLarge.message()),
+        })?;
+    if declared_length.is_some_and(|n| n != raw.len()) {
+        return Err(bad("Incomplete request"));
+    }
+    if raw.is_empty() {
+        return Err(ApiError::BadRequest(attachment::Refusal::Empty.message()));
+    }
+    if raw.len() > attachment::MAX_BYTES {
+        return Err(ApiError::BadRequest(attachment::Refusal::TooLarge.message()));
+    }
+    attachment::check_upload(&declared, &raw).map_err(|r| ApiError::BadRequest(r.message()))
+}
+
+/// Stores a checked upload in the content store, named `name` (cleaned, secrets redacted), and returns the facts the
+/// attach commands record: `name`, `type`, `size`, `sha256` and `uploader`.
+pub async fn store_upload(
+    state: &AppState,
+    checked: attachment::Checked,
+    name: &str,
+    uploader: &str,
+) -> Result<Map<String, Value>, ApiError> {
+    let name = attachment::clean_name(
+        name,
+        &|text| kordlet_secrets::redact::redact(text).into_owned(),
+        &format!("attachment{}", checked.kind.extension()),
+    );
+    let cas = state.controller.journal().cas();
+    let (kind, size) = (checked.kind, checked.bytes.len());
+    let digest = tokio::task::spawn_blocking(move || cas.put(&checked.bytes))
+        .await
+        .map_err(|_| ApiError::Internal)?
+        .map_err(|_| ApiError::Internal)?;
+    let facts = json!({"name": name, "type": kind.mime(), "size": size, "sha256": digest.hex(), "uploader": uploader});
+    Ok(facts.as_object().cloned().unwrap_or_default())
+}
+
+/// The bytes of a recorded attachment, read from the content store, whose hash is checked again; a changed byte is a
+/// conflict, a missing blob an internal error.
+pub async fn attachment_bytes(state: &AppState, doc: &Value) -> Result<Vec<u8>, ApiError> {
+    let digest = doc
+        .get("sha256")
+        .and_then(Value::as_str)
+        .and_then(kordlet_journal::cas::Sha256::from_hex)
+        .ok_or(ApiError::Internal)?;
+    let cas = state.controller.journal().cas();
+    tokio::task::spawn_blocking(move || cas.get(&digest))
+        .await
+        .map_err(|_| ApiError::Internal)?
+        .map_err(|e| match e {
+            kordlet_journal::JournalError::Corrupt(_) => {
+                ApiError::Conflict("Stored attachment checksum mismatch".into())
+            }
+            _ => ApiError::Internal,
+        })?
+        .ok_or(ApiError::Internal)
+}
+
+/// A recorded attachment's bytes under their own media type, for a preview. The browser may show them but never run
+/// them: `nosniff` and a sandboxed, empty content policy.
+pub async fn attachment_file(state: &AppState, doc: &Value) -> Result<Response, ApiError> {
+    use axum::response::IntoResponse as _;
+    let raw = attachment_bytes(state, doc).await?;
+    let mime = doc
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("application/octet-stream");
+    let mut response = (StatusCode::OK, raw).into_response();
+    let headers = response.headers_mut();
+    for (name, value) in [
+        (http::header::CONTENT_TYPE, mime),
+        (http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (
+            http::header::CONTENT_SECURITY_POLICY,
+            "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:",
+        ),
+        (http::header::CACHE_CONTROL, "private, no-store"),
+        (http::header::CONTENT_DISPOSITION, "inline"),
+    ] {
+        if let Ok(value) = http::HeaderValue::from_str(value) {
+            headers.insert(name, value);
+        }
+    }
+    Ok(response)
+}
+
+/// The recorded document of one of the files card `card_id` holds now (inherited or uploaded), as the card holds it
+/// (`kordlet_domain::board::card::attachment_entry_view`); not found for any other id. It does not depend on the
+/// draft an inherited file came from.
+pub fn card_attachment(view: &dyn View, card_id: &str, attachment_id: &str) -> Option<(Value, Value)> {
+    if !attachment::is_attachment_id(attachment_id) {
+        return None;
+    }
+    let card = view.card(card_id)?.to_v1();
+    let entry = card
+        .get("attachments")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|e| e.get("id").and_then(Value::as_str) == Some(attachment_id))?
+        .clone();
+    let doc = view.entity(kordlet_domain::brainstorm::ATTACHMENT_KIND, attachment_id)?;
+    // The card holds the file bound to its checksum.
+    if doc.get("sha256") != entry.get("sha256") {
+        return None;
+    }
+    Some((
+        doc,
+        kordlet_domain::board::card::attachment_entry_view(view, card_id, &entry),
+    ))
+}
+
+// --- owner attachments ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+struct AttachQuery {
+    name: Option<String>,
+}
+
+/// The card's own attachment entries, as the v2 shape.
+fn card_attachments(view: &dyn View, card_id: &str) -> Result<Vec<CardAttachment>, V2Error> {
+    let card = view.card(card_id).ok_or(ApiError::NotFound)?.to_v1();
+    Ok(card_view(view, &card).attachments)
+}
+
+/// The card after an attachment change, as the v2 card.
+fn card_after(state: &AppState, id: &str) -> Result<Response, V2Error> {
+    let live = state.controller.live();
+    let card = live.card(id).ok_or(ApiError::NotFound)?.to_v1();
+    Ok(json_ok(StatusCode::OK, &card_view(&*live, &card)))
+}
+
+async fn post_attachment(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path(id): Path<String>,
+    Query(q): Query<AttachQuery>,
+    request: axum::extract::Request,
+) -> Result<Response, V2Error> {
+    require_owner(&caller)?;
+    let (parts, body) = request.into_parts();
+    let key = mutation_key(&state, &parts.headers)?;
+    let before: Vec<String> = {
+        let live = state.controller.live();
+        card_attachments(&*live, &id)?.into_iter().map(|a| a.id).collect()
+    };
+    let checked = read_upload(&parts.headers, body).await?;
+    // The decider checks the limit after looking up the receipt: an accepted upload must still replay when the
+    // card has since filled up. The content store deduplicates the checked bytes of a retry.
+    let mut facts = store_upload(&state, checked, q.name.as_deref().unwrap_or_default(), "owner").await?;
+    facts.insert("idempotency_key".into(), json!(format!("v2:{key}")));
+    let reply = state
+        .controller
+        .submit(Submission::new(
+            Command::Card(kordlet_domain::command::card::Cmd::Attach {
+                card_id: id.clone(),
+                facts,
+            }),
+            Actor::new("owner"),
+        ))
+        .await
+        .map_err(ApiError::from)?;
+    let Reply::V1(entry) = reply else {
+        return Err(ApiError::Internal.into());
+    };
+    let attachment_id = text(&entry, "id").to_string();
+    let live = state.controller.live();
+    let shown = card_attachments(&*live, &id)?
+        .into_iter()
+        .find(|a| a.id == attachment_id)
+        .or_else(|| attachment_of_value(&entry, &attachment_id))
+        .ok_or(ApiError::Internal)?;
+    let status = if before.contains(&attachment_id) {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    Ok(json_ok(status, &shown))
+}
+
+async fn get_attachments(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path(id): Path<String>,
+) -> Result<Response, V2Error> {
+    require_owner(&caller)?;
+    let live = state.controller.live();
+    let items = card_attachments(&*live, &id)?;
+    Ok(json_ok(
+        StatusCode::OK,
+        &Page {
+            items,
+            next: None,
+            seq: None,
+        },
+    ))
+}
+
+async fn get_attachment(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path((id, attachment)): Path<(String, String)>,
+) -> Result<Response, V2Error> {
+    require_owner(&caller)?;
+    let live = state.controller.live();
+    live.card(&id).ok_or(ApiError::NotFound)?;
+    let (_, shown) = card_attachment(&*live, &id, &attachment).ok_or(ApiError::NotFound)?;
+    let shown = attachment_of_value(&shown, &attachment).ok_or(ApiError::NotFound)?;
+    Ok(json_ok(StatusCode::OK, &shown))
+}
+
+async fn get_attachment_file(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path((id, attachment)): Path<(String, String)>,
+) -> Result<Response, V2Error> {
+    require_owner(&caller)?;
+    let doc = {
+        let live = state.controller.live();
+        card_attachment(&*live, &id, &attachment).ok_or(ApiError::NotFound)?.0
+    };
+    Ok(attachment_file(&state, &doc).await?)
+}
+
+async fn post_attachment_pin(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path((id, attachment)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, V2Error> {
+    require_owner(&caller)?;
+    let key = mutation_key(&state, &headers)?;
+    let request: CardAttachmentPin = strict(&body)?;
+    state.controller.live().card(&id).ok_or(ApiError::NotFound)?;
+    let mut v1 = Map::new();
+    v1.insert("pinned".into(), json!(request.pinned));
+    v1.insert("idempotency_key".into(), json!(format!("v2:{key}")));
+    state
+        .controller
+        .submit(Submission::new(
+            Command::Card(kordlet_domain::command::card::Cmd::PinAttachment {
+                card_id: id.clone(),
+                attachment_id: attachment,
+                body: v1,
+            }),
+            Actor::new("owner"),
+        ))
+        .await
+        .map_err(ApiError::from)?;
+    card_after(&state, &id)
+}
+
+async fn delete_attachment(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path((id, attachment)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, V2Error> {
+    require_owner(&caller)?;
+    let key = mutation_key(&state, &headers)?;
+    state.controller.live().card(&id).ok_or(ApiError::NotFound)?;
+    let mut v1 = Map::new();
+    v1.insert("idempotency_key".into(), json!(format!("v2:{key}")));
+    state
+        .controller
+        .submit(Submission::new(
+            Command::Card(kordlet_domain::command::card::Cmd::RemoveAttachment {
+                card_id: id.clone(),
+                attachment_id: attachment,
+                body: v1,
+            }),
+            Actor::new("owner"),
+        ))
+        .await
+        .map_err(ApiError::from)?;
+    card_after(&state, &id)
+}
+
 /// The OpenAPI 3.1 document of the typed `/api/v2` routes: the shapes of `kordlet_types::api` as components, the
 /// paths with their bodies and answers, the error envelope on every failure.
 pub fn openapi() -> Value {
@@ -640,6 +1040,8 @@ pub fn openapi() -> Value {
         }
         ok
     };
+    let aid = json!([{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}},
+        {"name": "attachment", "in": "path", "required": true, "schema": {"type": "string"}}]);
     let id = json!([{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}]);
     let mutation = json!([
         {"name": "Idempotency-Key", "in": "header", "required": true,
@@ -678,6 +1080,31 @@ pub fn openapi() -> Value {
             "/api/v2/cards/{id}/steers": {"post": {"operationId": "steerCard", "parameters": both(&id, &mutation),
                 "requestBody": body("SteerRequest"),
                 "responses": with_failure(answer("202", "SteerView", "Where the steer stands"))}},
+            "/api/v2/cards/{id}/attachments": {
+                "get": {"operationId": "listCardAttachments", "parameters": id,
+                    "responses": with_failure(answer("200", "CardAttachmentPage", "The files the card holds, oldest first"))},
+                "post": {"operationId": "attachToCard", "description": "Raw bytes of a PNG, JPEG, WebP, GIF or PDF file (at most 10 MB) with its media type as Content-Type; the type is read from the bytes. 201 for a new file, 200 when the key was seen before.",
+                    "parameters": both(&both(&id, &mutation), &json!([{"name": "name", "in": "query", "schema": {"type": "string"}}])),
+                    "requestBody": {"required": true, "content": {
+                        "image/png": {"schema": {"type": "string", "format": "binary"}},
+                        "image/jpeg": {"schema": {"type": "string", "format": "binary"}},
+                        "image/webp": {"schema": {"type": "string", "format": "binary"}},
+                        "image/gif": {"schema": {"type": "string", "format": "binary"}},
+                        "application/pdf": {"schema": {"type": "string", "format": "binary"}}}},
+                    "responses": with_failure(answer("201", "CardAttachment", "The file, pinned"))}
+            },
+            "/api/v2/cards/{id}/attachments/{attachment}": {
+                "get": {"operationId": "getCardAttachment", "parameters": aid,
+                    "responses": with_failure(answer("200", "CardAttachment", "The file's details"))},
+                "delete": {"operationId": "removeCardAttachment", "parameters": both(&aid, &mutation),
+                    "responses": with_failure(answer("200", "CardView", "The card without the file"))}
+            },
+            "/api/v2/cards/{id}/attachments/{attachment}/file": {"get": {"operationId": "getCardAttachmentFile",
+                "parameters": aid, "responses": with_failure(json!({"200": {"description": "The file's bytes under their own media type",
+                    "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}}}))}},
+            "/api/v2/cards/{id}/attachments/{attachment}/pin": {"post": {"operationId": "pinCardAttachment",
+                "parameters": both(&aid, &mutation), "requestBody": body("CardAttachmentPin"),
+                "responses": with_failure(answer("200", "CardView", "The card with the file pinned or unpinned"))}},
             "/api/v2/runs/{id}": {"get": {"operationId": "getRun", "parameters": id,
                 "responses": with_failure(answer("200", "RunView", "The run with its steps"))}},
             "/api/v2/stream": {"get": {"operationId": "stream", "parameters": [
@@ -708,4 +1135,20 @@ pub fn routes() -> axum::Router<crate::state::AppState> {
         .route("/api/v2/cards/{id}/move", post(post_move))
         .route("/api/v2/cards/{id}/steers", post(post_steer))
         .route("/api/v2/cards/{id}/accept", post(post_accept))
+        .route(
+            "/api/v2/cards/{id}/attachments",
+            get(get_attachments).post(post_attachment),
+        )
+        .route(
+            "/api/v2/cards/{id}/attachments/{attachment}",
+            get(get_attachment).delete(delete_attachment),
+        )
+        .route(
+            "/api/v2/cards/{id}/attachments/{attachment}/file",
+            get(get_attachment_file),
+        )
+        .route(
+            "/api/v2/cards/{id}/attachments/{attachment}/pin",
+            post(post_attachment_pin),
+        )
 }

@@ -10,6 +10,7 @@ import { pushTarget, type PushTarget } from "./payload";
 
 /** Shows a notification that arrives while the app is open. */
 export function configureNotifications() {
+  if (Platform.OS === "web") return;
   Notifications.setNotificationHandler({
     handleNotification: async () => ({
       shouldShowBanner: true,
@@ -67,6 +68,7 @@ export async function enablePush(): Promise<PushSetup> {
  * Answers the function that stops listening.
  */
 export function onNotificationTap(open: (target: PushTarget) => void): () => void {
+  if (Platform.OS === "web") return () => {};
   const handle = (response: Notifications.NotificationResponse | null | undefined) => {
     if (!response || response.actionIdentifier !== Notifications.DEFAULT_ACTION_IDENTIFIER) return;
     open(pushTarget(response.notification.request.content.data));

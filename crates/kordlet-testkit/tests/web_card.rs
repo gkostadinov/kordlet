@@ -101,6 +101,9 @@ async fn the_card_page_runs_in_a_browser_against_a_rust_controller() {
         &Step::from_v1(&json!({"id": "job-live", "run_id": "run-live", "project": "demo",
             "stage": "implement", "title": "Do it", "harness": "claude", "status": "running",
             "worker_id": "worker-1", "attempt": 1, "max_attempts": 2, "cycle": 1,
+            // The browser exercises a running step; without a deadline the controller's next tick recovers it as
+            // expired work. Keep the fixture leased for twice the browser test's 60-second timeout.
+            "lease_until": (now.0 / TsUs::SECOND) + 120,
             "started_at": iso(500), "created_at": iso(3000)}))
         .unwrap(),
     );

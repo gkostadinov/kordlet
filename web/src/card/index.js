@@ -10,6 +10,8 @@ import { AREAS, el, toast } from "../shell/index.js";
 import { timeBar } from "../time/index.js";
 import { createTranscript, deliveryText } from "../transcript/index.js";
 import { waitingPanel } from "./waiting.js";
+import { stepAttachmentsText } from "./attachments.js";
+import { attachmentsPanel } from "./panel.js";
 
 /** @typedef {import("../../core/types").CardView} CardView */
 /** @typedef {import("../../core/types").RunView} RunView */
@@ -131,10 +133,12 @@ function show(app, page, id) {
     b.addEventListener("click", () => selectTab(name));
     tabs.append(b);
   }
+  const atts = attachmentsPanel(app, id);
+  const received = el("section", { class: "step-atts", "aria-label": "Attachments each step received", hidden: "" });
   const steer = steerForm(app, id);
   const agent = agentPicker(app, id);
   const waiting = waitingPanel(app, id);
-  page.replaceChildren(el("header", { class: "card-head" }, [el("div", {}, [title, meta]), close]), waiting.el, agent, steps, tabs, panes, steer.el);
+  page.replaceChildren(el("header", { class: "card-head" }, [el("div", {}, [title, meta]), close]), waiting.el, agent, atts.el, steps, received, tabs, panes, steer.el);
   close.addEventListener("click", () => {
     history.pushState(null, "", globalThis.location.pathname + globalThis.location.search);
     globalThis.dispatchEvent(new HashChangeEvent("hashchange"));
@@ -164,6 +168,17 @@ function show(app, page, id) {
   function renderHead(card) {
     title.textContent = card.title;
     meta.textContent = `${card.project} · ${laneName(card.lane)} · ${cardState(card).text}`;
+    atts.set(card);
+  }
+
+  /** The files each step of the run received, from the step's own `attachments`. */
+  function renderReceived() {
+    const rows = (run?.steps ?? [])
+      .map((s) => [s, stepAttachmentsText(s)])
+      .filter(([, text]) => text)
+      .map(([s, text]) => el("li", {}, [el("span", { class: "step-atts-step", text: stepLabel(/** @type {any} */ (s)) }), el("span", { class: "step-atts-files", text: String(text) })]));
+    received.hidden = rows.length === 0;
+    received.replaceChildren(...(rows.length ? [el("h3", { text: "Attachments the steps received" }), el("ul", {}, rows)] : []));
   }
 
   /** @param {string | null} next */
@@ -189,6 +204,7 @@ function show(app, page, id) {
   let stepsDrawn = "";
   function renderSteps() {
     const list = run?.steps ?? [];
+    renderReceived();
     const key = `${stepId}|${list.map((s) => `${s.id}:${s.status}:${s.attempt}:${profileLabel(s)}`).join(",")}`;
     if (key === stepsDrawn) return;
     stepsDrawn = key;
@@ -261,6 +277,7 @@ function show(app, page, id) {
     closed = true;
     unsubscribe();
     waiting.close();
+    atts.destroy();
     transcript?.destroy();
   };
 }

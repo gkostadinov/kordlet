@@ -837,6 +837,9 @@ pub fn commit_brainstorm(
         .flags
         .on(kordlet_types::Flag::PlanDedupe)
         .then(|| brainstorm_search(ctx.view, draft));
+    // The draft's files, by reference: every card of the plan holds them (pinned), so they stay the cards' after the
+    // draft is deleted. No byte is copied.
+    let inherited = crate::brainstorm::inherited_attachments(draft, &now);
     let mut work = Work::new(ctx);
     let mut cards: Vec<Value> = Vec::new();
     for (task, (_, card_id)) in tasks.iter().zip(&ids) {
@@ -873,6 +876,9 @@ pub fn commit_brainstorm(
                 "revision": draft.get("revision").cloned().unwrap_or(Value::Null)},
             "approved_plan_task": Value::Object(task.clone()), "depends_on_cards": depends_on,
         }));
+        if !inherited.is_empty() {
+            card.insert("attachments".to_string(), Value::Array(inherited.clone()));
+        }
         if let Some((head, searched)) = &dedupe {
             // Against the cards already made in this commit too: two tasks of one plan can repeat each other.
             let seen = work.view();
@@ -1049,6 +1055,205 @@ pub fn update(ctx: &mut Ctx<'_>, card_id: &str, body: &Map<String, Value>) -> Re
     work.put_card(card);
     let shown = work.raw(card_id)?;
     let shown = public_pure_on(&work.view(), work.ctx.config, work.ctx.now, shown)?;
+    work.d.reply = Reply::V1(Value::Object(shown));
+    Ok(work.finish())
+}
+
+// --- attachments --------------------------------------------------------------------------------------------------
+
+/// The most files one card holds, inherited and uploaded: the bound of a draft's uploads.
+pub const MAX_CARD_ATTACHMENTS: usize = 100;
+
+/// The refusal of every attachment action on a card in Trash.
+pub const CARD_IN_TRASH: &str = "This card is in Trash; restore it first";
+
+/// The setting that records an owner's attachment action under its idempotency key.
+fn attachment_receipt_key(card_id: &str, body: &Doc, required: bool) -> Result<Option<String>, Rejection> {
+    let key = match body.get("idempotency_key") {
+        None | Some(Value::Null) if !required => return Ok(None),
+        Some(Value::String(k)) if (1..=160).contains(&k.chars().count()) && !k.chars().any(|c| (c as u32) < 32) => k,
+        _ => return bad("Invalid attachment idempotency key"),
+    };
+    let digest = sha256(format!("{card_id}\0{key}").as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(Some(format!("card_attachment_request:{hex}")))
+}
+
+/// A receipt recorded before: `Some(true)` when it records this same request, `Some(false)` for another one.
+fn prior_receipt(view: &dyn View, key: Option<&str>, request: &Value) -> Result<bool, Rejection> {
+    match key.and_then(|k| view.setting(k)).filter(truthy) {
+        None => Ok(false),
+        Some(previous) if previous == *request => Ok(true),
+        Some(_) => Err(Rejection::Conflict(
+            "Attachment key was used for another request".to_string(),
+        )),
+    }
+}
+
+/// The card an attachment action changes: it exists and is not in Trash.
+fn attachable(view: &dyn View, card_id: &str) -> Result<Doc, Rejection> {
+    let card = raw_in(view, card_id)?;
+    if truthy_at(&card, "deleted_at") {
+        return Err(Rejection::Conflict(CARD_IN_TRASH.to_string()));
+    }
+    Ok(card)
+}
+
+/// A card's `attachments` list.
+pub fn attachments_of(card: &Doc) -> Vec<Value> {
+    card.get("attachments")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// What the routes answer for one of a card's files: the recorded details ([`crate::brainstorm::attachment_view`])
+/// with the card, and how the card holds it (`pinned`, `source`, `added_at`, the `draft_id` it came from).
+pub fn attachment_entry_view(view: &dyn View, card_id: &str, entry: &Value) -> Value {
+    let id = entry.get("id").and_then(Value::as_str).unwrap_or_default();
+    let doc = view
+        .entity(crate::brainstorm::ATTACHMENT_KIND, id)
+        .unwrap_or_else(|| entry.clone());
+    let mut out = match crate::brainstorm::attachment_view(&doc) {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    out.insert("card_id".to_string(), json!(card_id));
+    for key in ["pinned", "source", "added_at", "draft_id"] {
+        if let Some(value) = entry.get(key) {
+            out.insert(key.to_string(), value.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+/// The owner's upload to a card, whose bytes the facade already stored after checking them: `facts` holds `name`,
+/// `type`, `size`, `sha256` and `uploader` (checked again, as a draft's upload is) and may hold an
+/// `idempotency_key`, under which the same file sent again answers the attachment it made. The new file is pinned.
+pub fn attach(ctx: &mut Ctx<'_>, card_id: &str, facts: &Map<String, Value>) -> Result<Decision, Rejection> {
+    identifier(card_id, "card id")?;
+    let key = attachment_receipt_key(card_id, facts, false)?;
+    let sha = facts.get("sha256").cloned().unwrap_or(Value::Null);
+    if let Some(Value::Object(previous)) = key.as_deref().and_then(|k| ctx.view.setting(k)) {
+        let same = previous.get("action") == Some(&json!("attach"))
+            && previous.get("card_id") == Some(&json!(card_id))
+            && previous.get("sha256") == Some(&sha);
+        if !same {
+            return Err(Rejection::Conflict(
+                "Attachment key was used for another request".to_string(),
+            ));
+        }
+        let id = previous.get("attachment_id").cloned().unwrap_or(Value::Null);
+        let card = raw_in(ctx.view, card_id)?;
+        let entry = attachments_of(&card)
+            .into_iter()
+            .find(|e| e.get("id") == Some(&id))
+            .or_else(|| {
+                ctx.view
+                    .entity(crate::brainstorm::ATTACHMENT_KIND, id.as_str().unwrap_or_default())
+            })
+            .ok_or(Rejection::NotFound)?;
+        return Ok(Decision::reply(Reply::V1(attachment_entry_view(
+            ctx.view, card_id, &entry,
+        ))));
+    }
+    let mut card = attachable(ctx.view, card_id)?;
+    let mut entries = attachments_of(&card);
+    if entries.len() >= MAX_CARD_ATTACHMENTS {
+        return Err(Rejection::Conflict(
+            "This card reached its file limit; remove a file first".to_string(),
+        ));
+    }
+    let project = text(&card, "project").unwrap_or_default().to_string();
+    let (id, doc) = crate::brainstorm::new_attachment(ctx, facts, ("card_id", card_id), &project)?;
+    let entry = crate::brainstorm::card_attachment_entry(
+        &Value::Object(doc.clone()),
+        crate::brainstorm::SOURCE_CARD,
+        None,
+        &now_text(ctx.now),
+    );
+    entries.push(entry.clone());
+    card.insert("attachments".to_string(), Value::Array(entries));
+    let mut work = Work::new(ctx);
+    work.push(Some(fields_set(crate::brainstorm::ATTACHMENT_KIND, &id, doc, vec![])));
+    work.put_card(card);
+    if let Some(key) = key {
+        work.set_setting(
+            &key,
+            json!({"action": "attach", "card_id": card_id, "sha256": sha, "attachment_id": id}),
+        );
+    }
+    work.d.reply = Reply::V1(attachment_entry_view(&work.view(), card_id, &entry));
+    Ok(work.finish())
+}
+
+/// The owner pins (every stage job of the card receives it) or unpins (it stays in the card's history only) one of
+/// the card's files: `{pinned, idempotency_key}`. Answers the card.
+pub fn pin_attachment(
+    ctx: &mut Ctx<'_>,
+    card_id: &str,
+    attachment_id: &str,
+    body: &Map<String, Value>,
+) -> Result<Decision, Rejection> {
+    let exact = body.len() == 2 && body.contains_key("idempotency_key");
+    let Some(pinned) = body.get("pinned").and_then(Value::as_bool).filter(|_| exact) else {
+        return bad("Pinning requires pinned (true or false) and idempotency_key");
+    };
+    let request = json!({"action": if pinned { "pin" } else { "unpin" }, "card_id": card_id,
+        "attachment_id": attachment_id});
+    edit_attachment(ctx, card_id, attachment_id, body, &request, |entries, index| {
+        if let Some(Value::Object(entry)) = entries.get_mut(index) {
+            entry.insert("pinned".to_string(), json!(pinned));
+        }
+    })
+}
+
+/// The owner removes one of the card's files from the card: no stage job receives it again. Its record, its bytes
+/// and the events that added and changed it are kept. `{idempotency_key}`. Answers the card.
+pub fn remove_attachment(
+    ctx: &mut Ctx<'_>,
+    card_id: &str,
+    attachment_id: &str,
+    body: &Map<String, Value>,
+) -> Result<Decision, Rejection> {
+    if body.len() != 1 || !body.contains_key("idempotency_key") {
+        return bad("Removing an attachment requires only an idempotency_key");
+    }
+    let request = json!({"action": "remove", "card_id": card_id, "attachment_id": attachment_id});
+    edit_attachment(ctx, card_id, attachment_id, body, &request, |entries, index| {
+        entries.remove(index);
+    })
+}
+
+fn edit_attachment(
+    ctx: &mut Ctx<'_>,
+    card_id: &str,
+    attachment_id: &str,
+    body: &Doc,
+    request: &Value,
+    change: impl FnOnce(&mut Vec<Value>, usize),
+) -> Result<Decision, Rejection> {
+    identifier(card_id, "card id")?;
+    let key = attachment_receipt_key(card_id, body, true)?;
+    let mut work = Work::new(ctx);
+    if !prior_receipt(&work.view(), key.as_deref(), request)? {
+        if !kordlet_types::api::common::attachment::is_attachment_id(attachment_id) {
+            return Err(Rejection::NotFound);
+        }
+        let mut card = attachable(&work.view(), card_id)?;
+        let mut entries = attachments_of(&card);
+        let index = entries
+            .iter()
+            .position(|e| e.get("id").and_then(Value::as_str) == Some(attachment_id))
+            .ok_or(Rejection::NotFound)?;
+        change(&mut entries, index);
+        card.insert("attachments".to_string(), Value::Array(entries));
+        work.put_card(card);
+        if let Some(key) = key {
+            work.set_setting(&key, request.clone());
+        }
+    }
+    let shown = public_pure_on(&work.view(), work.ctx.config, work.ctx.now, work.raw(card_id)?)?;
     work.d.reply = Reply::V1(Value::Object(shown));
     Ok(work.finish())
 }
@@ -3683,5 +3888,218 @@ mod tests {
             public(&w.view, &w.config, w.now, raw, &PublicInputs::default()),
             refused("Project is not enrolled")
         );
+    }
+
+    // --- attachments --------------------------------------------------------------------------------------------
+
+    const SHA_A: &str = "ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12";
+    const SHA_B: &str = "cd34cd34cd34cd34cd34cd34cd34cd34cd34cd34cd34cd34cd34cd34cd34cd34";
+
+    fn upload_facts(extra: Value) -> Doc {
+        let mut facts = obj(
+            json!({"name": "shot.png", "type": "image/png", "size": 1234, "sha256": SHA_A,
+            "uploader": "operator"}),
+        );
+        facts.extend(obj(extra));
+        facts
+    }
+
+    fn card_attach(w: &mut World, card_id: &str, extra: Value) -> Result<Value, Rejection> {
+        let facts = upload_facts(extra);
+        let decision = w.run(|_, ctx| attach(ctx, card_id, &facts))?;
+        let Reply::V1(value) = decision.reply else {
+            panic!("a reply")
+        };
+        Ok(value)
+    }
+
+    fn pin(w: &mut World, card_id: &str, attachment: &str, pinned: bool, key: &str) -> Result<Decision, Rejection> {
+        let body = obj(json!({"pinned": pinned, "idempotency_key": key}));
+        w.run(|_, ctx| pin_attachment(ctx, card_id, attachment, &body))
+    }
+
+    fn unattach(w: &mut World, card_id: &str, attachment: &str, key: &str) -> Result<Decision, Rejection> {
+        let body = obj(json!({"idempotency_key": key}));
+        w.run(|_, ctx| remove_attachment(ctx, card_id, attachment, &body))
+    }
+
+    fn a_card(w: &mut World) -> String {
+        id_of(
+            &w.create(json!({"project": "demo", "title": "Card", "description": "Do it"}))
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn every_card_of_a_committed_plan_inherits_the_drafts_files_by_reference() {
+        let mut w = World::new();
+        let shot = json!({"id": "attachment-00000000000000000000000000000001", "name": "shot.png", "type": "image/png",
+            "kind": "image", "size": 1234, "sha256": SHA_A});
+        let spec = json!({"id": "attachment-00000000000000000000000000000002", "name": "spec.pdf",
+            "type": "application/pdf", "kind": "pdf", "size": 99, "sha256": SHA_B});
+        // Two messages; the second sends the screenshot again: each file is inherited once, in the order sent.
+        let with_files = draft(json!({"messages": [
+            {"id": "m1", "role": "user", "text": "Look", "attachments": [shot]},
+            {"id": "m2", "role": "assistant", "text": "Seen"},
+            {"id": "m3", "role": "user", "text": "And", "attachments": [spec, shot]}]}));
+        let decision = w
+            .run(|_, ctx| commit_brainstorm(ctx, &with_files, &plan(), &crate::command::run::ActionContext::owner()))
+            .unwrap();
+        // No attachment record or blob is made: the cards hold the draft's own references.
+        assert!(
+            !decision
+                .events
+                .iter()
+                .any(|e| format!("{:?}", e.event).contains("\"attachment\"")),
+            "no attachment record is written"
+        );
+        let Reply::V1(reply) = decision.reply else {
+            panic!("a reply")
+        };
+        let added = now_text(w.now);
+        for card in reply["cards"].as_array().unwrap() {
+            let stored = w.card(card["id"].as_str().unwrap());
+            let list = stored["attachments"].as_array().unwrap();
+            assert_eq!(list.len(), 2, "{list:?}");
+            for (entry, reference) in list.iter().zip([&shot, &spec]) {
+                for key in ["id", "name", "type", "kind", "size", "sha256"] {
+                    assert_eq!(entry[key], reference[key], "{key}");
+                }
+                assert_eq!(entry["pinned"], true);
+                assert_eq!(entry["source"], "brainstorm");
+                assert_eq!(entry["draft_id"], "draft-1");
+                assert_eq!(entry["added_at"], json!(added));
+            }
+            // A later job of the card receives both, newest first.
+            let (carried, omitted) = crate::brainstorm::card_job_attachments(&stored);
+            let ids: Vec<&str> = carried.iter().map(|a| a["id"].as_str().unwrap()).collect();
+            assert_eq!(ids, [spec["id"].as_str().unwrap(), shot["id"].as_str().unwrap()]);
+            assert_eq!(omitted, 0);
+        }
+        // A draft without files makes cards without the field.
+        let mut w = World::new();
+        let plain = approve(&mut w, &draft(json!({})), &crate::command::run::ActionContext::owner()).unwrap();
+        assert!(plain.iter().all(|c| !c.contains_key("attachments")));
+    }
+
+    #[test]
+    fn the_owner_attaches_pins_unpins_and_removes_a_file_and_the_record_stays() {
+        let mut w = World::new();
+        let card = a_card(&mut w);
+        let answer = card_attach(&mut w, &card, json!({"idempotency_key": "up-1"})).unwrap();
+        let aid = answer["id"].as_str().unwrap().to_string();
+        assert!(kordlet_types::api::common::attachment::is_attachment_id(&aid), "{aid}");
+        for (key, value) in [
+            ("card_id", json!(card)),
+            ("project", json!("demo")),
+            ("pinned", json!(true)),
+            ("source", json!("card")),
+            ("sha256", json!(SHA_A)),
+            ("uploaded_by", json!("operator")),
+            ("pdf_metadata_kept", json!(false)),
+        ] {
+            assert_eq!(answer[key], value, "{key}");
+        }
+        let record = w.doc(&crate::brainstorm::ATTACHMENT_KIND, &aid);
+        assert_eq!(record["card_id"], json!(card));
+        assert!(!record.contains_key("draft_id"));
+        assert_eq!(w.card(&card)["attachments"][0]["pinned"], true);
+        // The same upload again under its key answers the same file and records nothing.
+        let facts = upload_facts(json!({"idempotency_key": "up-1"}));
+        let replay = w.run(|_, ctx| attach(ctx, &card, &facts)).unwrap();
+        assert!(replay.events.is_empty(), "a replay records nothing");
+        let Reply::V1(replayed) = replay.reply else {
+            panic!("a reply")
+        };
+        assert_eq!(replayed["id"], json!(aid));
+        assert_eq!(w.card(&card)["attachments"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            card_attach(&mut w, &card, json!({"idempotency_key": "up-1", "sha256": SHA_B})).unwrap_err(),
+            Rejection::Conflict("Attachment key was used for another request".into())
+        );
+        // Unpin, then the same key again is a replay; the same key for pinning is another request.
+        let unpinned = pin(&mut w, &card, &aid, false, "pin-1").unwrap();
+        let Reply::V1(shown) = &unpinned.reply else {
+            panic!("a reply")
+        };
+        assert_eq!(shown["id"], json!(card));
+        assert_eq!(shown["attachments"][0]["pinned"], false);
+        let replay = pin(&mut w, &card, &aid, false, "pin-1").unwrap();
+        assert!(replay.events.is_empty(), "a replay records nothing");
+        assert_eq!(
+            pin(&mut w, &card, &aid, true, "pin-1").unwrap_err(),
+            Rejection::Conflict("Attachment key was used for another request".into())
+        );
+        pin(&mut w, &card, &aid, true, "pin-2").unwrap();
+        assert_eq!(w.card(&card)["attachments"][0]["pinned"], true);
+        // Remove: the card no longer holds it; its record (and so its history) stays.
+        let removed = unattach(&mut w, &card, &aid, "rm-1").unwrap();
+        let Reply::V1(shown) = &removed.reply else {
+            panic!("a reply")
+        };
+        assert_eq!(shown["attachments"], json!([]));
+        assert!(unattach(&mut w, &card, &aid, "rm-1").unwrap().events.is_empty());
+        assert_eq!(unattach(&mut w, &card, &aid, "rm-2").unwrap_err(), Rejection::NotFound);
+        assert_eq!(w.doc(&crate::brainstorm::ATTACHMENT_KIND, &aid)["sha256"], json!(SHA_A));
+    }
+
+    #[test]
+    fn attachment_actions_refuse_bad_requests_unknown_files_and_a_card_in_trash() {
+        let mut w = World::new();
+        let card = a_card(&mut w);
+        let bad = |m: &str| Rejection::BadRequest(m.to_string());
+        for (extra, message) in [
+            (json!({"name": ""}), "Invalid attachment name"),
+            (json!({"type": "image/svg+xml"}), "Unsupported attachment type"),
+            (json!({"size": 0}), "Attachment size is out of range"),
+            (json!({"size": 10 * 1024 * 1024 + 1}), "Attachment size is out of range"),
+            (json!({"sha256": "XYZ"}), "Invalid attachment checksum"),
+            (json!({"idempotency_key": ""}), "Invalid attachment idempotency key"),
+        ] {
+            assert_eq!(
+                card_attach(&mut w, &card, extra.clone()).unwrap_err(),
+                bad(message),
+                "{extra}"
+            );
+        }
+        assert_eq!(
+            card_attach(&mut w, "card-missing", json!({})).unwrap_err(),
+            Rejection::NotFound
+        );
+        let aid = card_attach(&mut w, &card, json!({})).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        for body in [
+            json!({"pinned": true}),
+            json!({"pinned": "yes", "idempotency_key": "k"}),
+            json!({"pinned": true, "idempotency_key": "k", "x": 1}),
+        ] {
+            let body = obj(body);
+            assert_eq!(
+                w.run(|_, ctx| pin_attachment(ctx, &card, &aid, &body)).unwrap_err(),
+                bad("Pinning requires pinned (true or false) and idempotency_key")
+            );
+        }
+        let extra = obj(json!({"idempotency_key": "k", "purge": true}));
+        assert_eq!(
+            w.run(|_, ctx| remove_attachment(ctx, &card, &aid, &extra)).unwrap_err(),
+            bad("Removing an attachment requires only an idempotency_key")
+        );
+        let other = "attachment-0000000000000000000000000000ffff";
+        assert_eq!(pin(&mut w, &card, other, false, "k1").unwrap_err(), Rejection::NotFound);
+        assert_eq!(
+            pin(&mut w, &card, "artifact-1", false, "k2").unwrap_err(),
+            Rejection::NotFound
+        );
+        // In Trash: no upload, pin or removal until the owner restores the card.
+        w.view.apply_events(&[crate::entities::settings::put(
+            &trash::lifecycle_key(&card),
+            json!({"deleted_at": "2026-12-15T00:00:00Z"}),
+        )]);
+        let in_trash = Rejection::Conflict(CARD_IN_TRASH.to_string());
+        assert_eq!(card_attach(&mut w, &card, json!({})).unwrap_err(), in_trash);
+        assert_eq!(pin(&mut w, &card, &aid, false, "k3").unwrap_err(), in_trash);
+        assert_eq!(unattach(&mut w, &card, &aid, "k4").unwrap_err(), in_trash);
     }
 }
