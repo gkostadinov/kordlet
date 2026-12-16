@@ -17,6 +17,48 @@ use crate::session_links::valid_session_id;
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ClaudeMapper;
 
+/// COMPUTER-USE-EVIDENCE-01: only fresh tool results, associated with their remembered canonical tool names.
+pub(crate) fn session_screenshots(
+    event: &Value,
+    state: &TranscriptState,
+    now: f64,
+    granted: bool,
+) -> Vec<crate::events::ExecEvent> {
+    if !granted
+        || event.get("type").and_then(Value::as_str) != Some("user")
+        || event.get("isReplay") == Some(&Value::Bool(true))
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for block in event
+        .pointer("/message/content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(64)
+    {
+        if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+            continue;
+        }
+        let Some(tool) = block
+            .get("tool_use_id")
+            .and_then(Value::as_str)
+            .and_then(|id| state.tools.get(id))
+            .and_then(|e| e.tool.as_ref())
+        else {
+            continue;
+        };
+        out.extend(crate::events::session_screenshots(
+            block.get("content").unwrap_or(&Value::Null),
+            now,
+            &tool.name,
+            granted,
+        ));
+    }
+    out
+}
+
 fn text_of(value: Option<&Value>) -> Option<&str> {
     value.and_then(Value::as_str).filter(|s| !s.trim().is_empty())
 }

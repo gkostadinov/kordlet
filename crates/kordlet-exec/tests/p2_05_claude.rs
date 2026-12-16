@@ -1557,3 +1557,43 @@ cat >/dev/null
         }
     }
 }
+
+// COMPUTER-USE-EVIDENCE-01: recorded synthetic stream-json tool blocks; no real CLI or screen is used.
+#[tokio::test]
+async fn session_screenshots_claude_records_only_granted_fresh_tool_results() {
+    for granted in [false, true] {
+        let lines: Vec<String> = [
+            serde_json::json!({"type":"system","subtype":"init","session_id":SESSION}),
+            serde_json::json!({"type":"assistant","message":{"id":"message-screen","content":[{"type":"tool_use","id":"screen-1","name":"mcp__computer__screenshot","input":{}}]}}),
+            serde_json::json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"screen-1","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"c2Vzc2lvbi1pbWFnZQ=="}}]}]}}),
+            // Replayed tool output is already evidence of the original session, not a new screenshot.
+            serde_json::json!({"type":"user","isReplay":true,"message":{"content":[{"type":"tool_result","tool_use_id":"screen-1","content":[{"type":"image","data":"c2Vzc2lvbi1pbWFnZQ=="}]}]}}),
+            serde_json::json!({"type":"result","subtype":"success","result":"Reviewed","session_id":SESSION}),
+        ].iter().map(ToString::to_string).collect();
+        let bin = bin_dir();
+        let runner = Arc::new(ScriptedRunner::new([scripted(&lines, 0)]));
+        let mut exec = ClaudeCli::new(options(bin.path(), runner, stream_config()));
+        let mut spec = SessionSpec::new("implement", std::env::temp_dir(), "Inspect the page");
+        spec.computer_use = granted;
+        let events = run_to_end(&mut exec, spec).await;
+        let images: Vec<_> = events
+            .iter()
+            .filter_map(|e| {
+                if let ExecEvent::SessionScreenshot(i) = e {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(images.len(), usize::from(granted));
+        if granted {
+            assert_eq!(images[0].bytes, b"session-image");
+        }
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ExecEvent::Entry(e) if e.output.as_deref() == Some("[image]")))
+        );
+    }
+}

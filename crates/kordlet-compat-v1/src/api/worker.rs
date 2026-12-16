@@ -152,8 +152,11 @@ async fn claim(state: &AppState, worker: &str, interactive: bool) -> Result<Resp
 async fn upload_artifact(state: &AppState, worker: &str, request: Map<String, Value>) -> Result<Response, ApiError> {
     // v1 checks the lease before it looks at the bytes, so a caller without one stores nothing.
     let live = state.controller.live();
-    kordlet_domain::lease::check_body(&*live, worker, &request, now(state), false).map_err(ApiError::from)?;
+    kordlet_domain::complete::check_artifact_lease(&*live, worker, &request, now(state)).map_err(ApiError::from)?;
     let raw = decode_artifact(&request);
+    let body = artifact_body(&request, raw.as_deref());
+    // The decoded size (including base64 padding edge cases) is checked before any cancelled upload reaches CAS.
+    kordlet_domain::complete::check_artifact_lease(&*live, worker, &body, now(state)).map_err(ApiError::from)?;
     if let Some(raw) = &raw
         && (1..=MAX_ARTIFACT).contains(&(raw.len() as u64))
     {
@@ -164,7 +167,6 @@ async fn upload_artifact(state: &AppState, worker: &str, request: Map<String, Va
             .map_err(|_| ApiError::Internal)?
             .map_err(|_| ApiError::Internal)?;
     }
-    let body = artifact_body(&request, raw.as_deref());
     let command = Command::Worker(Cmd::UploadArtifactMeta {
         worker_id: worker.to_string(),
         body,

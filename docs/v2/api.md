@@ -75,6 +75,44 @@ Most read routes are for the owner only.
 
 ## Computer-use requests
 
+### Advisory session screenshots (COMPUTER-USE-EVIDENCE-01)
+
+The existing step result and artifact APIs carry session screenshots; there is no separate evidence store or new
+route. Detailed run results (`GET /api/v1/runs/<id>`, also used by the web and phone evidence views) expose
+`step.result.data.session_screenshots`:
+
+```json
+{"seen": 30, "kept": 24, "skipped": 6, "receipts": []}
+```
+
+`receipts` contains the existing `EvidenceReceipt` objects with `kind: "screenshot"`, `status: "captured"` and
+`observed.label: "live_capture"`. Each receipt's content id covers the full body: `subject` is the step id,
+`scope.commit` is the attempt's resulting head, `scope.attempt` is its attempt number, `artifacts` contains the image
+SHA-256, and `at_us` is its session observation time. `observed` includes `source: "agent_session"`, `session_time`
+(RFC 3339), `session_id`, canonical `tool`, `requested_level`, `sequence`, `file` and `bytes`. Existing
+`step.result.artifacts` references identify the uploaded PNGs. Consumers sort receipts by `at_us` and show stale
+when `scope.commit` differs from the current head. The receipt explicitly does not establish an independent
+capture or correctness. Empty receipts are valid and advisory; absence never creates an evidence failure.
+
+Only computer-use grants collect images. Limits are 24 images, 8 MiB per image and 96 MiB per attempt, with blank
+or corrupt images skipped. The worker preserves the first and last eligible observations and samples intermediate
+observations across the session; bounded-spool thinning applies to long sessions. `seen` counts returned image
+blocks; `kept` counts verified uploads; `skipped = seen - kept`, including privacy, size, validation and upload
+rejections. See [security.md](security.md) for redaction and privacy limits.
+
+Owner-input stops retain their results in `attempt_history[].result`. A cancelled step remains cancelled and
+retains its verified screenshot result. The existing worker artifact upload permits the same fenced worker and
+lease to finish `session-screenshot-*.png` uploads after cancellation only for a computer-use step; ordinary
+artifact uploads remain refused after cancellation. This cleanup ends 120 seconds after the lease's existing
+deadline/grace or when that attempt's screenshot result is finalized, whichever comes first; cancelled uploads
+also enforce the 8 MiB image bound before storage. Empty collections retain their counts as well. No additional
+authority to execute or resume is granted.
+Review context includes intact current-head receipts, counts and artifact references marked
+`source: "agent_session"` with `receipt_id`, including matching stopped attempts. The worker verifies artifact
+ownership and checksums before passing private paths and receipts to the reviewer. Independent capture inputs keep
+their existing verifier semantics. The typed `/api/v2` request and response schemas are unchanged, so
+`openapi.json` requires no regeneration for this result-data extension.
+
 A card asks for computer use with a request (COMPUTER-USE-REQUEST-01), `{"level", "apps", "sites"}`, and nothing else:
 
 - `level` is required on a request: `none`, `browser` or `desktop`. A card created without `computer_use` defaults to

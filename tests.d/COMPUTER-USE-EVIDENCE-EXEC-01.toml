@@ -1,0 +1,5 @@
+# COMPUTER-USE-EVIDENCE-01: private tool-image events, bounded payloads and recorded driver wire replays.
+package = "COMPUTER-USE-EVIDENCE-EXEC-01"
+
+[added]
+kordlet-exec = 5

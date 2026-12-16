@@ -309,6 +309,117 @@ pub enum ExecEvent {
     SessionStarted(SessionStart),
     Result(TurnResult),
     Failure(FailureCode),
+    /// COMPUTER-USE-EVIDENCE-01: private tool image, consumed by the worker's existing evidence path only.
+    /// Never serialize image bytes into the transcript, live feed or diagnostic output.
+    #[serde(skip)]
+    SessionScreenshot(SessionScreenshot),
+}
+
+/// A tool-returned image of a session granted computer use. Image validation and privacy processing belong to the
+/// worker. An empty payload reports an invalid/oversized image so its skipped count remains accurate.
+#[derive(Clone)]
+pub struct SessionScreenshot {
+    pub ts: f64,
+    pub tool: String,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
+
+impl std::fmt::Debug for SessionScreenshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionScreenshot")
+            .field("ts", &self.ts)
+            .field("tool", &self.tool)
+            .field("mime_type", &self.mime_type)
+            .field("byte_count", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// The decoded image cap; granted sessions allow a bounded line large enough for its base64 representation.
+pub const SESSION_SCREENSHOT_MAX_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const SESSION_SCREENSHOT_LINE_BYTES: usize = SESSION_SCREENSHOT_MAX_BYTES * 4 / 3 + 64 * 1024;
+
+/// Extracts inline image blocks only from a known computer/browser tool result. It never follows a URL or reads a
+/// tool-supplied path. The grant check precedes traversal and decoding; ordinary sessions collect nothing.
+pub fn session_screenshots(content: &Value, ts: f64, tool: &str, granted: bool) -> Vec<ExecEvent> {
+    // Composite tool containers return the nested browser/computer tool's image directly on their own result.
+    let name = tool.to_ascii_lowercase();
+    let composite = name == "exec" || name.ends_with(".exec") || name.ends_with("__exec");
+    let computer_tool = [
+        "browser",
+        "computer",
+        "playwright",
+        "cua",
+        "screenshot",
+        "node_repl",
+        "eval",
+    ]
+    .iter()
+    .any(|part| name.contains(part));
+    if !granted || name.contains("imagegen") || !(composite || computer_tool) {
+        return Vec::new();
+    }
+    fn visit(value: &Value, depth: usize, ts: f64, tool: &str, out: &mut Vec<ExecEvent>) {
+        if depth > 4 || out.len() >= 64 {
+            return;
+        }
+        if let Some(items) = value.as_array() {
+            for item in items.iter().take(64) {
+                visit(item, depth + 1, ts, tool, out);
+            }
+            return;
+        }
+        let Some(block) = value.as_object() else { return };
+        if matches!(
+            block.get("type").and_then(Value::as_str),
+            Some("image" | "image_url" | "inputImage")
+        ) {
+            let source = block.get("source").unwrap_or(value);
+            let mime = source
+                .get("media_type")
+                .or_else(|| source.get("mimeType"))
+                .or_else(|| source.get("mime_type"))
+                .and_then(Value::as_str)
+                .unwrap_or("image/png");
+            let encoded = source.get("data").and_then(Value::as_str);
+            let url = block
+                .get("url")
+                .or_else(|| block.get("imageUrl"))
+                .or_else(|| {
+                    block
+                        .get("image_url")
+                        .and_then(|v| v.as_str().map(|_| v).or_else(|| v.get("url")))
+                })
+                .and_then(Value::as_str);
+            let (mime, encoded) = if let Some(url) = url {
+                url.strip_prefix("data:")
+                    .and_then(|s| s.split_once(";base64,"))
+                    .map_or((mime, None), |(m, b)| (m, Some(b)))
+            } else {
+                (mime, encoded)
+            };
+            let bytes = encoded
+                .filter(|s| s.len() <= SESSION_SCREENSHOT_MAX_BYTES.div_ceil(3) * 4)
+                .and_then(crate::omp::frames::base64_decode)
+                .filter(|b| b.len() <= SESSION_SCREENSHOT_MAX_BYTES)
+                .unwrap_or_default();
+            out.push(ExecEvent::SessionScreenshot(SessionScreenshot {
+                ts: round_ms(ts),
+                tool: tool.to_string(),
+                mime_type: match mime {
+                    "image/png" | "image/jpeg" | "image/webp" | "image/gif" => mime.to_string(),
+                    _ => "application/octet-stream".into(),
+                },
+                bytes,
+            }));
+        } else if let Some(content) = block.get("content") {
+            visit(content, depth + 1, ts, tool, out);
+        }
+    }
+    let mut out = Vec::new();
+    visit(content, 0, ts, tool, &mut out);
+    out
 }
 
 impl ExecEvent {
@@ -1408,5 +1519,60 @@ mod tests {
         assert!(live.due(LIVE_DELTA_US, 1_000_000));
         assert!(!live.due(LIVE_DELTA_US, 1_010_000));
         assert!(live.due(LIVE_DELTA_US, 1_025_000));
+    }
+}
+
+#[cfg(test)]
+mod session_screenshot_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn session_screenshots_stay_private_and_use_only_tool_image_blocks() {
+        let blocks = json!([
+            {"type":"image","data":"c2Vzc2lvbi1pbWFnZQ==","mimeType":"image/png"},
+            {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,aGk="}},
+            {"type":"text","text":"image"}
+        ]);
+        assert!(session_screenshots(&blocks, 2.0, "browser", false).is_empty());
+        assert!(session_screenshots(&blocks, 2.0, "imagegen", true).is_empty());
+        assert_eq!(session_screenshots(&blocks, 2.0, "functions.exec", true).len(), 2);
+        assert!(session_screenshots(&blocks, 2.0, "functions.exec", false).is_empty());
+        let out = session_screenshots(&blocks, 2.0, "browser", true);
+        assert_eq!(out.len(), 2);
+        let ExecEvent::SessionScreenshot(first) = &out[0] else {
+            panic!("image expected")
+        };
+        assert_eq!(first.bytes, b"session-image");
+        assert!(!format!("{:?}", out[0]).contains("session-image"));
+        assert!(
+            serde_json::to_value(&out[0]).is_err(),
+            "private events cannot enter a transcript"
+        );
+        let ExecEvent::SessionScreenshot(second) = &out[1] else {
+            panic!("image expected")
+        };
+        assert_eq!(second.bytes, b"hi");
+        assert_eq!(second.mime_type, "image/jpeg");
+    }
+
+    #[test]
+    fn session_screenshots_count_invalid_and_oversized_inline_images_without_reading_urls() {
+        let too_large = "A".repeat(SESSION_SCREENSHOT_MAX_BYTES.div_ceil(3) * 4 + 4);
+        let out = session_screenshots(
+            &json!([
+                {"type":"image","data":too_large},
+                {"type":"image","data":"bad$$"},
+                {"type":"image_url","image_url":{"url":"https://example.invalid/private.png"}}
+            ]),
+            1.0,
+            "computer",
+            true,
+        );
+        assert_eq!(out.len(), 3);
+        assert!(
+            out.iter()
+                .all(|e| matches!(e, ExecEvent::SessionScreenshot(i) if i.bytes.is_empty()))
+        );
     }
 }

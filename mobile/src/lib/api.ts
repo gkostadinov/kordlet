@@ -28,7 +28,7 @@ import type {
 } from "./types";
 import { scopeBase } from "./attachments.ts";
 import type { AttachmentScope } from "./attachments.ts";
-import { MAX_PREVIEW_BYTES, validateImageArtifact } from "./images.ts";
+import { MAX_ARTIFACT_PREVIEW_BYTES, validateImageArtifact } from "./images.ts";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -126,7 +126,7 @@ export class ApiClient {
       if (response.redirected || response.headers.get("content-type")?.split(";")[0].trim() !== artifact.mime)
         throw new Error("The image response has an unexpected format.");
       const length = Number(response.headers.get("content-length"));
-      if (!Number.isInteger(length) || length !== artifact.size || length > MAX_PREVIEW_BYTES)
+      if (!Number.isInteger(length) || length !== artifact.size || length > MAX_ARTIFACT_PREVIEW_BYTES)
         throw new Error("The image response exceeds its recorded size or has no bounded length.");
       if (!response.headers.get("cache-control")?.includes("no-store"))
         throw new Error("The controller did not provide private image caching controls.");

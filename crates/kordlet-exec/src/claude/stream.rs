@@ -335,6 +335,7 @@ struct Ctx {
 
 /// The mutable state of one session.
 struct Core {
+    collect_screenshots: bool,
     stage: String,
     secrets: Vec<String>,
     label: String,
@@ -928,6 +929,12 @@ impl Core {
             _ => {}
         }
         let value = Value::Object(event.clone());
+        self.out.extend(super::map::session_screenshots(
+            &value,
+            &self.ts,
+            self.now(),
+            self.collect_screenshots,
+        ));
         for entry in transcript_entries(&ClaudeMapper, &value, &mut self.ts) {
             let child = child_of(&entry);
             self.out.push(ExecEvent::Entry(entry));
@@ -1692,6 +1699,7 @@ impl Executor for ClaudeCli {
                 start.model = Known::Value(model.clone());
             }
             let core = Core {
+                collect_screenshots: spec.computer_use,
                 envelope: crate::registry::session_envelope(cfg.permission_envelope.as_ref(), &cwd_text),
                 computer_use: spec.computer_use_policy().cloned(),
                 cwd: cwd_text.clone(),
@@ -2034,6 +2042,9 @@ fn supervise(core: &Arc<Mutex<Core>>, ctx: &Ctx, emit: &Emitter, map: &dyn Failu
                     cmd.env = session_env(ctx.child_env.clone())?;
                     cmd.stdin = stdin;
                     cmd.caps = StreamCaps::SESSION;
+                    if ctx.computer_use {
+                        cmd.caps.line = crate::events::SESSION_SCREENSHOT_LINE_BYTES;
+                    }
                     cmd.window = WindowMode::Hidden;
                     wrap_sandbox(cmd, ctx.layer, ctx.mode, ctx.sandbox.as_ref()).map(|(cmd, file)| (cmd, writer, file))
                 });

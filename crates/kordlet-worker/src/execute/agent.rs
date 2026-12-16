@@ -1707,6 +1707,7 @@ impl WorkerHost {
         let mut confined_pin: Option<PinGuard> = None;
         // What an implementation's final message says stopped it, judged below only when it left its base unchanged.
         let mut blocked: Option<BlockedKind> = None;
+        let mut session_screenshots = None;
         let mut result = match stage {
             "test" => self.test_stage(job, ctx, local, &cwd, runtime.as_ref(), &commands),
             "capture" => self.capture_stage(job, ctx, local, &cwd, &commands),
@@ -1720,7 +1721,7 @@ impl WorkerHost {
                 }
                 _ => {
                     let integration = integration.as_ref().map(|i| json!(i));
-                    let (result, python, pin, said) = self.agent_stage(
+                    let (result, python, pin, said, screenshots) = self.agent_stage(
                         job,
                         ctx,
                         local,
@@ -1733,6 +1734,7 @@ impl WorkerHost {
                     dependency_python = python;
                     confined_pin = pin;
                     blocked = said;
+                    session_screenshots = screenshots;
                     result
                 }
             },
@@ -1742,6 +1744,17 @@ impl WorkerHost {
             data(&mut result).insert("runtime".into(), rt.public());
         }
         if ctx.cancelled() {
+            if session_screenshots.is_some() {
+                let resulting_head = match recorded_head(&result) {
+                    Some(head) => head.to_string(),
+                    None => {
+                        let head = head(&cwd).map_err(|e| self.failure(&e))?;
+                        data(&mut result).insert("git".into(), json!({"base_commit":base,"head":head}));
+                        head
+                    }
+                };
+                self.store_session_screenshots(job, &mut result, &mut session_screenshots, &resulting_head);
+            }
             return Ok(cancelled_after_stage(stage, result));
         }
         // A timed-out implementation, or one the screen guard stopped (SCREEN-GUARD-01), keeps its unfinished work.
@@ -1829,6 +1842,11 @@ impl WorkerHost {
                 .upload_bundle(&self.patient(ctx))
                 .map_err(|e| self.failure(&e))?;
             data(&mut result).insert("git".into(), json!(uploaded));
+            if session_screenshots.is_some()
+                && let Some(resulting_head) = recorded_head(&result).map(str::to_string)
+            {
+                self.store_session_screenshots(job, &mut result, &mut session_screenshots, &resulting_head);
+            }
             if let Some(start) = ci_starting_tree {
                 let fin = head(&cwd)
                     .and_then(|_| git.git(&cwd, &["rev-parse", "HEAD^{tree}"]))
@@ -1900,6 +1918,11 @@ impl WorkerHost {
         if let Some(rt) = &runtime {
             data(&mut result).insert("runtime".into(), rt.public());
         }
+        if session_screenshots.is_some()
+            && let Some(resulting_head) = recorded_head(&result).map(str::to_string)
+        {
+            self.store_session_screenshots(job, &mut result, &mut session_screenshots, &resulting_head);
+        }
         if stage != "brainstorm" && truthy(local.get("evidence_globs")) {
             let dir = evidence::evidence_dir(&self.state, &job.spec).map_err(|e| e.to_result(None, &refs))?;
             let mut upload = |name: &str, raw: &[u8]| -> Result<Value, StageError> {
@@ -1910,7 +1933,7 @@ impl WorkerHost {
                 .map_err(|e| e.to_result(runtime.as_ref(), &refs))?;
             // A capture's stored screenshots come first and stay: its receipts name them.
             let mut artifacts = match result.extra.remove("artifacts") {
-                Some(Value::Array(kept)) if stage == "capture" => kept,
+                Some(Value::Array(kept)) => kept,
                 _ => Vec::new(),
             };
             artifacts.extend(uploaded);
@@ -1920,6 +1943,38 @@ impl WorkerHost {
             }
         }
         Ok(result)
+    }
+
+    /// Optional session evidence never changes a stage's outcome, including a stop or cancel.
+    fn store_session_screenshots(
+        &self,
+        job: &Job,
+        result: &mut JobResult,
+        collected: &mut Option<evidence::SessionScreenshots>,
+        head: &str,
+    ) {
+        let Some(mut shots) = collected.take() else { return };
+        let producer = json!({"worker":self.worker_id,"machine":self.machine,
+            "executor":data(result).get("harness").cloned().unwrap_or(Value::Null)});
+        let mut upload = |name: &str, raw: &[u8]| {
+            (self.upload_evidence)(&evidence::artifact_body(&job.spec, name, raw))
+                .map_err(|_| StageError::config("Controller transport is unavailable"))
+        };
+        let (summary, uploaded) = shots.upload(
+            &job.spec,
+            head,
+            producer.as_object().unwrap_or(&Map::new()),
+            &mut upload,
+        );
+        data(result).insert("session_screenshots".into(), summary);
+        let mut artifacts = match result.extra.remove("artifacts") {
+            Some(Value::Array(a)) => a,
+            _ => Vec::new(),
+        };
+        artifacts.extend(uploaded);
+        if !artifacts.is_empty() {
+            result.extra.insert("artifacts".into(), json!(artifacts));
+        }
     }
 
     /// The facts a trusted command of the job starts with: the process environment, the worker-owned `KORDLET_*`
@@ -2894,6 +2949,18 @@ impl WorkerHost {
                 ..AgentRun::default()
             });
         }
+        let screenshots = if spec.computer_use && !call.private {
+            call.evidence_job.as_ref().and_then(|job| {
+                let level = spec
+                    .computer_use_request
+                    .as_ref()
+                    .map(|r| r.level.as_str())
+                    .unwrap_or("desktop");
+                evidence::SessionScreenshots::new(&self.state, job, level).ok()
+            })
+        } else {
+            None
+        };
         let mut run = drive(
             exec.as_mut(),
             &self.grant,
@@ -2906,6 +2973,7 @@ impl WorkerHost {
             call.stall
                 .map(|t| (t, self.stall_clock.clone(), cpu.unwrap_or_default())),
             screen.as_ref(),
+            screenshots,
         );
         // The session has ended, however it ended: the screen's lease goes back.
         drop(screen);
@@ -3486,7 +3554,11 @@ impl WorkerHost {
             ));
         }
         let context = spec.get("context").cloned().unwrap_or(json!([]));
-        let mut context_text: String = context.to_string().chars().take(24_000).collect();
+        let session_context = context
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item.get("session_screenshots").is_some()));
+        let context_cap = if session_context { 120_000 } else { 24_000 };
+        let mut context_text: String = context.to_string().chars().take(context_cap).collect();
         // What the worker hands this session below its denied state directory, and only this session's.
         let mut session_inputs: Vec<PathBuf> = Vec::new();
         if stage == "review" {
@@ -3656,6 +3728,7 @@ impl WorkerHost {
             stall: job_stall(spec),
             tree: checkout.tree_recorder(),
             job_id: job.id.clone(),
+            evidence_job: Some(spec.clone()),
             broker: job_broker(job),
             confine: None,
             resume: None,
@@ -3677,7 +3750,7 @@ impl WorkerHost {
             .collect(),
         };
         let template = call.clone();
-        let (run, receipt) = match (&lead, resume) {
+        let (mut run, receipt) = match (&lead, resume) {
             (Some(turn), Some(session_id)) => {
                 let resumed = SessionCall {
                     prompt: format!(
@@ -3734,8 +3807,17 @@ impl WorkerHost {
             && let Some(resolution) = checkout.merge_resolution().filter(|r| !r.remaining.is_empty())
         {
             let excludes = dependency_ready;
-            self.merge_remaining(&template, &run, ctx, checkout, resolution, excludes, marker, &commons)
-                .map_err(|e| e.into_result(runtime, &refs, self))?;
+            if let Err(stopped) = self.merge_remaining(
+                &template, &mut run, ctx, checkout, resolution, excludes, marker, &commons,
+            ) {
+                return Ok((
+                    stopped.into_result(runtime, &refs, self),
+                    dependency_python,
+                    pin,
+                    blocked,
+                    run.session_screenshots.take(),
+                ));
+            }
         }
         if !receipt.is_null() {
             data(&mut result).insert(LEAD_SESSION_KEY.into(), receipt);
@@ -3773,7 +3855,7 @@ impl WorkerHost {
                 "source_mismatch",
             ));
         }
-        Ok((result, dependency_python, pin, blocked))
+        Ok((result, dependency_python, pin, blocked, run.session_screenshots.take()))
     }
 
     /// For a confined session, which cannot commit or merge: records the merge it resolved, then merges each other
@@ -3783,7 +3865,7 @@ impl WorkerHost {
     fn merge_remaining(
         &self,
         template: &SessionCall<'_>,
-        first: &AgentRun,
+        first: &mut AgentRun,
         ctx: &JobCtx,
         checkout: &Checkout,
         resolution: &kordlet_targets::worktree::checkout::MergeResolution,
@@ -3846,7 +3928,21 @@ impl WorkerHost {
                     resume: None,
                     ..template.clone()
                 };
+                if let Some(shots) = run.session_screenshots.take() {
+                    if let Some(first) = &mut first.session_screenshots {
+                        first.append(shots);
+                    } else {
+                        first.session_screenshots = Some(shots);
+                    }
+                }
                 run = self.session(fresh, ctx).map_err(MergeStop::Stage)?;
+            }
+            if let Some(shots) = run.session_screenshots.take() {
+                if let Some(first) = &mut first.session_screenshots {
+                    first.append(shots);
+                } else {
+                    first.session_screenshots = Some(shots);
+                }
             }
             // A turn that ran out of time, or was stopped, is not taken as a resolution, whatever the files say.
             if let Some(error) = run.error {
@@ -3946,6 +4042,8 @@ pub(crate) struct SessionCall<'a> {
     pub tree: Option<kordlet_targets::worktree::wtlock::TreeRecorder>,
     /// The job the session runs for; a driver that labels the provider's own session list with it (Paseo) reads it.
     pub job_id: String,
+    /// COMPUTER-USE-EVIDENCE-01: the claimed attempt, used only for private advisory evidence.
+    pub evidence_job: Option<Value>,
     /// The attempt and lease a brokered `api-loop` session's turns are relayed under ([`job_broker`]); `None` outside
     /// a claimed agent stage.
     pub broker: Option<kordlet_exec::registry::BrokerBinding>,
@@ -4018,6 +4116,7 @@ impl<'a> SessionCall<'a> {
             stall: None,
             tree: None,
             job_id: String::new(),
+            evidence_job: None,
             broker: None,
             confine: None,
             resume: None,
@@ -5180,7 +5279,7 @@ pub fn run(job: &Job, ctx: &mut JobCtx) -> JobResult {
 // ------------------------------------------------------------------------------------------------------- sessions
 
 /// How a session ended.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct AgentRun {
     pub ok: bool,
     /// The final text (redacted by the driver).
@@ -5226,6 +5325,8 @@ pub struct AgentRun {
     /// COMPUTER-USE-REQUEST-01: the apps and sites the session declined in its run (`("app"|"site", name)`), at most
     /// [`MAX_COMPUTER_USE_NOTES`], which the worker posts to the card.
     pub computer_use_notes: Vec<(String, String)>,
+    /// Private bounded spool; never serialized in the transcript or result.
+    pub session_screenshots: Option<evidence::SessionScreenshots>,
 }
 
 /// Seconds an account reading stays fresh (v1 `ACCOUNT_FRESHNESS_S`).
@@ -5576,14 +5677,19 @@ pub(crate) fn drive(
     harness: &str,
     stall: Option<(crate::stall::Thresholds, Arc<dyn Clock>, crate::stall::CpuWatch)>,
     screen: Option<&crate::governor::ScreenHold>,
+    screenshots: Option<evidence::SessionScreenshots>,
 ) -> AgentRun {
+    let computer_use = spec.computer_use;
     let deadline = spec.deadline.unwrap_or(Duration::from_secs(1800));
     let secrets = spec.secrets.clone();
     let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let runtime = ctx.runtime.clone();
     let begun = std::time::Instant::now();
     let mut run = runtime.block_on(async {
-        let mut run = AgentRun::default();
+        let mut run = AgentRun {
+            session_screenshots: computer_use.then_some(screenshots).flatten(),
+            ..AgentRun::default()
+        };
         let mut stream = exec.events();
         // Driver startup can wait for an app-server handshake. Keep watching the leased screen during that wait,
         // and check an already-recorded input before polling start, so it cannot start from a stale grant.
@@ -5607,6 +5713,7 @@ pub(crate) fn drive(
             }
             Err(reason) => {
                 let closed = close_screen_session(exec).await;
+                drain_session_screenshots(&mut stream, &mut run, computer_use, private, &refs);
                 run.screen_stop = Some(reason);
                 run.agent_stopped = closed.as_ref().is_some_and(process_ended);
                 ctx.emit(
@@ -5639,11 +5746,13 @@ pub(crate) fn drive(
             if ctx.cancelled() {
                 let _ = exec.interrupt(InterruptMode::Interrupt).await;
                 exec.close(Close::Kill).await;
+                drain_session_screenshots(&mut stream, &mut run, computer_use, private, &refs);
                 run.error = Some("cancelled");
                 return run;
             }
             if started.elapsed() >= deadline {
                 let closed = exec.close(Close::Kill).await;
+                drain_session_screenshots(&mut stream, &mut run, computer_use, private, &refs);
                 run.error = Some("timeout");
                 run.agent_stopped = process_ended(&closed);
                 return run;
@@ -5652,6 +5761,7 @@ pub(crate) fn drive(
             // computer use at once: the session is cancelled as a cancel stops it, and its work is kept.
             if let Some(reason) = screen.and_then(crate::governor::ScreenHold::interrupted) {
                 let closed = close_screen_session(exec).await;
+                drain_session_screenshots(&mut stream, &mut run, computer_use, private, &refs);
                 run.screen_stop = Some(reason);
                 run.agent_stopped = closed.as_ref().is_some_and(process_ended);
                 ctx.emit(
@@ -5804,6 +5914,11 @@ pub(crate) fn drive(
                 run.entries += 1;
             }
             match event {
+                ExecEvent::SessionScreenshot(shot) if computer_use && !private => {
+                    if let Some(shots) = &mut run.session_screenshots {
+                        shots.collect(shot, &refs);
+                    }
+                }
                 ExecEvent::Entry(entry) if !private => {
                     let mut json = entry.to_json();
                     // The driver's acknowledgement carries the prompt text, with the private paths of the files:
@@ -5918,6 +6033,7 @@ pub(crate) fn drive(
             Ok(record) => record,
             Err(reason) => {
                 let closed = close_screen_session(exec).await;
+                drain_session_screenshots(&mut stream, &mut run, computer_use, private, &refs);
                 run.screen_stop = Some(reason);
                 run.agent_stopped = closed.as_ref().is_some_and(process_ended);
                 ctx.emit(
@@ -5930,6 +6046,7 @@ pub(crate) fn drive(
         if stalled.is_some() {
             exec.close(Close::Kill).await;
         }
+        drain_session_screenshots(&mut stream, &mut run, computer_use, private, &refs);
         run.skipped_stream_lines = exec.skipped_lines();
         if run.failure.is_none() && !run.ok {
             run.failure = record.failure;
@@ -5959,8 +6076,35 @@ pub(crate) fn drive(
         }
         run
     });
+    if let Some(shots) = &mut run.session_screenshots {
+        shots.name_session(run.session_id.clone());
+    }
     run.duration_s = (begun.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
     run
+}
+
+/// A stop can race a driver that already queued the tool image before its transcript entry. After closing the
+/// process, retain only those buffered images. Never await new output or publish late transcripts/results; the
+/// supported drivers' bounded event channels hold at most 256 events, so the drain has a fixed upper bound.
+fn drain_session_screenshots(
+    stream: &mut kordlet_exec::events::ExecEventStream,
+    run: &mut AgentRun,
+    computer_use: bool,
+    private: bool,
+    secrets: &[&str],
+) {
+    if !computer_use || private {
+        return;
+    }
+    let Some(shots) = &mut run.session_screenshots else {
+        return;
+    };
+    for _ in 0..256 {
+        let Some(event) = stream.try_recv() else { break };
+        if let ExecEvent::SessionScreenshot(shot) = event {
+            shots.collect(shot, secrets);
+        }
+    }
 }
 
 /// Whether a killed session's driver saw its process end: a driver that waited out its grace without the process
@@ -6159,7 +6303,13 @@ pub(crate) fn shape_result(
 /// What an agent stage hands back: its result, the dependency environment's Python, the pin of a confined session's
 /// worktree, and what an implementation's final message says stopped it ([`blocked_report`]), judged once the caller
 /// knows whether the session changed its source tree.
-type AgentStage = (JobResult, Option<String>, Option<PinGuard>, Option<BlockedKind>);
+type AgentStage = (
+    JobResult,
+    Option<String>,
+    Option<PinGuard>,
+    Option<BlockedKind>,
+    Option<evidence::SessionScreenshots>,
+);
 
 /// What an agent's final message says stopped it ([`blocked_report`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6492,10 +6642,18 @@ pub(crate) fn cancelled(summary: &str) -> JobResult {
 /// cancel as an attempt that changed nothing. Other stages answer v1's bare cancel.
 fn cancelled_after_stage(stage: &str, mut result: JobResult) -> JobResult {
     let mut out = cancelled("Job cancelled; any local changes are retained for inspection.");
-    if matches!(stage, "merge" | "deploy")
-        && let Some(data) = result.extra.remove("data")
-    {
-        out.extra.insert("data".into(), data);
+    if matches!(stage, "merge" | "deploy") {
+        if let Some(data) = result.extra.remove("data") {
+            out.extra.insert("data".into(), data);
+        }
+    } else if let Some(mut values) = result.extra.remove("data").and_then(|v| v.as_object().cloned()) {
+        values.retain(|key, _| matches!(key.as_str(), "session_screenshots" | "git" | "harness"));
+        if values.contains_key("session_screenshots") {
+            out.extra.insert("data".into(), Value::Object(values));
+            if let Some(a) = result.extra.remove("artifacts") {
+                out.extra.insert("artifacts".into(), a);
+            }
+        }
     }
     out
 }
@@ -6507,6 +6665,17 @@ pub(crate) fn stage_timeout(job: &Value, default: f64) -> Duration {
         .unwrap_or(default)
         .clamp(1.0, MAX_TIMEOUT_S);
     Duration::from_secs_f64(s)
+}
+
+/// The trusted source receipt already recorded by checkout finalization, never the agent's text.
+fn recorded_head(result: &JobResult) -> Option<&str> {
+    result
+        .extra
+        .get("data")?
+        .get("git")?
+        .get("head")?
+        .as_str()
+        .filter(|head| !head.is_empty())
 }
 
 pub(crate) fn data(result: &mut JobResult) -> &mut Map<String, Value> {
@@ -6921,6 +7090,9 @@ pub(crate) mod tests {
         pub act: Option<Act>,
         /// Tools the session uses (a `tool` entry each, by name), before its answer.
         pub tools: Vec<String>,
+        pub screenshots: Vec<kordlet_exec::events::SessionScreenshot>,
+        /// Events already received from the provider when close wins the worker's stop race.
+        pub close_events: Vec<ExecEvent>,
         /// A kill waits out the driver's grace without the process ending (`workspace.cleanup_failed`).
         pub close_unconfirmed: bool,
         /// A provider shutdown handshake that never finishes.
@@ -7165,6 +7337,9 @@ pub(crate) mod tests {
                         steerable: false,
                     });
                 }
+                for shot in &s.screenshots {
+                    self.tx.send(ExecEvent::SessionScreenshot(shot.clone())).await;
+                }
                 if !hang {
                     if s.stream_session.is_some() {
                         // A driver that names its session in the stream sends its start fields first.
@@ -7261,7 +7436,12 @@ pub(crate) mod tests {
             self.calls.lock().unwrap().push(format!("close:{how:?}"));
             let unconfirmed = self.script.close_unconfirmed;
             let hang = self.script.close_hang;
+            let events = std::mem::take(&mut self.script.close_events);
+            let tx = self.tx.clone();
             Box::pin(async move {
+                for event in events {
+                    assert!(tx.try_send(event));
+                }
                 if hang {
                     std::future::pending::<()>().await;
                 }
@@ -7345,6 +7525,7 @@ pub(crate) mod tests {
             Some(&files),
             false,
             "claude",
+            None,
             None,
             None,
         );
@@ -7590,6 +7771,7 @@ pub(crate) mod tests {
             Some(&files),
             false,
             "claude",
+            None,
             None,
             None,
         );
@@ -9181,14 +9363,24 @@ pub(crate) mod tests {
             },
             Duration::from_secs(900),
         );
-        let input = once_in_use(&guard, move || owner.input());
-        let begun = std::time::Instant::now();
+        let timing_guard = guard.clone();
+        let input = once_in_use(&guard, move || {
+            let begun = std::time::Instant::now();
+            owner.input();
+            while timing_guard.report()["state"] == "in_use" {
+                assert!(
+                    begun.elapsed() < Duration::from_secs(6),
+                    "a provider grace cannot delay returning the screen"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                begun.elapsed() < Duration::from_secs(6),
+                "the screen must be released within six seconds of owner input"
+            );
+        });
         let result = rig.run(rig.job("implement", json!({"computer_use": true, "limits": {"timeout_s": 120}})));
         input.join().unwrap();
-        assert!(
-            begun.elapsed() < Duration::from_secs(6),
-            "a provider grace cannot delay returning the screen"
-        );
         assert_eq!(result["summary"], "The owner is using the screen");
         assert_eq!(result["error"], "screen_unavailable");
         assert_ne!(guard.report()["state"], "in_use");
@@ -9216,6 +9408,140 @@ pub(crate) mod tests {
         cancel.join().unwrap();
         assert_eq!(result["error"], "cancelled", "{result}");
         assert_eq!(guard.report()["state"], "free", "the lease is back");
+    }
+
+    fn session_evidence_rig(
+        hang: bool,
+        screenshots: bool,
+    ) -> (
+        Rig,
+        Arc<crate::governor::ScreenGuard>,
+        Arc<crate::governor::screen_testing::FakePresence>,
+    ) {
+        let shot = kordlet_exec::events::SessionScreenshot {
+            ts: 1_700_000_000.0,
+            tool: "browser.screenshot".into(),
+            mime_type: "image/png".into(),
+            bytes: crate::execute::capture::test_png::png(640, 400, 6, &crate::execute::capture::test_png::page, 0),
+        };
+        let (mut rig, guard, owner) = screen_rig(
+            Script {
+                text: "done".into(),
+                hang,
+                write: vec![("change.txt".into(), "work".into())],
+                screenshots: if screenshots { vec![shot] } else { vec![] },
+                ..Script::default()
+            },
+            Duration::from_secs(900),
+        );
+        Arc::get_mut(&mut rig.host).unwrap().upload_evidence = Arc::new(|body| {
+            let raw = evidence::base64_decode(body["data"].as_str().unwrap()).unwrap();
+            Ok(
+                json!({"id":"art-session", "job_id":body["job_id"],"sha256":kordlet_types::hash::sha256_hex(&raw),"name":body["name"]}),
+            )
+        });
+        (rig, guard, owner)
+    }
+
+    #[test]
+    fn computer_use_evidence_is_never_collected_without_the_grant() {
+        let (rig, _, _) = session_evidence_rig(false, true);
+        let result = rig.run(rig.job("implement", json!({})));
+        assert_eq!(result["ok"], true, "{result}");
+        assert!(result.pointer("/data/session_screenshots").is_none());
+        assert!(result.get("artifacts").is_none());
+        assert!(
+            !rig.events("transcript")
+                .iter()
+                .any(|e| e.to_string().contains("session_screenshot"))
+        );
+    }
+
+    #[test]
+    fn computer_use_session_images_are_advisory_and_receipts_bind_the_resulting_head() {
+        for screenshots in [true, false] {
+            let (rig, _, _) = session_evidence_rig(false, screenshots);
+            let result = rig.run(rig.job("implement", json!({"computer_use":true})));
+            assert_eq!(result["ok"], true, "{result}");
+            assert_eq!(
+                result["data"]["session_screenshots"]["kept"],
+                if screenshots { 1 } else { 0 }
+            );
+            if screenshots {
+                let receipt: kordlet_types::receipt::EvidenceReceipt =
+                    serde_json::from_value(result["data"]["session_screenshots"]["receipts"][0].clone()).unwrap();
+                assert_eq!(receipt.scope["commit"], result["data"]["git"]["head"]);
+                assert_ne!(receipt.scope["commit"], rig.repo.head());
+                assert_eq!(receipt.id, receipt.content_id());
+                assert_eq!(receipt.observed["label"], "live_capture");
+                assert_eq!(receipt.observed["requested_level"], "desktop");
+                assert_eq!(receipt.observed["tool"], "browser.screenshot");
+                assert_eq!(receipt.scope["attempt"], 1);
+                assert_eq!(receipt.subject, "job-1");
+            }
+        }
+    }
+
+    #[test]
+    fn computer_use_images_survive_owner_input_and_cancel_with_their_attempt() {
+        for (cancellation, startup) in [(false, false), (true, false), (false, true)] {
+            let (rig, guard, owner) = session_evidence_rig(true, true);
+            {
+                let mut script = rig.drivers.script.lock().unwrap();
+                script.start_hang = startup;
+                let mut shot = script.screenshots[0].clone();
+                shot.ts += 1.0;
+                let mut late = TranscriptEntry::new(EntryKind::Message, "late-after-stop", shot.ts, 0);
+                late.text = Some("late transcript must stay unpublished".into());
+                script.close_events = vec![
+                    ExecEvent::Entry(late),
+                    ExecEvent::SessionScreenshot(shot),
+                    ExecEvent::Result(TurnResult {
+                        text: "late success must not win cancellation".into(),
+                        session_id: None,
+                        is_error: false,
+                        turn: 0,
+                        usage: UsageDelta::default(),
+                    }),
+                ];
+            }
+            let host = Arc::downgrade(&rig.host);
+            let stop = once_in_use(&guard, move || {
+                if cancellation {
+                    if let Some(host) = host.upgrade() {
+                        for (_, cancel) in host.current_ctx.lock().unwrap().values() {
+                            cancel.cancel(crate::lease::CancelCause::Controller);
+                        }
+                    }
+                } else {
+                    owner.input();
+                }
+            });
+            let result = rig.run(rig.job(
+                "implement",
+                json!({"computer_use":true,"attempt":2,"limits":{"timeout_s":120}}),
+            ));
+            stop.join().unwrap();
+            assert_eq!(
+                result["error"],
+                if cancellation {
+                    "cancelled"
+                } else {
+                    "screen_unavailable"
+                },
+                "{result}"
+            );
+            let expected = if startup { 1 } else { 2 };
+            assert_eq!(result["data"]["session_screenshots"]["kept"], expected, "{result}");
+            assert_eq!(result["data"]["session_screenshots"]["seen"], expected, "{result}");
+            assert_eq!(
+                result["data"]["session_screenshots"]["receipts"][0]["scope"]["attempt"],
+                2
+            );
+            assert_eq!(result["artifacts"].as_array().unwrap().len(), expected as usize);
+            assert!(rig.events("transcript").iter().all(|e| e["id"] != "late-after-stop"));
+            assert!(!result["summary"].as_str().unwrap_or_default().contains("late success"));
+        }
     }
 
     /// COMPUTER-USE-REQUEST-01: the controller's side of settling, as a test answers it: one answer for every settle

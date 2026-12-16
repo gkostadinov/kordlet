@@ -22,6 +22,7 @@ import { RetryAction } from "../../components/RetryAction";
 import { RecoveryStatus } from "../../components/RecoveryStatus";
 import { visibleRecovery } from "../../lib/recovery";
 import { CIRecoveryStatus } from "../../components/CIRecoveryStatus";
+import { ArtifactEvidence } from "../../components/ArtifactEvidence";
 import { PublicationEvidence } from "../../components/PublicationEvidence";
 import { PlanView } from "../../components/PlanView";
 import { useSession } from "../../lib/session";
@@ -354,6 +355,7 @@ export default function CardScreen() {
             {!!fileError && <Note tone="error">{fileError}</Note>}
             <Button title="Attach" icon="plus" variant="secondary" busy={uploading} disabled={readOnly || !attachmentsAvailable() || !!fileBusy} onPress={() => void attach()} />
           </>}
+          {!external && !history && run.data && <ArtifactEvidence run={run.data} />}
           {runId && (
             <Button
               title="Open conversation & evidence"

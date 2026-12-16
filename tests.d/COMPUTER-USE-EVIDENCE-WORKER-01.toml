@@ -1,0 +1,5 @@
+# Advisory session screenshot collection, privacy, sampling, review inputs and stopped-attempt retention.
+package = "COMPUTER-USE-EVIDENCE-WORKER-01"
+
+[added]
+kordlet-worker = 9

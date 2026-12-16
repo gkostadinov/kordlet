@@ -1,6 +1,8 @@
 import type { Artifact } from "./types";
 
 export const MAX_PREVIEW_BYTES = 4 * 1024 * 1024;
+// Session evidence allows the worker’s bounded 8 MiB images; message attachment limits stay separate.
+export const MAX_ARTIFACT_PREVIEW_BYTES = 8 * 1024 * 1024;
 const imageTypes = new Set(["image/png", "image/jpeg", "image/webp"]);
 // Message attachments may also be GIFs; run evidence images stay on the narrower set above.
 const previewTypes = new Set([...imageTypes, "image/gif"]);
@@ -22,14 +24,14 @@ export function validateImageArtifact(runId: string, artifact: Artifact): void {
     throw new Error("This evidence does not belong to the selected run.");
   if (artifact.kind !== "image" || !imageTypes.has(artifact.mime))
     throw new Error("This evidence has no supported image preview.");
-  if (!Number.isInteger(artifact.size) || artifact.size < 1 || artifact.size > MAX_PREVIEW_BYTES)
-    throw new Error("This image exceeds the 4 MB mobile preview limit.");
+  if (!Number.isInteger(artifact.size) || artifact.size < 1 || artifact.size > MAX_ARTIFACT_PREVIEW_BYTES)
+    throw new Error("This evidence image exceeds the 8 MB mobile preview limit.");
   if (!/^[a-f0-9]{64}$/.test(artifact.sha256))
     throw new Error("The recorded image checksum is unavailable.");
 }
 
-export function imageDataURI(bytes: Uint8Array, mime: string): string {
-  if (!bytes.length || bytes.length > MAX_PREVIEW_BYTES || !previewTypes.has(mime))
+export function imageDataURI(bytes: Uint8Array, mime: string, limit = MAX_PREVIEW_BYTES): string {
+  if (!bytes.length || bytes.length > Math.min(limit, MAX_ARTIFACT_PREVIEW_BYTES) || !previewTypes.has(mime))
     throw new Error("Image data is unavailable or exceeds the preview limit.");
   const png = [137, 80, 78, 71, 13, 10, 26, 10].every((value, i) => bytes[i] === value);
   const jpeg = bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255;

@@ -146,6 +146,7 @@ impl CodexOptions {
 /// The mutable state of one session, shared by both transports.
 pub(crate) struct CodexCore {
     pub(crate) stage: String,
+    computer_use: bool,
     pub(crate) secrets: Vec<String>,
     pub(crate) clock: Arc<dyn Clock>,
     deadline_us: u64,
@@ -332,6 +333,12 @@ impl CodexCore {
             }
             _ => {}
         }
+        self.out.extend(super::map::session_screenshots(
+            &event,
+            &self.ts,
+            self.now(),
+            self.computer_use,
+        ));
         let mapper = CodexMapper {
             unique_ids: self.transport == Transport::AppServer,
         };
@@ -613,6 +620,9 @@ fn supervise(core: &Arc<Mutex<CodexCore>>, ctx: &Ctx, emit: &Emitter, map: &dyn 
                 cmd.env = ctx.child_env.clone();
                 cmd.stdin = stdin;
                 cmd.caps = StreamCaps::SESSION;
+                if ctx.computer_use {
+                    cmd.caps.line = crate::events::SESSION_SCREENSHOT_LINE_BYTES;
+                }
                 cmd.window = WindowMode::Hidden;
                 wrap_sandbox(cmd, ctx.layer, ctx.mode, ctx.sandbox.as_ref()).map(|(cmd, file)| (cmd, app, file))
             });
@@ -1006,6 +1016,7 @@ impl<K: Kind> Executor for CodexDriver<K> {
                 start.sandbox_profile = Known::Value(format!("{layer}:{mode_name}"));
             }
             let core = CodexCore {
+                computer_use: spec.computer_use,
                 stage: stage.clone(),
                 secrets: secrets.clone(),
                 clock: self.opts.clock.clone(),

@@ -105,6 +105,7 @@ export interface Run {
   followup_actions?: FollowupActions;
 }
 export interface Job {
+  attempt_history?: { attempt?: number; result?: Job["result"] }[];
   /** Pinned card attachments this step received; absent when it received none. */
   attachments?: StepAttachment[];
   attachments_omitted?: number;
@@ -128,12 +129,23 @@ export interface Job {
     usage?: Record<string, number>;
     data?: {
       session?: HarnessSession;
+      session_screenshots?: SessionScreenshots;
+      capture?: { receipts?: EvidenceReceipt[] };
       git?: { head?: string; base_commit?: string };
       commands?: { argv: string[]; returncode: number }[];
       health?: { ok: boolean; status?: number; url?: string };
     };
   };
 }
+/** COMPUTER-USE-EVIDENCE-01: advisory tool-returned screenshots in the existing evidence store. */
+export interface EvidenceReceipt {
+  id: string; kind: string; schema_ver: number; subject: string; target: string | null;
+  inputs: string[]; observed: Record<string, unknown>; artifacts: string[]; status: string;
+  not_established: string; scope: Record<string, unknown>; produced_by: Record<string, unknown>;
+  at_us: number; signature: string | null;
+}
+export interface SessionScreenshots { seen: number; kept: number; skipped: number; receipts: EvidenceReceipt[] }
+
 export interface HarnessSession {
   harness: Harness;
   id: string;

@@ -147,6 +147,7 @@ fn write_overlay(
 
 /// The mutable state of one session.
 struct Core {
+    computer_use: bool,
     stage: String,
     secrets: Vec<String>,
     clock: Arc<dyn Clock>,
@@ -457,6 +458,19 @@ impl Core {
             }
             "tool_execution_end" => {
                 let id = frame.get("toolCallId").and_then(Value::as_str).unwrap_or("tool");
+                let tool = self
+                    .ts
+                    .tools
+                    .get(id)
+                    .and_then(|e| e.tool.as_ref())
+                    .map(|t| t.name.as_str())
+                    .unwrap_or("");
+                self.out.extend(frames::session_screenshots(
+                    &Value::Object(frame.clone()),
+                    now,
+                    tool,
+                    self.computer_use,
+                ));
                 let output = frame.get("result").map(frames::tool_output).unwrap_or_default();
                 let error = frame.get("isError").and_then(Value::as_bool).unwrap_or(false);
                 let entry = self.ts.tool_finish(id, &output, error, None);
@@ -797,6 +811,9 @@ fn supervise(core: &Arc<Mutex<Core>>, ctx: &Ctx, emit: &Emitter) -> Finished {
         cmd.env = ctx.child_env.clone();
         cmd.stdin = stdin;
         cmd.caps = StreamCaps::SESSION;
+        if c.computer_use {
+            cmd.caps.line = crate::events::SESSION_SCREENSHOT_LINE_BYTES;
+        }
         cmd.window = WindowMode::Hidden;
         wrap_sandbox(cmd, ctx.layer, ctx.mode, ctx.sandbox.as_ref()).map(|(cmd, file)| (cmd, writer, file))
     };
@@ -1066,6 +1083,7 @@ impl Executor for OmpRpc {
             let first_turn = u32::from(spec.resume.is_some());
             let start = self.start_fields(&spec, mode, model.as_ref());
             let core = Arc::new(Mutex::new(Core {
+                computer_use: spec.computer_use,
                 stage: stage.clone(),
                 secrets: secrets.clone(),
                 clock: self.opts.clock.clone(),

@@ -1,0 +1,5 @@
+# Advisory session review inputs, head binding, stop/cancel retention and no-image success.
+package = "COMPUTER-USE-EVIDENCE-01"
+
+[added]
+kordlet-domain = 5

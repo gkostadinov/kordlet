@@ -13,6 +13,7 @@ import { waitingPanel } from "./waiting.js";
 import { stepAttachmentsText } from "./attachments.js";
 import { attachmentsPanel } from "./panel.js";
 import { ACCEPT, MAX_STEER_FILES, attachIcon, cardUploader, createSteerFiles, pendingStrip, steerBody, uploadThenSteer } from "./steer-files.js";
+import { evidencePanel } from "./evidence.js";
 import { computerUsePanel } from "./computer-use.js";
 
 /** @typedef {import("../../core/types").CardView} CardView */
@@ -122,14 +123,17 @@ function show(app, page, id) {
   const steps = el("ol", { class: "steps", "aria-label": "Steps" });
   const tabs = el("div", { class: "tabs", role: "tablist" });
   const panes = el("div", { class: "panes" });
+  const evidence = evidencePanel(app);
+  const evidencePane = el("div", { class: "pane", "data-pane": "evidence", hidden: "" }, [evidence.el]);
   const txPane = el("div", { class: "pane", "data-pane": "transcript" });
   const diffPane = el("div", { class: "pane", "data-pane": "changes", hidden: "" });
   const timePane = el("div", { class: "pane", "data-pane": "time", hidden: "" });
-  panes.append(txPane, diffPane, timePane);
+  panes.append(txPane, diffPane, timePane, evidencePane);
   for (const [name, label] of [
     ["transcript", "Transcript"],
     ["changes", "Changes"],
     ["time", "Time"],
+    ["evidence", "Evidence"],
   ]) {
     const b = el("button", { type: "button", role: "tab", "data-tab": name, text: label });
     b.addEventListener("click", () => selectTab(name));
@@ -237,6 +241,7 @@ function show(app, page, id) {
       run = page.items[0] ?? null;
       if (run) app.store.runs.set(run.id, run);
       renderSteps();
+      if (run) void evidence.load(run.id);
       if (!run) selectStep(null);
     } catch (e) {
       if (!closed) toast(app, e instanceof Error ? e.message : String(e), "error");
@@ -268,12 +273,14 @@ function show(app, page, id) {
     if (what === "run" && changed === run?.id) {
       run = app.store.runs.get(changed) ?? run;
       renderSteps();
+      if (run) void evidence.load(run.id);
     }
     if (what === "step" && run && changed) {
       const r = app.store.runs.get(run.id);
       if (r && r.steps.some((s) => s.id === changed)) {
         run = r;
         renderSteps();
+        void evidence.load(run.id);
       }
     }
   });
@@ -283,6 +290,7 @@ function show(app, page, id) {
     waiting.close();
     computerUse.destroy();
     atts.destroy();
+    evidence.destroy();
     transcript?.destroy();
   };
 }

@@ -4,7 +4,8 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { useFocusEffect } from "expo-router";
 import * as Crypto from "expo-crypto";
 import { useSession } from "../lib/session";
-import { imageDataURI } from "../lib/images";
+import { imageDataURI, MAX_ARTIFACT_PREVIEW_BYTES } from "../lib/images";
+import { sessionScreenshotEvidence, screenshotReceiptText } from "../lib/evidence";
 import type { Artifact, RunDetail } from "../lib/types";
 import { Button, colors, Loading, Note, s, SectionTitle } from "./ui";
 
@@ -26,7 +27,7 @@ function ImagePreview({ artifact, runId }: { artifact: Artifact; runId: string }
         const digest = await Crypto.digest(Crypto.CryptoDigestAlgorithm.SHA256, Uint8Array.from(bytes).buffer);
         const observed = Array.from(new Uint8Array(digest), value => value.toString(16).padStart(2, "0")).join("");
         if (observed !== artifact.sha256) throw new Error("The image checksum does not match the recorded evidence.");
-        if (current) setURI(imageDataURI(bytes, artifact.mime));
+        if (current) setURI(imageDataURI(bytes, artifact.mime, MAX_ARTIFACT_PREVIEW_BYTES));
       } catch (cause) {
         if (current) setError(cause instanceof Error ? cause.message.slice(0, 200) : "The image could not be verified on this device.");
       }
@@ -39,7 +40,7 @@ function ImagePreview({ artifact, runId }: { artifact: Artifact; runId: string }
   const height = size.height || viewport.height;
   return (
     <View style={{ gap: 10 }}>
-      <Image source={{ uri, cache: "reload" }} accessibilityLabel={`Recorded evidence: ${artifact.name}`} resizeMode="contain" style={{ width: "100%", height: 220, backgroundColor: colors.soft }} onLoad={event => setSize({ width: event.nativeEvent.source.width, height: event.nativeEvent.source.height })} onError={() => { setURI(null); setError("This image format could not be displayed on this device."); }} />
+      <Image source={{ uri, cache: "reload" }} accessibilityLabel={`Recorded evidence: ${artifact.name}`} resizeMode="contain" style={{ width: "100%", height: 220, backgroundColor: colors.soft }} onLoad={event => { const source = event.nativeEvent.source; if (source) setSize({ width: source.width, height: source.height }); }} onError={() => { setURI(null); setError("This image format could not be displayed on this device."); }} />
       <Text style={s.tiny}>Image checksum verified. Loaded only for this view.</Text>
       <Button title="Open full size" variant="secondary" onPress={() => setExpanded(true)} />
       <Modal visible={expanded} animationType="slide" onRequestClose={() => setExpanded(false)}>
@@ -53,16 +54,40 @@ function ImagePreview({ artifact, runId }: { artifact: Artifact; runId: string }
 }
 
 export function ArtifactEvidence({ run }: { run: RunDetail }) {
+  const [receiptOpen, setReceiptOpen] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   useFocusEffect(useCallback(() => () => setSelected(null), []));
   useEffect(() => {
     const listener = AppState.addEventListener("change", state => { if (state !== "active") setSelected(null); });
     return () => listener.remove();
   }, []);
-  const artifacts = run.artifacts ?? [];
+  const collections = sessionScreenshotEvidence(run);
+  const sessionIds = new Set(collections.flatMap(collection => collection.images.map(image => image.artifact.id)));
+  const artifacts = (run.artifacts ?? []).filter(artifact => !sessionIds.has(artifact.id));
   return (
     <View style={{ gap: 14 }}>
-      <SectionTitle>{`Captured evidence · ${artifacts.length}`}</SectionTitle>
+      <SectionTitle>Session screenshots · advisory</SectionTitle>
+      <Text style={s.bodyMuted}>Returned by the agent’s own tools during its session. These are not independent captures and do not prove checks passed.</Text>
+      {!collections.length && <Text style={s.bodyMuted}>No session screenshots recorded. Screenshots are optional.</Text>}
+      {collections.map(collection => <View key={`${collection.job.id}-${collection.job.attempt}`} style={{ gap: 12 }}>
+        <Text style={s.cardTitle}>{collection.job.stage} · attempt {collection.job.attempt}</Text>
+        <Text style={s.body}>{collection.seen} seen · {collection.kept} kept · {collection.skipped} skipped</Text>
+        {!collection.images.length && <Text style={s.bodyMuted}>No session screenshots kept. Screenshots are optional.</Text>}
+        {collection.images.map(({ artifact, receipt, stale }) => <View key={`${receipt.id}-${artifact.id}`} style={[s.card, { gap: 10 }]}>
+          <Text style={s.cardTitle}>{artifact.name}</Text>
+          <Text style={s.bodyMuted}>{screenshotReceiptText(receipt)}</Text>
+          <Text style={[s.tiny, { color: stale ? colors.red : colors.ink }]}>{stale ? "Stale · source head has changed" : "Recorded for this source head"}</Text>
+          <Text selectable style={s.monospaced}>Source: {String(receipt.scope?.commit ?? "Unavailable")}</Text>
+          <Text selectable style={[s.monospaced, { fontSize: 10 }]}>Receipt: {receipt.id.match(/.{1,16}/g)?.join(" ")}</Text>
+          <Text style={s.tiny}>{receipt.kind} · {receipt.status} · live_capture</Text>
+          <Text style={s.tiny}>{receipt.not_established}</Text>
+          <Button title={receiptOpen === receipt.id ? "Hide receipt" : "Receipt details"} variant="quiet" onPress={() => setReceiptOpen(value => value === receipt.id ? null : receipt.id)} />
+          {receiptOpen === receipt.id && <Text selectable style={[s.monospaced, { fontSize: 10 }]}>{JSON.stringify(receipt, null, 2)}</Text>}
+          <Button title={selected === artifact.id ? "Hide image" : "View image"} variant="secondary" onPress={() => setSelected(value => value === artifact.id ? null : artifact.id)} />
+          {selected === artifact.id && <ImagePreview artifact={artifact} runId={run.id} />}
+        </View>)}
+      </View>)}
+      <SectionTitle>{`Other captured evidence · ${artifacts.length}`}</SectionTitle>
       {!artifacts.length && <Text style={s.bodyMuted}>No captures or receipts have been recorded for this run.</Text>}
       {artifacts.map(artifact => {
         const job = run.jobs.find(item => item.id === artifact.job_id);

@@ -1016,3 +1016,43 @@ done
         }
     }
 }
+
+// COMPUTER-USE-EVIDENCE-01: recorded synthetic app-server notifications, replayed through the real driver.
+#[tokio::test]
+async fn session_screenshots_codex_records_only_granted_tool_results() {
+    for granted in [false, true] {
+        let mut lines = handshake();
+        lines.extend([
+            serde_json::json!({"method":"item/completed","params":{"threadId": SESSION,"item":{
+                "id":"screen-1","type":"mcpToolCall","server":"playwright","tool":"browser_screenshot",
+                "arguments":{},"status":"completed","result":{"content":[{"type":"image","mimeType":"image/png","data":"c2Vzc2lvbi1pbWFnZQ=="}]}}}}).to_string(),
+            serde_json::json!({"method":"turn/completed","params":{"threadId":SESSION,"turn":{"id":"turn-1","status":"completed"}}}).to_string(),
+        ]);
+        let mut spec = SessionSpec::new("implement", std::env::temp_dir(), "Inspect the page");
+        spec.computer_use = granted;
+        let events = run_app_server(lines, spec).await;
+        let images: Vec<_> = events
+            .iter()
+            .filter_map(|e| {
+                if let ExecEvent::SessionScreenshot(i) = e {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(images.len(), usize::from(granted));
+        if granted {
+            assert_eq!(images[0].bytes, b"session-image");
+            assert_eq!(images[0].tool, "playwright.browser_screenshot");
+        }
+        let tool = events
+            .iter()
+            .find_map(|e| match e {
+                ExecEvent::Entry(e) if e.id == "screen-1" => Some(e),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(tool.output.as_deref(), Some("[image]"));
+    }
+}

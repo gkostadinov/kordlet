@@ -11,7 +11,7 @@
 
 use kordlet_types::hash::sha256_hex;
 use kordlet_types::{EntityKind, NewEvent};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::claim::after_completion;
 use crate::engine::{Ctx, Decision, Outbound, Rejection};
@@ -94,6 +94,49 @@ pub fn artifact_meta(view: &dyn crate::view::View, id: &Value) -> Result<Map<Str
 
 /// v1 `review_evidence.MAX_CONTEXT`.
 pub const MAX_CONTEXT_CHARS: usize = 24_000;
+/// COMPUTER-USE-EVIDENCE-01: bounded allowance for intact session receipts, outside the ordinary text budget.
+const SESSION_CONTEXT_CHARS: usize = 96_000;
+
+/// Session images remain advisory. Only intact receipts bound to this step's own reported head can annotate
+/// review inputs; a later checkpoint cannot silently reuse them as current evidence.
+fn session_receipts(step: &Step, result: &Map<String, Value>) -> Vec<kordlet_types::receipt::EvidenceReceipt> {
+    let data = data_of(result);
+    let job = dict(step);
+    let requested = job
+        .get("computer_use_request")
+        .and_then(|r| r.get("level"))
+        .and_then(Value::as_str)
+        .or_else(|| (job.get("computer_use") == Some(&Value::Bool(true))).then_some("desktop"));
+    let head = data.get("git").and_then(|g| g.get("head")).and_then(Value::as_str);
+    if !is_sha1(data.get("git").and_then(|g| g.get("head"))) {
+        return Vec::new();
+    }
+    let mut receipts: Vec<_> = data
+        .get("session_screenshots")
+        .and_then(|s| s.get("receipts"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(24)
+        .filter_map(|raw| serde_json::from_value::<kordlet_types::receipt::EvidenceReceipt>(raw.clone()).ok())
+        .filter(|r| {
+            r.kind == "screenshot"
+                && r.status == "captured"
+                && r.subject == step.id()
+                && r.id == r.content_id()
+                && head.is_some()
+                && r.scope.get("commit").and_then(Value::as_str) == head
+                && r.scope.get("attempt").and_then(Value::as_i64) == Some(step.attempt())
+                && requested
+                    .is_none_or(|level| r.observed.get("requested_level").and_then(Value::as_str) == Some(level))
+                && r.observed.get("label").and_then(Value::as_str) == Some("live_capture")
+                && r.observed.get("source").and_then(Value::as_str) == Some("agent_session")
+                && r.artifacts.len() == 1
+        })
+        .collect();
+    receipts.sort_by_key(|r| r.at_us);
+    receipts
+}
 
 /// The items of a list (Python's `value[:n]` of a list or, for a string, of its characters); anything else, which
 /// v1 would fail on, is empty.
@@ -112,7 +155,46 @@ fn first_items(value: Option<&Value>, n: usize) -> Vec<Value> {
 /// v1 would fail on, is skipped.
 pub fn recorded_context(view: &dyn crate::view::View, steps: &[Step]) -> Value {
     let mut selected: Vec<Value> = Vec::new();
-    for step in steps.iter().rev() {
+    let mut attempts = Vec::new();
+    for step in steps {
+        let job = dict(step);
+        for prior in job
+            .get("attempt_history")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .rev()
+            .take(24)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            if prior.pointer("/result/data/session_screenshots").is_none() {
+                continue;
+            }
+            let mut historical = job.clone();
+            historical.remove("attempt_history");
+            historical.insert("result".into(), prior["result"].clone());
+            historical.insert("status".into(), json!("cancelled"));
+            historical.insert("attempt".into(), prior["attempt"].clone());
+            if let Ok(step) = Step::from_v1(&Value::Object(historical)) {
+                attempts.push(step);
+            }
+        }
+        // A screen stop copies its result to history while leaving the same result on the queued step. Keep the
+        // historical attempt once, even when a new claim has already incremented the current attempt number.
+        let historical_result = job.get("result").is_some_and(|result| {
+            result.pointer("/data/session_screenshots").is_some()
+                && job
+                    .get("attempt_history")
+                    .and_then(Value::as_array)
+                    .is_some_and(|history| history.iter().any(|prior| prior.get("result") == Some(result)))
+        });
+        if !historical_result {
+            attempts.push(step.clone());
+        }
+    }
+    for step in attempts.iter().rev() {
         let job = dict(step);
         let Some(result) = job.get("result").and_then(Value::as_object).filter(|r| !r.is_empty()) else {
             continue;
@@ -159,8 +241,10 @@ pub fn recorded_context(view: &dyn crate::view::View, steps: &[Step]) -> Value {
             }
             item.insert(key.into(), Value::Array(kept));
         }
+        let receipts = session_receipts(step, result);
         let mut artifacts = Vec::new();
-        for reference in first_items(result.get("artifacts"), 12) {
+        let mut regular = 0;
+        for reference in first_items(result.get("artifacts"), 36) {
             let Some(reference) = reference.as_object() else {
                 continue;
             };
@@ -177,13 +261,58 @@ pub fn recorded_context(view: &dyn crate::view::View, steps: &[Step]) -> Value {
             if !matches!(meta.get("suffix").and_then(Value::as_str), Some(".png" | ".json")) {
                 continue;
             }
-            let picked: Map<String, Value> = [
+            let receipt = receipts.iter().find(|r| {
+                meta.get("sha256").and_then(Value::as_str) == Some(r.artifacts[0].as_str())
+                    && r.observed.get("file") == meta.get("name")
+            });
+            if receipt.is_some()
+                && (meta.get("run_id").and_then(Value::as_str) != Some(step.run_id())
+                    || meta.get("project") != job.get("project"))
+            {
+                continue;
+            }
+            if receipt.is_none() {
+                // Session files without their intact receipt are never promoted to independent captures.
+                if regular >= 12
+                    || (data.contains_key("session_screenshots")
+                        && meta
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|n| n.starts_with("session-screenshot-")))
+                {
+                    continue;
+                }
+                regular += 1;
+            }
+            let mut picked: Map<String, Value> = [
                 "id", "name", "sha256", "job_id", "run_id", "project", "suffix", "size", "machine",
             ]
             .iter()
             .filter_map(|k| meta.get(*k).map(|v| ((*k).to_string(), v.clone())))
             .collect();
+            if let Some(receipt) = receipt {
+                picked.insert("source".into(), json!("agent_session"));
+                picked.insert("receipt_id".into(), json!(receipt.id));
+            }
             artifacts.push(Value::Object(picked));
+        }
+        let receipts: Vec<_> = receipts
+            .into_iter()
+            .filter(|r| {
+                artifacts
+                    .iter()
+                    .any(|a| a.get("receipt_id").and_then(Value::as_str) == Some(r.id.as_str()))
+            })
+            .collect();
+        if let Some(counts) = data.get("session_screenshots") {
+            let mut session = Map::new();
+            for key in ["seen", "kept", "skipped"] {
+                if let Some(count) = counts.get(key).and_then(Value::as_u64) {
+                    session.insert(key.into(), json!(count));
+                }
+            }
+            session.insert("receipts".into(), json!(receipts));
+            item.insert("session_screenshots".into(), Value::Object(session));
         }
         if !artifacts.is_empty() {
             item.insert("artifacts".into(), Value::Array(artifacts));
@@ -192,7 +321,15 @@ pub fn recorded_context(view: &dyn crate::view::View, steps: &[Step]) -> Value {
         candidate.push(Value::Object(item));
         candidate.extend(selected.iter().cloned());
         let candidate = Value::Array(candidate);
-        if py_dumps_len_unicode(&candidate) > MAX_CONTEXT_CHARS {
+        let session_budget = if candidate
+            .as_array()
+            .is_some_and(|items| items.iter().any(|i| i.get("session_screenshots").is_some()))
+        {
+            SESSION_CONTEXT_CHARS
+        } else {
+            0
+        };
+        if py_dumps_len_unicode(&candidate) > MAX_CONTEXT_CHARS + session_budget {
             // Oversized older results cannot displace newer verification.
             continue;
         }
@@ -673,6 +810,46 @@ fn cancel_acknowledged(
     result: &Map<String, Value>,
 ) -> Result<Decision, Rejection> {
     let mut job = dict(step);
+    // COMPUTER-USE-EVIDENCE-01: cancellation still wins, but the same fenced attempt may finish uploading its
+    // advisory images. Preserve only head-bound receipts and artifact references verified against stored metadata.
+    let counts = result.get("data").and_then(|d| d.get("session_screenshots"));
+    let valid_counts = counts.is_some_and(|s| {
+        match (
+            s.get("seen").and_then(Value::as_u64),
+            s.get("kept").and_then(Value::as_u64),
+            s.get("skipped").and_then(Value::as_u64),
+        ) {
+            (Some(seen), Some(kept), Some(skipped)) => kept <= 24 && kept <= seen && skipped == seen - kept,
+            _ => false,
+        }
+    });
+    if job.get("computer_use") == Some(&Value::Bool(true)) && valid_counts {
+        let mut candidate = job.clone();
+        candidate.remove("attempt_history");
+        candidate.insert("result".into(), json!(result));
+        let candidate = Step::from_v1(&Value::Object(candidate))
+            .map_err(|_| Rejection::BadRequest("Invalid session evidence".into()))?;
+        if let Some(context) = recorded_context(work.ctx.view, &[candidate])
+            .as_array()
+            .and_then(|v| v.first())
+        {
+            let mut session = context.get("session_screenshots").cloned().unwrap_or(json!({}));
+            let artifacts = context.get("artifacts").cloned().unwrap_or(json!([]));
+            if let Some(seen) = session.get("seen").and_then(Value::as_u64) {
+                let kept = session.get("receipts").and_then(Value::as_array).map_or(0, Vec::len) as u64;
+                session["kept"] = json!(kept);
+                session["skipped"] = json!(seen.saturating_sub(kept));
+                let data = data_of(result);
+                job.insert(
+                    "result".into(),
+                    json!({"ok": false, "summary": "Session cancelled; advisory screenshots retained",
+                    "artifacts": artifacts, "data": {"git": data.get("git"), "session_screenshots": session}}),
+                );
+                job.insert("session_screenshots_finalized_attempt".into(), json!(step.attempt()));
+                work.put::<Step>(step.id(), &job);
+            }
+        }
+    }
     if step.stage() == "merge"
         && result.get("ok") == Some(&Value::Bool(true))
         && is_set(&job, "publication_lease_context")
@@ -786,10 +963,49 @@ fn suffix_of(name: &str) -> String {
 }
 
 /// v1 `upload_artifact` (`controller.py:2933-2984`): the metadata of an artifact whose bytes are stored.
+/// COMPUTER-USE-EVIDENCE-01: after cancellation only the same attempt's bounded session PNGs may still arrive.
+pub fn check_artifact_lease(
+    view: &dyn crate::view::View,
+    worker_id: &str,
+    body: &Map<String, Value>,
+    now: kordlet_types::time::TsUs,
+) -> Result<Step, Rejection> {
+    let step = check_body(view, worker_id, body, now, true)?;
+    if status_of(&step) == "cancelled" {
+        let job = dict(&step);
+        let name = body.get("name").and_then(Value::as_str).unwrap_or_default();
+        if job.get("computer_use") != Some(&Value::Bool(true))
+            || !name.starts_with("session-screenshot-")
+            || !name.ends_with(".png")
+            || name.contains(['/', '\\'])
+            || name.len() > 128
+            || job.get("session_screenshots_finalized_attempt").and_then(Value::as_i64) == Some(step.attempt())
+            || crate::lease::deadline_us(view, &step)
+                .saturating_add(crate::lease::hold_us(view, &step))
+                .saturating_add(120 * 1_000_000)
+                <= now.0
+            || body
+                .get("data")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.len() > (8 * 1024 * 1024_usize).div_ceil(3) * 4)
+            || body
+                .get("data_facts")
+                .and_then(|f| f.get("size"))
+                .and_then(Value::as_u64)
+                .is_some_and(|size| size > 8 * 1024 * 1024)
+        {
+            return Err(Rejection::Conflict(
+                "Cancelled attempts may upload only session screenshots".into(),
+            ));
+        }
+    }
+    Ok(step)
+}
+
 pub fn upload_artifact(ctx: &mut Ctx<'_>, worker_id: &str, body: &Map<String, Value>) -> Result<Decision, Rejection> {
     let bad = |text: &str| Rejection::BadRequest(text.to_string());
     let now = ctx.now;
-    let step = check_body(ctx.view, worker_id, body, now, false)?;
+    let step = check_artifact_lease(ctx.view, worker_id, body, now)?;
     if is_set(&dict(&step), "evidence_only") {
         return Err(Rejection::Forbidden(
             "Context-only follow-up leases may not upload artifacts".to_string(),
@@ -1397,7 +1613,7 @@ mod tests {
         let mut w = World::new();
         w.run_1();
         let metas = [
-            json!({"id": "artifact-a1", "name": "shot.png", "sha256": "aa", "job_id": "job-1", "run_id": "run-1",
+            json!({"id": "artifact-a1", "name": "session-screenshot-fixture.png", "sha256": "aa", "job_id": "job-1", "run_id": "run-1",
                 "project": "demo", "suffix": ".png", "size": 3, "machine": "m", "kind": "image"}),
             json!({"id": "artifact-a2", "name": "x.txt", "sha256": "bb", "job_id": "job-1", "suffix": ".txt"}),
             json!({"id": "artifact-a3", "name": "r.json", "sha256": "cc", "job_id": "job-0", "suffix": ".json"}),
@@ -1432,7 +1648,7 @@ mod tests {
         let expected = json!([
             {"cycle": 0, "id": "job-0", "stage": "plan", "status": "succeeded",
                 "summary": "planned api_key=[redacted]", "title": "Plan it"},
-            {"artifacts": [{"id": "artifact-a1", "job_id": "job-1", "machine": "m", "name": "shot.png",
+            {"artifacts": [{"id": "artifact-a1", "job_id": "job-1", "machine": "m", "name": "session-screenshot-fixture.png",
                 "project": "demo", "run_id": "run-1", "sha256": "aa", "size": 3, "suffix": ".png"}],
              "commands": [{"argv": ["curl", format!("https{}[redacted]@h.example/x?[redacted]", "://"), "5"], "duration_s": 1.5,
                 "returncode": 0}, {"argv": [], "error": "e"}],
@@ -1710,5 +1926,159 @@ mod tests {
             events.iter().all(|e| !e.stream.starts_with("approval:")),
             "no fourth round of approvals"
         );
+    }
+
+    fn session_evidence(w: &mut World, count: usize) -> Value {
+        let mut receipts = Vec::new();
+        let mut artifacts = Vec::new();
+        for i in 0..count {
+            // Repeated identical pixels still have different session times and receipts.
+            let digest = format!("{:064x}", i / 2);
+            let id = format!("artifact-session-{i:032x}");
+            let meta = json!({"id":id,"name":format!("session-screenshot-{i:012}.png"),"sha256":digest,
+                "job_id":"job-1","run_id":"run-1","project":"demo","suffix":".png","size":100});
+            w.view
+                .apply_events(&[fields_set(ARTIFACT_KIND, &id, body(meta.clone()), Vec::new())]);
+            artifacts.push(meta);
+            let mut receipt = kordlet_types::receipt::EvidenceReceipt {
+                id: String::new(),
+                kind: "screenshot".into(),
+                schema_ver: 1,
+                subject: "job-1".into(),
+                target: None,
+                inputs: Vec::new(),
+                observed: json!({"source":"agent_session","label":"live_capture","tool":"browser",
+                    "requested_level":"browser","sequence":i,"file":format!("session-screenshot-{i:012}.png")}),
+                artifacts: vec![digest],
+                status: "captured".into(),
+                not_established: "Advisory agent session image".into(),
+                scope: body(json!({"commit":"a".repeat(40),"attempt":1})),
+                produced_by: Map::new(),
+                at_us: i as i64,
+                signature: None,
+            };
+            receipt.id = receipt.content_id();
+            receipts.push(serde_json::to_value(receipt).unwrap());
+        }
+        json!({"ok":true,"summary":"done","artifacts":artifacts,"data":{"git":{"head":"a".repeat(40)},
+            "session_screenshots":{"seen":50,"kept":count,"skipped":50-count,"receipts":receipts}}})
+    }
+
+    #[test]
+    fn session_review_context_keeps_all_twenty_four_receipts_and_counts_in_time_order() {
+        let mut w = world();
+        let result = session_evidence(&mut w, 24);
+        let step = Step::from_v1(
+            &json!({"id":"job-1","run_id":"run-1","project":"demo","stage":"implement","attempt":1,"computer_use_request":{"level":"browser"},"status":"succeeded","result":result}),
+        )
+        .unwrap();
+        let context = recorded_context(&w.view, &[step]);
+        let item = &context[0];
+        assert_eq!(item["artifacts"].as_array().unwrap().len(), 24);
+        assert_eq!(item["session_screenshots"]["seen"], 50);
+        assert_eq!(item["session_screenshots"]["receipts"].as_array().unwrap().len(), 24);
+        assert_eq!(item["artifacts"][23]["source"], "agent_session");
+        assert_eq!(item["session_screenshots"]["receipts"][23]["at_us"], 23);
+        assert!(crate::pipeline::REVIEW_PROMPT_HEAD.contains("not an independent capture"));
+    }
+
+    #[test]
+    fn session_receipts_are_stale_after_a_head_change_and_altered_receipts_are_not_inputs() {
+        let mut w = world();
+        let mut result = session_evidence(&mut w, 1);
+        for altered in [false, true] {
+            if altered {
+                result["data"]["git"]["head"] = json!("a".repeat(40));
+                result["data"]["session_screenshots"]["receipts"][0]["observed"]["tool"] = json!("changed");
+            } else {
+                result["data"]["git"]["head"] = json!("b".repeat(40));
+            }
+            let step = Step::from_v1(
+                &json!({"id":"job-1","run_id":"run-1","project":"demo","stage":"implement","attempt":1,"computer_use_request":{"level":"browser"},"status":"succeeded","result":result}),
+            )
+            .unwrap();
+            let context = recorded_context(&w.view, &[step]);
+            assert!(context[0].get("artifacts").is_none());
+            assert!(
+                context[0]["session_screenshots"]["receipts"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn stopped_session_attempts_remain_in_review_context() {
+        let mut w = world();
+        let result = session_evidence(&mut w, 1);
+        let step = Step::from_v1(
+            &json!({"id":"job-1","run_id":"run-1","project":"demo","stage":"implement","attempt":1,"computer_use_request":{"level":"browser"},"status":"queued","result":result,
+            "attempt_history":[{"attempt":1,"reason":"screen_unavailable","result":result}]}),
+        )
+        .unwrap();
+        let context = recorded_context(&w.view, &[step]);
+        assert_eq!(context.as_array().unwrap().len(), 1);
+        assert_eq!(context[0]["status"], "cancelled");
+        assert_eq!(context[0]["artifacts"][0]["source"], "agent_session");
+    }
+
+    #[test]
+    fn cancelled_attempt_keeps_session_evidence_and_only_its_fenced_session_uploads() {
+        for count in [0, 1] {
+            let mut w = world();
+            let result = session_evidence(&mut w, count);
+            let mut step = w.view.step("job-1").unwrap();
+            step.status.set(crate::entities::step::StepStatus::Cancelled);
+            step.ext.insert("computer_use".into(), json!(true));
+            step.ext
+                .insert("computer_use_request".into(), json!({"level":"browser"}));
+            w.view.put(&step);
+            let request =
+                body(json!({"job_id":"job-1","lease_token":"tok-1","name":"session-screenshot-000000000001.png"}));
+            assert!(check_artifact_lease(&w.view, "worker-1", &request, w.now).is_ok());
+            assert!(check_artifact_lease(&w.view, "worker-2", &request, w.now).is_err());
+            assert!(
+                check_artifact_lease(
+                    &w.view,
+                    "worker-1",
+                    &request,
+                    kordlet_types::time::TsUs(w.now.0 + 86_400_000_000)
+                )
+                .is_err()
+            );
+            let mut other = request.clone();
+            other.insert("name".into(), json!("other.png"));
+            assert!(check_artifact_lease(&w.view, "worker-1", &other, w.now).is_err());
+            other = request.clone();
+            other.insert("data_facts".into(), json!({"size":8 * 1024 * 1024 + 1}));
+            assert!(check_artifact_lease(&w.view, "worker-1", &other, w.now).is_err());
+            finish(&mut w, &done(result), &Fake::default()).unwrap();
+            let kept = w.view.step("job-1").unwrap().to_v1();
+            assert_eq!(kept["status"], "cancelled");
+            assert_eq!(kept["result"]["data"]["session_screenshots"]["kept"], count);
+            assert_eq!(kept["result"]["data"]["session_screenshots"]["seen"], 50);
+            assert_eq!(kept["result"]["data"]["session_screenshots"]["skipped"], 50 - count);
+            if count > 0 {
+                assert_eq!(kept["result"]["artifacts"][0]["source"], "agent_session");
+            }
+            assert!(
+                check_artifact_lease(&w.view, "worker-1", &request, w.now).is_err(),
+                "finalization closes uploads"
+            );
+        }
+    }
+
+    #[test]
+    fn a_computer_use_implementation_with_no_session_images_still_passes_evidence_checks() {
+        let w = world();
+        let step = Step::from_v1(
+            &json!({"id":"job-1","run_id":"run-1","project":"demo","stage":"implement","computer_use":true}),
+        )
+        .unwrap();
+        let result = body(
+            json!({"ok":true,"summary":"done","data":{"session_screenshots":{"seen":0,"kept":0,"skipped":0,"receipts":[]}}}),
+        );
+        assert!(crate::pipeline::check_evidence(&w.view, &w.config, &step, &result, w.now).is_ok());
     }
 }

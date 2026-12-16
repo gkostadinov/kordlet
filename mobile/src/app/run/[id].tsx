@@ -92,7 +92,7 @@ function JobDetail({ job }: { job: Job }) {
               Session: {job.result.session_id}
             </Text>
           )}
-          {job.result?.data?.session && <SessionEvidence session={job.result.data.session} />}
+          {job.result?.data?.session && <SessionEvidence session={job.result.data.session} screenshots={job.result.data.session_screenshots} />}
           {job.result?.data?.git?.head && (
             <Text selectable style={s.monospaced}>
               Snapshot: {job.result.data.git.head}

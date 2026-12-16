@@ -20,6 +20,31 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
 
 ## Execution security
 
+**Session screenshot evidence (COMPUTER-USE-EVIDENCE-01).** Only a session granted computer use collects inline
+images returned by its own computer-use or browser tools. Codex app-server, Claude stream-json and omp extract
+these bytes before transcript normalization replaces images with `[image]`. Kordlet never takes a screenshot for
+this collection, follows an image URL, or reads a tool-supplied image path. Ordinary sessions collect nothing.
+
+The worker judges each image with the existing screenshot judge, dropping blank, corrupt or unsupported images.
+It accepts at most 8 MiB per image and keeps at most 24 images and 96 MiB per step attempt. A bounded private disk
+spool selects the first, last and evenly spaced intermediate observations; when the spool reaches 96 MiB or 4,096
+files it progressively thins observations across the session, preserving the first and newest. No session-long
+collection of image bytes is held in memory. Seen, kept and skipped counts include rejected images and upload
+failures. Collection errors or no images do not fail the step.
+
+As with other evidence, session privacy restrictions remain in force. Tool metadata passes the session's secret
+redactor; image payloads containing recognizable textual secrets are withheld, and PNG ancillary metadata is
+removed before storage. This is not OCR or pixel masking: secrets visibly rendered in pixels cannot be reliably
+identified by the textual redactor. Screenshots remain private evidence under the existing artifact access and
+retention rules; no second image store, transcript copy, shared-hub upload or public export is created. The private
+spool is removed when its attempt finishes.
+
+Each stored image has a content-addressed `screenshot` receipt labelled `live_capture`, identifying its session
+time, tool, requested computer-use level, attempt and resulting source head. Later heads make it stale. Owner
+input (`screen_unavailable`) and cancellation preserve images already collected for that attempt. Review receives
+current-head session images alongside capture inputs, explicitly marked as the agent's own session and advisory;
+they do not establish an independent capture, passing tests or correctness.
+
 - **Sandboxed by default; bypass is an explicit enrollment.** A new enrollment runs read-only phases with no write
   access and implement phases in a workspace-write sandbox with a constructed environment. One sandbox layer is
   used per session, either the agent CLI's own tool sandbox or Kordlet's OS profile (Seatbelt on macOS, Landlock on

@@ -1,10 +1,10 @@
 /* The card page, its transcript, changes and time bar, the command palette, landing and quota (P10-03). */
 .card-page { position: fixed; inset: 0 0 0 auto; width: min(960px, 100vw); overflow-y: auto; z-index: 10;
   background: var(--bg); border-left: 1px solid var(--border-strong); padding: var(--space-4);
-  display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); align-content: start; }
+  display: grid; grid-template-columns: minmax(0, 1fr); grid-auto-rows: max-content; gap: var(--space-3); align-content: start; }
 .card-page[hidden] { display: none; }
 /* A wide transcript line scrolls inside its pane instead of widening the whole page on a narrow screen. */
-.card-page > .panes { overflow-x: auto; }
+.card-page > .panes { overflow-x: auto; min-height: min-content; }
 .card-head { display: flex; justify-content: space-between; align-items: start; gap: var(--space-3); }
 .card-head h2 { margin: 0; }
 .card-head .card-meta { margin: var(--space-1) 0 0; color: var(--muted); }
@@ -177,3 +177,16 @@
 .cu-field-error:empty, .cu-said:empty { display: none; }
 .cu-editor-actions { display: flex; gap: var(--space-2); align-items: baseline; margin-top: var(--space-2); }
 .cu-box .muted { color: var(--queued); }
+
+/* COMPUTER-USE-EVIDENCE-01: advisory tool-returned screenshots and their original receipts. */
+.session-evidence { margin-block: 24px; border-top: 1px solid var(--line, #d3d3cc); padding-top: 20px; }
+.session-evidence-step h4 { margin-bottom: 6px; }
+.session-evidence-images { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 16px; padding: 0; list-style: none; }
+.session-evidence-images > li { border: 1px solid var(--line, #d3d3cc); padding: 14px; border-radius: 8px; min-width: 0; }
+.session-evidence-images h5 { margin: 0 0 10px; font-size: 15px; overflow-wrap: anywhere; }
+.session-evidence-images p { line-height: 1.5; }
+.session-evidence-images code, .session-evidence-receipt pre { overflow-wrap: anywhere; white-space: pre-wrap; font-size: 11px; }
+.session-evidence-receipt { margin-top: 12px; }
+.session-evidence-receipt summary { cursor: pointer; }
+.session-evidence-preview img { width: 100%; max-height: 360px; object-fit: contain; margin-top: 12px; }
+.evidence-stale { color: #a64b20; }

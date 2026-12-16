@@ -186,6 +186,14 @@ pub fn gather_evidence(
             return Err(StageError::config("Invalid enrolled evidence pattern"));
         };
         for path in glob(&root, pattern) {
+            if path
+                .strip_prefix(&root)
+                .ok()
+                .and_then(|p| p.components().next())
+                .is_some_and(|c| c.as_os_str().to_string_lossy().starts_with(".session-screenshots-"))
+            {
+                continue;
+            }
             if artifacts.len() >= MAX_EVIDENCE_ARTIFACTS {
                 skipped += 1;
                 continue;
@@ -230,6 +238,295 @@ pub fn gather_evidence(
 /// The body of an evidence upload (v1 `/artifacts`).
 pub fn artifact_body(job: &Value, name: &str, raw: &[u8]) -> Value {
     json!({"job_id": job.get("id"), "lease_token": job.get("lease_token"), "name": name, "data": base64_encode(raw)})
+}
+
+// ---- COMPUTER-USE-EVIDENCE-01: advisory images returned by a granted session -----------------------------
+
+/// Separate bounds for the agent session's advisory images; ordinary evidence keeps its existing bounds.
+pub const MAX_SESSION_SCREENSHOTS: usize = 24;
+pub const MAX_SESSION_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_SESSION_SCREENSHOT_BYTES: usize = 96 * 1024 * 1024;
+const MAX_SESSION_SPOOL_FILES: usize = 4096;
+
+#[derive(Debug)]
+struct SessionImage {
+    sequence: u64,
+    ts: f64,
+    tool: String,
+    path: PathBuf,
+    bytes: usize,
+    sha256: String,
+    session_id: Option<String>,
+}
+
+/// Private bounded spool, never serialized into a transcript or result. Pixels are never captured by the worker.
+#[derive(Debug)]
+pub struct SessionScreenshots {
+    dir: PathBuf,
+    pub seen: u64,
+    eligible: u64,
+    images: Vec<SessionImage>,
+    bytes: usize,
+    byte_cap: usize,
+    image_cap: usize,
+    pub requested_level: String,
+    pub session_id: Option<String>,
+}
+
+impl Drop for SessionScreenshots {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl SessionScreenshots {
+    pub fn new(state: &Path, job: &Value, requested_level: &str) -> Result<Self, StageError> {
+        let parent = evidence_dir(state, job)?;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = parent.join(format!(".session-screenshots-{nonce}"));
+        std::fs::create_dir(&dir).map_err(|_| StageError::config("Session evidence directory is unavailable"))?;
+        kordlet_proc::private_dir(&dir).map_err(|_| StageError::config("Session evidence directory is unavailable"))?;
+        Ok(Self {
+            dir,
+            seen: 0,
+            eligible: 0,
+            images: Vec::new(),
+            bytes: 0,
+            byte_cap: MAX_SESSION_SCREENSHOT_BYTES,
+            image_cap: MAX_SESSION_IMAGE_BYTES,
+            requested_level: requested_level.to_string(),
+            session_id: None,
+        })
+    }
+
+    /// Judge before accepting, strip PNG ancillary metadata, and withhold a payload containing a session secret.
+    /// Existing evidence redaction is textual; this does not claim OCR-based masking of rendered pixels.
+    pub fn collect(&mut self, shot: kordlet_exec::events::SessionScreenshot, secrets: &[&str]) {
+        self.seen = self.seen.saturating_add(1);
+        if shot.bytes.is_empty() || shot.bytes.len() > self.image_cap || !shot.ts.is_finite() {
+            return;
+        }
+        let text = String::from_utf8_lossy(&shot.bytes);
+        if redact_with(&text, secrets) != text {
+            return;
+        }
+        // Validate in memory before reserving disk space, then use the existing file judge on the private spool.
+        if crate::execute::capture::judge_screenshot(&shot.bytes).is_err() {
+            return;
+        }
+        let Some(raw) = strip_png_metadata(&shot.bytes) else {
+            return;
+        };
+        if raw.len() > self.byte_cap {
+            return;
+        }
+        if self.bytes.saturating_add(raw.len()) > self.byte_cap || self.images.len() >= MAX_SESSION_SPOOL_FILES {
+            self.prune(MAX_SESSION_SCREENSHOTS);
+        }
+        // Make room for the incoming latest image without ever exceeding the disk cap. The first is pinned;
+        // among the others, remove the point whose neighbors are closest, using the incoming sequence as the end.
+        while self.bytes.saturating_add(raw.len()) > self.byte_cap && self.images.len() > 1 {
+            let next = self.eligible.saturating_add(1);
+            let index = (1..self.images.len())
+                .min_by_key(|i| self.images.get(i + 1).map_or(next, |s| s.sequence) - self.images[i - 1].sequence)
+                .unwrap_or(1);
+            self.remove(index);
+        }
+        if self.bytes.saturating_add(raw.len()) > self.byte_cap {
+            return;
+        }
+        // Exclusive filenames are worker-generated, not supplied by the tool. A symlink cannot be followed.
+        let path = self.dir.join(format!("{:012}.png", self.seen));
+        if write_new_private(&path, &raw).is_err() {
+            return;
+        }
+        if crate::execute::capture::judge_screenshot_file(&path).is_err() {
+            let _ = std::fs::remove_file(path);
+            return;
+        }
+        self.eligible = self.eligible.saturating_add(1);
+        self.bytes += raw.len();
+        self.images.push(SessionImage {
+            sequence: self.eligible,
+            ts: shot.ts,
+            tool: redact_with(&shot.tool, secrets).chars().take(240).collect(),
+            path,
+            bytes: raw.len(),
+            sha256: hex::encode(Sha256::digest(&raw)),
+            session_id: None,
+        });
+        // Long sessions are progressively compacted; within the disk budget final sampling is exact.
+        if self.images.len() > MAX_SESSION_SPOOL_FILES {
+            self.prune(MAX_SESSION_SCREENSHOTS);
+        }
+    }
+
+    /// Additional turns resolving parallel changes belong to the same step and share its evidence cap.
+    pub fn append(&mut self, other: Self) {
+        let seen = self.seen.saturating_add(other.seen);
+        let base = self.eligible;
+        for image in &other.images {
+            let Some(bytes) = read_session_image(&other.dir, &image.path, image.bytes) else {
+                continue;
+            };
+            let before = self.eligible;
+            self.collect(
+                kordlet_exec::events::SessionScreenshot {
+                    ts: image.ts,
+                    tool: image.tool.clone(),
+                    mime_type: "image/png".into(),
+                    bytes,
+                },
+                &[],
+            );
+            if self.eligible != before
+                && let Some(last) = self.images.last_mut()
+            {
+                last.sequence = base.saturating_add(image.sequence);
+                last.session_id = image.session_id.clone().or_else(|| other.session_id.clone());
+                self.eligible = base.saturating_add(image.sequence);
+            }
+        }
+        self.seen = seen;
+        self.eligible = base.saturating_add(other.eligible);
+    }
+
+    pub fn name_session(&mut self, id: Option<String>) {
+        self.session_id = id.clone();
+        for image in &mut self.images {
+            image.session_id = id.clone();
+        }
+    }
+
+    fn remove(&mut self, index: usize) {
+        let old = self.images.remove(index);
+        self.bytes = self.bytes.saturating_sub(old.bytes);
+        let _ = std::fs::remove_file(old.path);
+    }
+
+    fn prune(&mut self, count: usize) {
+        if self.images.len() <= count {
+            return;
+        }
+        let first = self.images.first().map_or(0, |i| i.sequence);
+        let last = self.images.last().map_or(first, |i| i.sequence);
+        let mut selected = std::collections::BTreeSet::new();
+        selected.insert(0);
+        selected.insert(self.images.len() - 1);
+        for n in 1..count - 1 {
+            let target = first + ((last - first) * n as u64 + (count - 1) as u64 / 2) / (count - 1) as u64;
+            if let Some((index, _)) = self
+                .images
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !selected.contains(i))
+                .min_by_key(|(_, image)| image.sequence.abs_diff(target))
+            {
+                selected.insert(index);
+            }
+        }
+        for index in (0..self.images.len()).rev() {
+            if !selected.contains(&index) {
+                self.remove(index);
+            }
+        }
+    }
+
+    /// Upload through the same artifact transport as other evidence. Advisory failures only increase skipped.
+    pub fn upload(
+        &mut self,
+        job: &Value,
+        head: &str,
+        produced_by: &Map<String, Value>,
+        upload: &mut Upload<'_>,
+    ) -> (Value, Vec<Value>) {
+        use kordlet_types::receipt::EvidenceReceipt;
+        self.prune(MAX_SESSION_SCREENSHOTS);
+        let mut artifacts = Vec::new();
+        let mut receipts = Vec::new();
+        self.images
+            .sort_by(|a, b| a.ts.total_cmp(&b.ts).then(a.sequence.cmp(&b.sequence)));
+        for image in &self.images {
+            let Some(raw) = read_session_image(&self.dir, &image.path, image.bytes) else {
+                continue;
+            };
+            if raw.len() != image.bytes || hex::encode(Sha256::digest(&raw)) != image.sha256 {
+                continue;
+            }
+            let name = format!("session-screenshot-{:012}.png", image.sequence);
+            let Ok(artifact) = upload(&name, &raw) else { continue };
+            if artifact.get("sha256").and_then(Value::as_str) != Some(image.sha256.as_str())
+                || artifact.get("job_id") != job.get("id")
+            {
+                continue;
+            }
+            let at_us = (image.ts * 1_000_000.0).clamp(0.0, i64::MAX as f64) as i64;
+            let mut receipt = EvidenceReceipt { id: String::new(), kind: "screenshot".into(), schema_ver: 1,
+                subject: s(job.get("id")), target: None, inputs: vec![],
+                observed: json!({"source":"agent_session", "label":"live_capture", "file":name,
+                    "bytes":raw.len(), "sequence":image.sequence, "session_time":kordlet_types::time::rfc3339(kordlet_types::TsUs(at_us)),
+                    "tool":image.tool, "requested_level":self.requested_level, "session_id":image.session_id.as_ref().or(self.session_id.as_ref())}),
+                artifacts: vec![image.sha256.clone()], status:"captured".into(),
+                not_established:"Advisory image returned by the agent's own session; not an independent capture or proof of correctness.".into(),
+                scope: json!({"commit":head, "attempt":job.get("attempt").cloned().unwrap_or(json!(1))}).as_object().cloned().unwrap_or_default(),
+                produced_by: produced_by.clone(), at_us, signature:None };
+            receipt.id = receipt.content_id();
+            receipts.push(receipt);
+            artifacts.push(artifact);
+        }
+        let kept = artifacts.len() as u64;
+        (
+            json!({"seen":self.seen, "kept":kept, "skipped":self.seen.saturating_sub(kept), "receipts":receipts}),
+            artifacts,
+        )
+    }
+}
+
+fn read_session_image(dir: &Path, path: &Path, expected: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    if is_symlink(dir) || is_symlink(path) || expected > MAX_SESSION_IMAGE_BYTES {
+        return None;
+    }
+    let before = std::fs::symlink_metadata(path).ok()?;
+    if !before.is_file() || before.len() != expected as u64 {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() || opened.len() != expected as u64 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != opened.dev() || before.ino() != opened.ino() {
+            return None;
+        }
+    }
+    let mut raw = Vec::new();
+    file.take(expected as u64 + 1).read_to_end(&mut raw).ok()?;
+    (raw.len() == expected).then_some(raw)
+}
+
+fn strip_png_metadata(raw: &[u8]) -> Option<Vec<u8>> {
+    if !raw.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let mut out = raw[..8].to_vec();
+    let mut at = 8usize;
+    while at < raw.len() {
+        let len = u32::from_be_bytes(raw.get(at..at + 4)?.try_into().ok()?) as usize;
+        let end = at.checked_add(len)?.checked_add(12)?;
+        let chunk = raw.get(at..end)?;
+        if matches!(&chunk[4..8], b"IHDR" | b"IDAT" | b"IEND") {
+            out.extend_from_slice(chunk);
+        }
+        at = end;
+    }
+    Some(out)
 }
 
 // ---------------------------------------------------------------------------------------------------- review inputs
@@ -422,101 +719,174 @@ pub fn download_review_inputs(
         .iter()
         .rev()
     {
-        if context.get("status").and_then(Value::as_str) != Some("succeeded")
-            || !matches!(
-                context.get("stage").and_then(Value::as_str),
-                Some("implement" | "test" | "capture")
-            )
-            || context.pointer("/git/head").and_then(Value::as_str) != Some(head)
-        {
+        if context.pointer("/git/head").and_then(Value::as_str) != Some(head) {
             continue;
         }
+        let regular = context.get("status").and_then(Value::as_str) == Some("succeeded")
+            && matches!(
+                context.get("stage").and_then(Value::as_str),
+                Some("implement" | "test" | "capture")
+            );
+        let receipts = context
+            .pointer("/session_screenshots/receipts")
+            .and_then(Value::as_array)
+            .unwrap_or(&empty);
+        let mut session_count = 0;
         for item in context.get("artifacts").and_then(Value::as_array).unwrap_or(&empty) {
+            let session = item.get("source").and_then(Value::as_str) == Some("agent_session");
+            let mut item = item.clone();
+            if session {
+                let receipt_id = item.get("receipt_id").and_then(Value::as_str).unwrap_or_default();
+                let Some(receipt) = receipts
+                    .iter()
+                    .find(|r| r.get("id").and_then(Value::as_str) == Some(receipt_id))
+                else {
+                    continue;
+                };
+                let Ok(receipt) = serde_json::from_value::<kordlet_types::receipt::EvidenceReceipt>(receipt.clone())
+                else {
+                    continue;
+                };
+                if receipt.id != receipt.content_id()
+                    || receipt.kind != "screenshot"
+                    || receipt.status != "captured"
+                    || receipt.scope.get("commit").and_then(Value::as_str) != Some(head)
+                    || receipt.observed.get("label").and_then(Value::as_str) != Some("live_capture")
+                    || receipt.observed.get("source").and_then(Value::as_str) != Some("agent_session")
+                    || !receipt
+                        .artifacts
+                        .iter()
+                        .any(|a| Some(a.as_str()) == item.get("sha256").and_then(Value::as_str))
+                    || session_count >= MAX_SESSION_SCREENSHOTS
+                {
+                    continue;
+                }
+                item["receipt"] = json!(receipt);
+                session_count += 1;
+            } else if !regular {
+                continue;
+            }
             let id = s(item.get("id"));
             let suffix = s(item.get("suffix"));
             let name = (
                 item.get("name").map(|n| s(Some(n))).unwrap_or_else(|| id.clone()),
                 suffix.clone(),
             );
-            if !seen.contains(&id) && !names.contains(&name) && (suffix == ".png" || suffix == ".json") {
-                references.push(item.clone());
+            if !seen.contains(&id)
+                && (session || !names.contains(&name))
+                && (suffix == ".png" || (!session && suffix == ".json"))
+            {
+                references.push(item);
                 seen.push(id);
                 names.push(name);
             }
         }
     }
-    if references.len() > MAX_FILES {
+    if references
+        .iter()
+        .filter(|r| r.get("source").and_then(Value::as_str) != Some("agent_session"))
+        .count()
+        > MAX_FILES
+    {
         return Err(unverified("Review evidence exceeds the file limit"));
     }
+    references.sort_by_key(|r| r.pointer("/receipt/at_us").and_then(Value::as_i64).unwrap_or(0));
     if references.is_empty() {
         return Ok(Vec::new());
     }
+    let advisory_only = references
+        .iter()
+        .all(|item| item.get("source").and_then(Value::as_str) == Some("agent_session"));
     if is_symlink(output) || output.parent().is_some_and(is_symlink) {
-        return Err(unverified("Review evidence directory may not be a symlink"));
+        return if advisory_only {
+            Ok(Vec::new())
+        } else {
+            Err(unverified("Review evidence directory may not be a symlink"))
+        };
     }
     let invalid = || unverified("Recorded review evidence is invalid or its private output is unavailable");
-    kordlet_proc::private_dir(output).map_err(|_| invalid())?;
+    if kordlet_proc::private_dir(output).is_err() {
+        return if advisory_only { Ok(Vec::new()) } else { Err(invalid()) };
+    }
     let mut manifest = Vec::new();
     let mut total = 0usize;
+    let mut session_total = 0usize;
     for item in references {
-        let artifact = item
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| identifier_ok(id))
-            .ok_or_else(invalid)?
-            .to_string();
-        let digest = item
-            .get("sha256")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-            return Err(unverified("Invalid review evidence checksum"));
-        }
-        let suffix = s(item.get("suffix"));
-        let response = fetch_mapped(fetch, &format!("/api/v1/artifacts/{artifact}"))?;
-        if !response.is_object() {
-            return Err(unverified("Invalid recorded review evidence response"));
-        }
-        let expected = [
-            ("id", json!(artifact)),
-            ("sha256", json!(digest)),
-            ("run_id", job.get("run_id").cloned().unwrap_or(Value::Null)),
-            ("project", job.get("project").cloned().unwrap_or(Value::Null)),
-            ("job_id", item.get("job_id").cloned().unwrap_or(Value::Null)),
-            ("suffix", json!(suffix)),
-        ];
-        if expected
-            .iter()
-            .any(|(k, v)| response.get(*k).unwrap_or(&Value::Null) != v)
-        {
-            return Err(unverified(
-                "Review evidence does not belong to the recorded source stage",
-            ));
-        }
-        let raw =
-            base64_decode(response.get("data").and_then(Value::as_str).unwrap_or_default()).ok_or_else(invalid)?;
-        total += raw.len();
-        if raw.is_empty() || total > MAX_BYTES || hex::encode(Sha256::digest(&raw)) != digest {
-            return Err(unverified("Review evidence checksum or byte limit differs"));
-        }
-        if suffix == ".png" && !raw.starts_with(b"\x89PNG\r\n\x1a\n") {
-            return Err(unverified("Review image signature differs"));
-        }
-        if suffix == ".json" {
-            if raw.len() > 256 * 1024 || raw.contains(&0) {
-                return Err(unverified("Review JSON exceeds its text limit"));
+        let session = item.get("source").and_then(Value::as_str) == Some("agent_session");
+        let downloaded = (|| -> Result<Value, ReviewEvidenceError> {
+            let artifact = item
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| identifier_ok(id))
+                .ok_or_else(invalid)?
+                .to_string();
+            let digest = item
+                .get("sha256")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                return Err(unverified("Invalid review evidence checksum"));
             }
-            serde_json::from_slice::<Value>(&raw).map_err(|_| invalid())?;
+            let suffix = s(item.get("suffix"));
+            let response = fetch_mapped(fetch, &format!("/api/v1/artifacts/{artifact}"))?;
+            if !response.is_object() {
+                return Err(unverified("Invalid recorded review evidence response"));
+            }
+            let expected = [
+                ("id", json!(artifact)),
+                ("sha256", json!(digest)),
+                ("run_id", job.get("run_id").cloned().unwrap_or(Value::Null)),
+                ("project", job.get("project").cloned().unwrap_or(Value::Null)),
+                ("job_id", item.get("job_id").cloned().unwrap_or(Value::Null)),
+                ("suffix", json!(suffix)),
+            ];
+            if expected
+                .iter()
+                .any(|(k, v)| response.get(*k).unwrap_or(&Value::Null) != v)
+            {
+                return Err(unverified(
+                    "Review evidence does not belong to the recorded source stage",
+                ));
+            }
+            let raw =
+                base64_decode(response.get("data").and_then(Value::as_str).unwrap_or_default()).ok_or_else(invalid)?;
+            let within_cap = if session {
+                session_total = session_total.saturating_add(raw.len());
+                raw.len() <= MAX_SESSION_IMAGE_BYTES && session_total <= MAX_SESSION_SCREENSHOT_BYTES
+            } else {
+                total = total.saturating_add(raw.len());
+                total <= MAX_BYTES
+            };
+            if raw.is_empty() || !within_cap || hex::encode(Sha256::digest(&raw)) != digest {
+                return Err(unverified("Review evidence checksum or byte limit differs"));
+            }
+            if suffix == ".png" && !raw.starts_with(b"\x89PNG\r\n\x1a\n") {
+                return Err(unverified("Review image signature differs"));
+            }
+            if suffix == ".json" {
+                if raw.len() > 256 * 1024 || raw.contains(&0) {
+                    return Err(unverified("Review JSON exceeds its text limit"));
+                }
+                serde_json::from_slice::<Value>(&raw).map_err(|_| invalid())?;
+            }
+            // Fresh per-attempt directory, exclusive creation, no arbitrary names.
+            let target = output.join(format!("{artifact}{suffix}"));
+            write_new_private(&target, &raw).map_err(|_| invalid())?;
+            let mut entry = json!({"name": r(&s(Some(response.get("name").unwrap_or(&json!(artifact)))), 160),
+            "path":target.to_string_lossy(), "sha256":digest, "source_job_id":response.get("job_id"), "source_head":head});
+            if session {
+                entry["source"] = json!("agent_session");
+                entry["receipt"] = item.get("receipt").cloned().unwrap_or(Value::Null);
+                entry["advisory"] = json!(true);
+            }
+            Ok(entry)
+        })();
+        match downloaded {
+            Ok(entry) => manifest.push(entry),
+            Err(_) if session => {} // Missing advisory material cannot fail review.
+            Err(error) => return Err(error),
         }
-        // Fresh per-attempt directory, exclusive creation, no arbitrary names.
-        let target = output.join(format!("{artifact}{suffix}"));
-        write_new_private(&target, &raw).map_err(|_| invalid())?;
-        manifest.push(
-            json!({"name": r(&s(Some(response.get("name").unwrap_or(&json!(artifact)))), 160),
-                             "path": target.to_string_lossy(), "sha256": digest,
-                             "source_job_id": response.get("job_id"), "source_head": head}),
-        );
     }
     Ok(manifest)
 }
@@ -896,6 +1266,208 @@ mod tests {
 
     fn job() -> Value {
         json!({"id": "job-1", "run_id": "run-1", "project": "demo", "stage": "review", "attempt": 2, "lease_token": "t"})
+    }
+
+    fn session_shot(n: u64) -> kordlet_exec::events::SessionScreenshot {
+        kordlet_exec::events::SessionScreenshot {
+            ts: 1_700_000_000.0 + n as f64,
+            tool: "browser.screenshot".into(),
+            mime_type: "image/png".into(),
+            bytes: crate::execute::capture::test_png::png(320, 200, 6, &crate::execute::capture::test_png::page, 0),
+        }
+    }
+
+    fn upload_session(shots: &mut SessionScreenshots, job: &Value, head: &str) -> (Value, Vec<Value>) {
+        shots.upload(job, head, &Map::new(), &mut |name, raw| {
+            Ok(json!({"id":name,"job_id":job["id"],"sha256":kordlet_types::hash::sha256_hex(raw)}))
+        })
+    }
+
+    #[test]
+    fn session_sampling_keeps_first_last_and_uniform_positions_with_at_most_twenty_four() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut shots = SessionScreenshots::new(tmp.path(), &job(), "browser").unwrap();
+        let template = session_shot(0);
+        for n in 0..100 {
+            let mut shot = template.clone();
+            shot.ts += n as f64;
+            shots.collect(shot, &[]);
+        }
+        let (summary, artifacts) = upload_session(&mut shots, &job(), "head");
+        assert_eq!(
+            (
+                summary["seen"].as_u64(),
+                summary["kept"].as_u64(),
+                summary["skipped"].as_u64()
+            ),
+            (Some(100), Some(24), Some(76))
+        );
+        assert_eq!(artifacts.len(), 24);
+        let positions: Vec<u64> = summary["receipts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["observed"]["sequence"].as_u64().unwrap())
+            .collect();
+        let expected: Vec<u64> = (0..24).map(|i| 1 + (99 * i + 11) / 23).collect();
+        assert_eq!(positions, expected);
+        assert_eq!(std::fs::read_dir(&shots.dir).unwrap().count(), 24);
+    }
+
+    #[test]
+    fn session_images_drop_blank_corrupt_and_oversized_images_and_respect_the_step_byte_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut shots = SessionScreenshots::new(tmp.path(), &job(), "desktop").unwrap();
+        let good = session_shot(0);
+        let bytes = good.bytes.len();
+        shots.image_cap = bytes - 1;
+        shots.collect(good.clone(), &[]);
+        shots.image_cap = MAX_SESSION_IMAGE_BYTES;
+        let mut blank = good.clone();
+        blank.bytes = crate::execute::capture::test_png::png(640, 400, 6, &|_, _| vec![255; 4], 0);
+        shots.collect(blank, &[]);
+        let mut corrupt = good.clone();
+        corrupt.bytes = vec![42; 100];
+        shots.collect(corrupt, &[]);
+        shots.byte_cap = bytes * 3;
+        for n in 0..80 {
+            let mut shot = good.clone();
+            shot.ts += n as f64;
+            shots.collect(shot, &[]);
+            assert!(shots.bytes <= shots.byte_cap);
+        }
+        let (summary, _) = upload_session(&mut shots, &job(), "head");
+        assert_eq!(summary["seen"], 83);
+        assert!(summary["kept"].as_u64().unwrap() <= 3);
+        let receipts = summary["receipts"].as_array().unwrap();
+        assert_eq!(receipts.first().unwrap()["observed"]["sequence"], 1);
+        assert_eq!(receipts.last().unwrap()["observed"]["sequence"], 80);
+        assert!(
+            receipts
+                .iter()
+                .map(|r| r["observed"]["bytes"].as_u64().unwrap())
+                .sum::<u64>()
+                <= shots.byte_cap as u64
+        );
+    }
+
+    #[test]
+    fn session_redaction_strips_metadata_and_withholds_secret_payloads_before_upload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut shots = SessionScreenshots::new(tmp.path(), &job(), "browser").unwrap();
+        fn with_metadata(
+            mut shot: kordlet_exec::events::SessionScreenshot,
+            text: &str,
+        ) -> kordlet_exec::events::SessionScreenshot {
+            let mut chunk = (text.len() as u32).to_be_bytes().to_vec();
+            chunk.extend_from_slice(b"tEXt");
+            chunk.extend_from_slice(text.as_bytes());
+            let mut crc = !0u32;
+            for &b in &chunk[4..] {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
+                }
+            }
+            chunk.extend_from_slice(&(!crc).to_be_bytes());
+            shot.bytes.splice(33..33, chunk);
+            shot
+        }
+        shots.collect(with_metadata(session_shot(1), "hidden author metadata"), &[]);
+        shots.collect(
+            with_metadata(session_shot(2), "session-secret-value"),
+            &["session-secret-value"],
+        );
+        let mut redacted = session_shot(3);
+        redacted.tool = "browser.session-secret-value".into();
+        shots.collect(redacted, &["session-secret-value"]);
+        let (summary, _) = shots.upload(&job(), "head", &Map::new(), &mut |_, raw| {
+            assert!(!String::from_utf8_lossy(raw).contains("metadata"));
+            Ok(json!({"id":"a","job_id":job()["id"],"sha256":kordlet_types::hash::sha256_hex(raw)}))
+        });
+        assert_eq!(summary["seen"], 3);
+        assert_eq!(summary["kept"], 2);
+        assert_eq!(summary["skipped"], 1);
+        assert!(!summary.to_string().contains("session-secret-value"));
+    }
+
+    #[test]
+    fn session_turns_share_the_step_cap_counts_and_preserve_their_own_session_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut first = SessionScreenshots::new(tmp.path(), &job(), "browser").unwrap();
+        first.collect(session_shot(1), &[]);
+        first.name_session(Some("first-session".into()));
+        let mut last = SessionScreenshots::new(tmp.path(), &job(), "browser").unwrap();
+        last.collect(session_shot(2), &[]);
+        last.collect(session_shot(3), &[]);
+        last.name_session(Some("last-session".into()));
+        first.append(last);
+        let (summary, _) = upload_session(&mut first, &job(), "head");
+        assert_eq!(summary["seen"], 3);
+        assert_eq!(summary["kept"], 3);
+        assert_eq!(summary["receipts"][0]["observed"]["session_id"], "first-session");
+        assert_eq!(summary["receipts"][2]["observed"]["session_id"], "last-session");
+        assert_eq!(summary["receipts"][2]["observed"]["sequence"], 3);
+    }
+
+    #[test]
+    fn session_upload_failures_or_tampered_spools_are_advisory_skips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut shots = SessionScreenshots::new(tmp.path(), &job(), "browser").unwrap();
+        shots.collect(session_shot(1), &[]);
+        shots.collect(session_shot(2), &[]);
+        std::fs::write(&shots.images[0].path, b"tampered").unwrap();
+        let (summary, artifacts) = shots.upload(&job(), "head", &Map::new(), &mut |_, _| {
+            Err(StageError::config("offline"))
+        });
+        assert_eq!(summary["kept"], 0);
+        assert_eq!(summary["skipped"], 2);
+        assert!(artifacts.is_empty());
+    }
+
+    #[test]
+    fn review_download_includes_advisory_session_receipts_and_ignores_their_absence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut shots = SessionScreenshots::new(tmp.path(), &job(), "browser").unwrap();
+        shots.collect(session_shot(1), &[]);
+        let raw = std::fs::read(&shots.images[0].path).unwrap();
+        let (summary, artifacts) = upload_session(&mut shots, &job(), "head");
+        let receipt = &summary["receipts"][0];
+        let mut artifact = artifacts[0].clone();
+        artifact["id"] = json!("image-1");
+        artifact["suffix"] = json!(".png");
+        artifact["source"] = json!("agent_session");
+        artifact["receipt_id"] = receipt["id"].clone();
+        let mut j = job();
+        j["context"] = json!([{"id":job()["id"],"status":"failed","stage":"implement","git":{"head":"head"},"session_screenshots":summary,"artifacts":[artifact]}]);
+        let response = json!({"id":"image-1","suffix":".png","job_id":job()["id"],"run_id":job()["run_id"],"project":job()["project"],"sha256":receipt["artifacts"][0],"data":base64_encode(&raw)});
+        let inputs =
+            download_review_inputs(&j, "head", &tmp.path().join("review"), &mut |_| Ok(response.clone())).unwrap();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0]["source"], "agent_session");
+        assert_eq!(inputs[0]["receipt"]["id"], receipt["id"]);
+        assert_eq!(inputs[0]["advisory"], true);
+        assert!(
+            download_review_inputs(&j, "head", &tmp.path().join("missing"), &mut |_| Err(
+                FetchError::Network
+            ))
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            download_review_inputs(&j, "different-head", &tmp.path().join("stale"), &mut |_| panic!(
+                "stale evidence must not be fetched"
+            ))
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            download_review_inputs(&job(), "head", &tmp.path().join("empty"), &mut |_| panic!(
+                "none requested"
+            ))
+            .unwrap()
+            .is_empty()
+        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import type { Branches, CardDraft, HarnessSession } from "./types";
+import type { Branches, CardDraft, HarnessSession, RunDetail, EvidenceReceipt } from "./types";
 
 export function sessionResume(session: HarnessSession) {
   const contextOnly = session.stage === "evidence_answer";
@@ -42,4 +42,33 @@ export function firstAgentEvidence(
     started_at: actionAt,
     elapsed_seconds: Number.isFinite(elapsed) && elapsed >= 0 ? elapsed : null,
   };
+}
+
+/** Advisory session evidence is kept in time order; an absent collection is never a failure. */
+export function sessionScreenshotEvidence(run: RunDetail) {
+  const head = [...run.jobs].reverse().map(job => job.result?.data?.git?.head).find(Boolean);
+  const attempts = run.jobs.flatMap(job => [...(Array.isArray(job.attempt_history) ? job.attempt_history : []).map(attempt => ({ ...job, attempt: attempt.attempt ?? job.attempt, result: attempt.result })), job]);
+  const seen = new Set<string>();
+  const collections = attempts.flatMap(job => {
+    const collection = job.result?.data?.session_screenshots;
+    if (!collection) return [];
+    const receipts = (Array.isArray(collection.receipts) ? collection.receipts : []).filter(receipt => receipt?.kind === "screenshot" && receipt.observed?.label === "live_capture");
+    const identity = `${job.id}|${receipts.length ? receipts.map(r => r.id).sort().join(",") : job.attempt}`;
+    if (seen.has(identity)) return [];
+    seen.add(identity);
+    const images = receipts.flatMap(receipt => (Array.isArray(receipt.artifacts) ? receipt.artifacts : []).flatMap(hash => {
+      const artifact = run.artifacts?.find(item => item.job_id === job.id && item.sha256 === hash && item.kind === "image" && (typeof receipt.observed.file !== "string" || item.name === receipt.observed.file));
+      return artifact ? [{ artifact, receipt, stale: !!head && receipt.scope?.commit !== head }] : [];
+    })).sort((a, b) => a.receipt.at_us - b.receipt.at_us || a.artifact.name.localeCompare(b.artifact.name));
+    return [{ job, ...collection, seen: Number.isSafeInteger(collection.seen) && collection.seen >= 0 ? collection.seen : 0, kept: Number.isSafeInteger(collection.kept) && collection.kept >= 0 ? collection.kept : 0, skipped: Number.isSafeInteger(collection.skipped) && collection.skipped >= 0 ? collection.skipped : 0, images }];
+  });
+  return collections.sort((a, b) => (a.images[0]?.receipt.at_us ?? Infinity) - (b.images[0]?.receipt.at_us ?? Infinity));
+}
+
+export function screenshotReceiptText(receipt: EvidenceReceipt): string {
+  const date = new Date(receipt.at_us / 1000);
+  const time = Number.isFinite(date.getTime()) ? date.toISOString() : "Time unavailable";
+  const tool = typeof receipt.observed.tool === "string" ? receipt.observed.tool : "Tool unavailable";
+  const level = typeof receipt.observed.requested_level === "string" ? receipt.observed.requested_level : "Level unavailable";
+  return `${time} · ${tool} · ${level} · live_capture`;
 }

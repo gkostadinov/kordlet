@@ -9,8 +9,8 @@
 use serde_json::{Map, Value, json};
 
 use crate::events::{
-    EntryKind, EntryStatus, EventMapper, FileChange, INPUT_CHARS, LIST_ITEMS, OUTPUT_CHARS, TEXT_CHARS, TodoItem,
-    ToolInfo, TranscriptEntry, TranscriptState, clip_value, entry_id, json_text, result_text, usage_fields,
+    EntryKind, EntryStatus, EventMapper, FileChange, INPUT_CHARS, LIST_ITEMS, OUTPUT_CHARS, TEXT_CHARS, TITLE_CHARS,
+    TodoItem, ToolInfo, TranscriptEntry, TranscriptState, clip_value, entry_id, json_text, result_text, usage_fields,
 };
 use crate::session_links::valid_session_id;
 
@@ -20,6 +20,37 @@ pub struct CodexMapper {
     /// Item ids are unique in the whole session (the app-server); `codex exec` restarts them on every resumed turn,
     /// so there they are prefixed with the turn.
     pub unique_ids: bool,
+}
+
+/// COMPUTER-USE-EVIDENCE-01: read a completed tool's inline images before transcript mapping replaces them.
+pub(crate) fn session_screenshots(
+    event: &Value,
+    state: &TranscriptState,
+    now: f64,
+    granted: bool,
+) -> Vec<crate::events::ExecEvent> {
+    if !granted || event.get("type").and_then(Value::as_str) != Some("item.completed") {
+        return Vec::new();
+    }
+    let Some(item) = event.get("item") else {
+        return Vec::new();
+    };
+    let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+    let tool = match kind {
+        "mcp_tool_call" => format!(
+            "{}.{}",
+            item.get("server").and_then(Value::as_str).unwrap_or("mcp"),
+            item.get("tool").and_then(Value::as_str).unwrap_or("tool")
+        ),
+        "dynamicToolCall" | "dynamic_tool_call" => item.get("tool").and_then(Value::as_str).unwrap_or("").to_string(),
+        _ => return Vec::new(),
+    };
+    let tool = state.one_line(&tool, TITLE_CHARS);
+    let content = item
+        .pointer("/result/content")
+        .or_else(|| item.get("contentItems"))
+        .unwrap_or(&Value::Null);
+    crate::events::session_screenshots(content, now, &tool, granted)
 }
 
 fn text_of(value: Option<&Value>) -> Option<&str> {

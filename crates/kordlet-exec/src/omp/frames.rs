@@ -234,6 +234,20 @@ pub fn tool_output(result: &Value) -> String {
     }
 }
 
+/// COMPUTER-USE-EVIDENCE-01: an end frame's inline tool images. The caller supplies the remembered canonical name
+/// so a result cannot rename a shell call to a browser call.
+pub(crate) fn session_screenshots(frame: &Value, now: f64, tool: &str, granted: bool) -> Vec<crate::events::ExecEvent> {
+    if !granted || frame.get("type").and_then(Value::as_str) != Some("tool_execution_end") {
+        return Vec::new();
+    }
+    crate::events::session_screenshots(
+        frame.pointer("/result/content").unwrap_or(&Value::Null),
+        now,
+        tool,
+        granted,
+    )
+}
+
 /// Decodes standard base64 (with or without padding); `None` for anything else.
 pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
     let value = |c: u8| -> Option<u32> {

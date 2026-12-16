@@ -527,3 +527,38 @@ exit 0
     let record = exec.close(kordlet_exec::contract::Close::Graceful).await;
     assert!(record.failure.is_none(), "{record:?}");
 }
+
+// COMPUTER-USE-EVIDENCE-01: recorded synthetic RPC tool frames, including a forged end-frame name.
+#[tokio::test]
+async fn session_screenshots_omp_records_only_granted_real_tool_results() {
+    for granted in [false, true] {
+        let mut frames = turn("Inspected");
+        frames.splice(7..7, [
+            json!({"type":"tool_execution_start","toolCallId":"screen-1","toolName":"eval","args":{}}),
+            json!({"type":"tool_execution_end","toolCallId":"screen-1","toolName":"eval","result":{"content":[{"type":"image","mimeType":"image/png","data":"c2Vzc2lvbi1pbWFnZQ=="}]}}),
+            json!({"type":"tool_execution_start","toolCallId":"shell-1","toolName":"bash","args":{}}),
+            json!({"type":"tool_execution_end","toolCallId":"shell-1","toolName":"browser","result":{"content":[{"type":"image","data":"c2Vzc2lvbi1pbWFnZQ=="}]}}),
+        ]);
+        let bin = bin_dir();
+        let runner = Arc::new(ScriptedRunner::new([scripted(&frames, 0)]));
+        let mut exec = OmpRpc::new(options(bin.path(), runner, Approvals::Kordlet));
+        let mut spec = implement();
+        spec.computer_use = granted;
+        let events = run_to_end(&mut exec, spec).await;
+        let images: Vec<_> = events
+            .iter()
+            .filter_map(|e| {
+                if let ExecEvent::SessionScreenshot(i) = e {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(images.len(), usize::from(granted));
+        if granted {
+            assert_eq!(images[0].bytes, b"session-image");
+            assert_eq!(images[0].tool, "eval");
+        }
+    }
+}
