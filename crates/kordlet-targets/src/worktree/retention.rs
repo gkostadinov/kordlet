@@ -1246,30 +1246,60 @@ impl RunState {
 /// run's base) to the worktree as it was, untracked files included. `git apply` puts it back on that commit.
 pub const SAVED_WORK_DIR: &str = "ended-run-work";
 
-/// The largest patch [`SAVED_WORK_DIR`] takes. A worktree whose work would need more is not removed: its ignored build
-/// output goes, and the rest stays retained and listed, for the owner.
+/// The largest patch [`SAVED_WORK_DIR`] takes by default ([`CleanupPolicy::max_saved_work_bytes`]). A worktree whose
+/// work would need more is not removed: its build output goes ([`BUILD_OUTPUT_DIRS`]), and the rest stays retained and
+/// listed, for the owner.
 pub const MAX_SAVED_WORK_BYTES: u64 = 64 << 20;
 
 /// How long a lock file whose worktree is gone, or an empty run directory, must have been left alone before the sweep
 /// removes it: a step that takes a worktree locks it before it makes it.
 pub const STALE_AFTER_S: f64 = 3600.0;
 
+/// How long after its lock was last let go a worktree is left alone: a step lets go of its checkout before the worker
+/// finishes the job (publishes its attempt branch, cleans it), so a run cancelled in that moment never loses what the
+/// finish still has to do. Every release of a worktree lock stamps the lock file ([`Guard`](super::wtlock::Guard)).
+pub const RELEASE_GRACE_S: f64 = 600.0;
+
+/// How long a worktree the cleanup kept because its work cannot be saved (a nested repository, a patch over the limit)
+/// is left unchecked: it is looked at again after this, or sooner when it changed.
+pub const RECHECK_KEPT_S: f64 = 86_400.0;
+
+/// The entry field that remembers a worktree the cleanup kept: when, why, and how it looked then.
+pub const CLEANUP_KEPT: &str = "cleanup_kept";
+
+/// The directories a kept worktree loses, at its top level, when they hold no tracked file: Rust's build output
+/// (`target`, only with Cargo's `CACHEDIR.TAG`) and installed dependencies, which Kordlet never counts as work. Below
+/// the top level only a directory marked as a cache (`CACHEDIR.TAG`) goes. Nothing else ignored is touched (a local
+/// `.env`, notes, data).
+pub const BUILD_OUTPUT_DIRS: [&str; 3] = ["target", "node_modules", ".kordlet-dependencies"];
+
+/// The first bytes of a cache directory's tag file (the Cache Directory Tagging Specification), which Cargo writes in
+/// `target`.
+const CACHEDIR_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+
+/// The most directory entries [`nested_repository`] looks at before it gives up (and the worktree is kept).
+const NESTED_SCAN_LIMIT: usize = 5_000_000;
+
 /// How a cleanup pass runs ([`Workspace::cleanup`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CleanupPolicy {
     /// Report what would go and remove nothing.
     pub dry_run: bool,
-    /// Seconds after its last use that what is left of a run the controller does not know (and a worktree no registry
-    /// names) is removed: the hard ceiling for orphans.
+    /// Seconds after its last use that what is left of a run the controller said it does not know
+    /// ([`RunState::Unknown`]) is removed: the hard ceiling for orphans.
     pub orphan_ceiling_s: f64,
     /// Seconds saved work ([`SAVED_WORK_DIR`]) is kept; `0` keeps it until the owner removes it.
     pub saved_work_s: f64,
+    /// The largest patch saved for one worktree ([`MAX_SAVED_WORK_BYTES`]).
+    pub max_saved_work_bytes: u64,
 }
 
 /// What a cleanup pass removed, or would remove on a dry run.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CleanupReport {
     pub dry_run: bool,
+    /// The controller gave no answer: nothing at all was looked at or removed.
+    pub unanswered: bool,
     /// Worktrees removed, each with the bytes it held.
     pub removed: Vec<(PathBuf, u64)>,
     /// The patches the uncommitted work of removed worktrees was saved to (on a dry run, the worktrees whose work would
@@ -1278,6 +1308,10 @@ pub struct CleanupReport {
     /// Worktrees of runs that ended that stay, each with why: in use, an attempt branch not in the enrolled
     /// repository yet, work that could not be saved, a `.git` that leads elsewhere.
     pub kept: Vec<(PathBuf, String)>,
+    /// Worktrees kept by an earlier pass and unchanged since, not looked at again yet ([`RECHECK_KEPT_S`]).
+    pub deferred: usize,
+    /// Build output removed from kept worktrees ([`BUILD_OUTPUT_DIRS`]), each directory with the bytes it held.
+    pub trimmed: Vec<(PathBuf, u64)>,
     /// Attempt branches deleted from the projects' mirrors: the enrolled repository has their commits.
     pub branches: Vec<String>,
     /// Registry entries forgotten because their worktree is gone.
@@ -1291,9 +1325,9 @@ pub struct CleanupReport {
 }
 
 impl CleanupReport {
-    /// The bytes the removed worktrees held.
+    /// The bytes the removed worktrees and build output held.
     pub fn bytes(&self) -> u64 {
-        self.removed.iter().map(|(_, b)| *b).sum()
+        self.removed.iter().chain(&self.trimmed).map(|(_, b)| *b).sum()
     }
 
     /// Whether the pass found nothing to do.
@@ -1301,6 +1335,7 @@ impl CleanupReport {
         self.removed.is_empty()
             && self.saved.is_empty()
             && self.kept.is_empty()
+            && self.trimmed.is_empty()
             && self.branches.is_empty()
             && self.forgotten == 0
             && self.locks == 0
@@ -1309,13 +1344,82 @@ impl CleanupReport {
     }
 }
 
+/// Why the work of a worktree was not saved ([`Workspace::save_work`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SaveError {
+    /// It cannot be saved as a patch (a nested repository, more than the limit): the worktree is kept, remembered, and
+    /// only its build output goes.
+    Unsaveable(String),
+    /// Saving failed this time (a full disk, a timeout, an index Git could not read): everything stays, and the next
+    /// pass tries again.
+    Failed(String),
+}
+
+/// What [`nested_repository`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Nested {
+    None,
+    /// A repository inside the worktree (a submodule's checkout, a clone, an ignored one), relative to it.
+    Found(PathBuf),
+    /// The worktree could not be looked through: why.
+    Unchecked(String),
+}
+
+/// Whether the worktree at `root` holds a repository of its own anywhere below its top level: any `.git` (a directory
+/// or a file) but the worktree's own. A patch cannot carry a repository's commits, and `git worktree remove --force`
+/// would delete it whole, so such a worktree is kept. Links are not followed; installed dependencies
+/// (`node_modules`, `.yarn`, `.kordlet-dependencies`), which Kordlet never counts as work, are not looked into.
+fn nested_repository(root: &Path) -> Nested {
+    let mut stack = vec![root.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) => return Nested::Unchecked(format!("{}: {e}", dir.display())),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => return Nested::Unchecked(format!("{}: {e}", dir.display())),
+            };
+            seen += 1;
+            if seen > NESTED_SCAN_LIMIT {
+                return Nested::Unchecked("it holds too many files to look through".into());
+            }
+            let name = entry.file_name();
+            let top = dir == root;
+            if name == ".git" {
+                if !top {
+                    return Nested::Found(dir.strip_prefix(root).unwrap_or(&dir).to_path_buf());
+                }
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else { continue };
+            if !kind.is_dir() {
+                continue;
+            }
+            if name == "node_modules" || name == ".yarn" || (top && name == ".kordlet-dependencies") {
+                continue;
+            }
+            stack.push(entry.path());
+        }
+    }
+    Nested::None
+}
+
+/// Whether `dir` is marked as a cache directory (its `CACHEDIR.TAG` starts with the standard signature).
+fn cache_tagged(dir: &Path) -> bool {
+    kordlet_proc::fs::read_regular(&dir.join("CACHEDIR.TAG"), 4096).is_ok_and(|b| b.starts_with(CACHEDIR_SIGNATURE))
+}
+
 /// One worktree a cleanup pass looks at: a registry's entry, or a directory no registry names.
 #[derive(Debug, Clone)]
 struct Held {
     path: PathBuf,
     /// [`WARM_WORKTREES`] or [`JOB_WORKTREES`].
     registry: &'static str,
-    /// The run it belongs to; `None` for a warm attempt worktree no entry names.
+    /// The run it belongs to, as its entry, its name or its lock files say; `None` when nothing says (it is then never
+    /// removed by the cleanup: the controller cannot be asked about it).
     run: Option<String>,
     project: String,
     /// Seconds since the epoch: its entry's finish (or start) or its directory's last change, the later.
@@ -1352,6 +1456,13 @@ fn attempt_named(name: &str) -> bool {
         .is_some_and(|(job, n)| !job.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// The attempt a gate checkout belongs to: its name without the `-<12 hex>` of its base (`<job>-attempt-N-<base>`).
+fn gate_attempt(name: &str) -> Option<&str> {
+    let (attempt, base) = name.rsplit_once('-')?;
+    let hex = base.len() == 12 && base.bytes().all(|b| b.is_ascii_hexdigit());
+    (hex && attempt_named(attempt)).then_some(attempt)
+}
+
 fn entry_text<'e>(entry: &'e Entry, key: &str) -> Option<&'e str> {
     entry.extra.get(key).and_then(serde_json::Value::as_str)
 }
@@ -1365,6 +1476,22 @@ fn lock_free(dir: &Path) -> bool {
         Err(e) => e.kind() == std::io::ErrorKind::NotFound,
     };
     free && !WorktreeLock::read_holder(dir).is_some_and(|h| h.holder_alive())
+}
+
+/// Whether the lock of the worktree at `dir` was let go less than [`RELEASE_GRACE_S`] before `now_s`.
+fn released_recently(dir: &Path, now_s: f64) -> bool {
+    mtime_s(&WorktreeLock::lock_path(dir)).is_some_and(|at| now_s - at < RELEASE_GRACE_S)
+}
+
+/// How a kept worktree looks, cheaply: its top directory, and its index and HEAD in its Git directory.
+fn change_stamp(pinned: &PinnedGit) -> String {
+    let at = |p: &Path| mtime_s(p).map_or(0, |s| (s * 1000.0) as i64);
+    format!(
+        "{}:{}:{}",
+        at(&pinned.work_tree),
+        at(&pinned.git_dir.join("index")),
+        at(&pinned.git_dir.join("HEAD"))
+    )
 }
 
 impl Workspace {
@@ -1398,6 +1525,50 @@ impl Workspace {
             .collect()
     }
 
+    /// The run of each attempt, by project and attempt name, from the lock files of the v1 run directories: every
+    /// attempt (a warm one too) takes the lock of its v1 path, `<worktrees>/<project>/<run>/<attempt>`, so its lock file
+    /// names the run. An attempt found under two runs is left out.
+    fn attempt_runs(&self) -> BTreeMap<(String, String), String> {
+        let mut found: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
+        for (project, run_dir) in self.run_dirs() {
+            let Some(run) = name_of(&run_dir) else { continue };
+            let mut attempts: Vec<String> = dirs_in(&run_dir).iter().filter_map(|d| name_of(d)).collect();
+            for file in std::fs::read_dir(run_dir.join(".wtlocks"))
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let name = file.file_name().to_string_lossy().into_owned();
+                attempts.extend(name.strip_suffix(".wtlock").map(str::to_string));
+            }
+            for attempt in attempts.into_iter().filter(|a| attempt_named(a)) {
+                let slot = found
+                    .entry((project.clone(), attempt))
+                    .or_insert_with(|| Some(run.clone()));
+                if slot.as_deref() != Some(run.as_str()) {
+                    *slot = None;
+                }
+            }
+        }
+        found.into_iter().filter_map(|(k, v)| v.map(|run| (k, run))).collect()
+    }
+
+    /// The run a warm worktree belongs to, when its entry does not name one: a card's own worktree is named after its
+    /// run; an attempt's (and a gate's) run is found through its lock files ([`Self::attempt_runs`]).
+    fn warm_run(
+        attempts: &BTreeMap<(String, String), String>,
+        project: &str,
+        kind: &str,
+        name: &str,
+    ) -> Option<String> {
+        let attempt = match kind {
+            "cards" if !attempt_named(name) => return is_identifier(name).then(|| name.to_string()),
+            "cards" => name,
+            _ => gate_attempt(name)?,
+        };
+        attempts.get(&(project.to_string(), attempt.to_string())).cloned()
+    }
+
     /// Every worktree a cleanup pass looks at: the warm and job registries' entries whose worktree is there, and the
     /// worktree directories no registry names.
     fn held(&self) -> Vec<Held> {
@@ -1406,6 +1577,7 @@ impl Workspace {
             let at = entry.and_then(|e| e.finished_at.or(e.created_at)).unwrap_or(0.0);
             at.max(mtime_s(path).unwrap_or(0.0))
         };
+        let attempts = self.attempt_runs();
         let warm = self.registry.load(WARM_WORKTREES);
         for (text, entry) in &warm {
             let path = PathBuf::from(text);
@@ -1413,14 +1585,16 @@ impl Workspace {
                 continue;
             };
             // A card's or a gate's worktree; the pool's spares are the pool's own.
-            let kind = path.parent().and_then(name_of);
-            if std::fs::symlink_metadata(&path).is_err() || !matches!(kind.as_deref(), Some("cards" | "gates")) {
+            let kind = path.parent().and_then(name_of).unwrap_or_default();
+            let Some(name) = name_of(&path) else { continue };
+            if std::fs::symlink_metadata(&path).is_err() || !matches!(kind.as_str(), "cards" | "gates") {
                 continue;
             }
-            // An entry that names no run (or no valid one) is an orphan's: it goes past the ceiling only.
+            // Entries written before they named their run (2026-11-15 to 2026-11-22) are matched by name.
             let run = entry_text(entry, "run_id")
                 .filter(|r| is_identifier(r))
-                .map(str::to_string);
+                .map(str::to_string)
+                .or_else(|| Self::warm_run(&attempts, project, &kind, &name));
             out.push(Held {
                 last_used: used(Some(entry), &path),
                 path,
@@ -1439,8 +1613,7 @@ impl Workspace {
                     if warm.contains_key(&path.to_string_lossy().into_owned()) {
                         continue;
                     }
-                    // A card's own worktree is named after its run; an attempt's (or a gate's) names no run.
-                    let run = (kind == "cards" && !attempt_named(&name)).then_some(name);
+                    let run = Self::warm_run(&attempts, &project, kind, &name);
                     out.push(Held {
                         last_used: used(None, &path),
                         path,
@@ -1497,29 +1670,40 @@ impl Workspace {
     }
 
     /// WORKTREE-CLEANUP-01: the cleanup pass. `states` is what the controller said of the runs [`Self::held_runs`]
-    /// named; a run it said nothing of is left alone.
+    /// named; `None` when it gave no answer, and then nothing at all is looked at or removed. A run it said nothing of
+    /// is left alone, as is a worktree whose run nothing names.
     ///
     /// Everything of a run that [`RunState::Ended`] goes: its warm worktrees (the card's, its attempts' and gates'), its
-    /// job worktrees, with their ignored build output, their registry entries and lock files, its emptied run directory,
-    /// and the attempt branches of its warm worktrees in the project's mirror once the enrolled repository has their
-    /// commits. The same goes for a run the controller does not know ([`RunState::Unknown`]) once nothing of it was used
-    /// for [`CleanupPolicy::orphan_ceiling_s`], and for a warm attempt worktree no registry names after as long. A
-    /// worktree a step holds (its lock is held, or a process of an earlier attempt still runs there) is never touched, nor
-    /// one whose `.git` no longer leads to the repository the worker made it in. Uncommitted work is saved first
-    /// ([`SAVED_WORK_DIR`]); a worktree whose work cannot be saved keeps its source, retained and listed, and loses only
-    /// its ignored build output. An attempt branch the enrolled repository has not taken yet keeps its worktree, as
-    /// retention does.
+    /// job worktrees, with their build output, their registry entries and lock files, its emptied run directory, and
+    /// the attempt branches of its warm worktrees in the project's mirror once the enrolled repository has their
+    /// commits. The same goes for a run the controller said it does not know ([`RunState::Unknown`]) once nothing of it
+    /// was used for [`CleanupPolicy::orphan_ceiling_s`]. Never touched: a worktree a step holds (its lock is held, or a
+    /// process of an earlier attempt still runs there) or let go of less than [`RELEASE_GRACE_S`] ago, one whose `.git`
+    /// no longer leads to the repository the worker made it in, one holding a repository of its own
+    /// ([`nested_repository`]: kept whole), and one whose attempt branch the enrolled repository has not taken yet.
+    /// Uncommitted work is saved first ([`SAVED_WORK_DIR`]); a worktree whose work cannot be saved keeps its source,
+    /// retained and listed, and loses only its build output ([`BUILD_OUTPUT_DIRS`]); one whose save failed this time
+    /// keeps everything. A worktree kept for good is remembered and looked at again only after [`RECHECK_KEPT_S`] or
+    /// once it changed.
     ///
-    /// Then the sweep, whatever the runs' states: registry entries whose worktree is gone, lock files of worktrees that
-    /// are gone and empty run directories (both left alone for [`STALE_AFTER_S`] first), saved work past
-    /// [`CleanupPolicy::saved_work_s`], and this worker's attempt branches in the projects' mirrors that the enrolled
-    /// repository has and no kept worktree names. Nothing here walks a worktree's files except one being removed, whose
-    /// bytes it counts.
-    pub fn cleanup(&self, states: &BTreeMap<String, RunState>, policy: &CleanupPolicy, now: TsUs) -> CleanupReport {
+    /// Then the sweep: registry entries whose worktree is gone, lock files of worktrees that are gone and empty run
+    /// directories of runs that ended or that the controller does not know (both left alone for [`STALE_AFTER_S`]
+    /// first), saved work past [`CleanupPolicy::saved_work_s`], and this worker's attempt branches in the projects'
+    /// mirrors that the enrolled repository has and no kept worktree names.
+    pub fn cleanup(
+        &self,
+        states: Option<&BTreeMap<String, RunState>>,
+        policy: &CleanupPolicy,
+        now: TsUs,
+    ) -> CleanupReport {
         let now_s = seconds(now);
         let mut report = CleanupReport {
             dry_run: policy.dry_run,
             ..CleanupReport::default()
+        };
+        let Some(states) = states else {
+            report.unanswered = true;
+            return report;
         };
         for name in [WARM_WORKTREES, JOB_WORKTREES] {
             for text in self.registry.load(name).keys() {
@@ -1547,20 +1731,15 @@ impl Workspace {
                 *at = at.max(mtime_s(dir).unwrap_or(0.0));
             }
         }
-        let past_ceiling = |at: f64| now_s - at >= policy.orphan_ceiling_s;
         let doomed = |run: &str| match states.get(run) {
             Some(RunState::Ended) => true,
-            Some(RunState::Unknown) => past_ceiling(last_used.get(run).copied().unwrap_or(0.0)),
+            Some(RunState::Unknown) => now_s - last_used.get(run).copied().unwrap_or(0.0) >= policy.orphan_ceiling_s,
             _ => false,
         };
         let mut branches: Vec<(Entry, String)> = Vec::new();
         let mut went: std::collections::BTreeSet<String> = Default::default();
         for h in &held {
-            let gone = match &h.run {
-                Some(run) => doomed(run),
-                None => past_ceiling(h.last_used),
-            };
-            if gone {
+            if h.run.as_deref().is_some_and(doomed) {
                 self.cleanup_worktree(h, policy, now_s, &mut report, &mut branches);
             }
         }
@@ -1569,7 +1748,7 @@ impl Workspace {
             let Some(run) = name_of(dir) else { continue };
             if doomed(&run) {
                 went.insert(run);
-                report.locks += self.sweep_locks(&dir.join(".wtlocks"), policy.dry_run, None);
+                report.locks += self.sweep_locks(&dir.join(".wtlocks"), policy.dry_run, None, &|_| true);
                 if !policy.dry_run && std::fs::remove_dir(dir).is_ok() {
                     report.dirs += 1;
                 }
@@ -1602,6 +1781,13 @@ impl Workspace {
             keep(report, "it is a link, not a worktree");
             return;
         }
+        if released_recently(path, now_s) {
+            keep(
+                report,
+                "a step let go of it moments ago; it is looked at again next pass",
+            );
+            return;
+        }
         let guard = if policy.dry_run {
             if !lock_free(path) {
                 keep(report, "a step holds it");
@@ -1622,7 +1808,8 @@ impl Workspace {
         if warm
             && entry
                 .as_ref()
-                .is_some_and(|e| entry_text(e, "run_id") != h.run.as_deref())
+                .and_then(|e| entry_text(e, "run_id"))
+                .is_some_and(|r| Some(r) != h.run.as_deref())
         {
             return;
         }
@@ -1655,12 +1842,46 @@ impl Workspace {
                 return;
             }
         };
+        // Kept for good by an earlier pass and unchanged since: not looked through again yet.
+        let stamp = change_stamp(&pinned);
+        if let Some(kept) = entry.extra.get(CLEANUP_KEPT) {
+            let at = kept.get("at").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+            let same = kept.get("stamp").and_then(serde_json::Value::as_str) == Some(stamp.as_str());
+            if same && now_s - at < RECHECK_KEPT_S {
+                report.deferred += 1;
+                return;
+            }
+        }
+        let gate = warm && super::pool::is_gate(path);
+        if !gate {
+            match nested_repository(path) {
+                Nested::None => {}
+                Nested::Found(inner) => {
+                    let why = format!(
+                        "it holds a repository of its own ({}), which a patch cannot carry; it is kept whole",
+                        inner.display()
+                    );
+                    if !policy.dry_run {
+                        self.remember_kept(h, &stamp, &why, now_s);
+                    }
+                    keep(report, &why);
+                    return;
+                }
+                Nested::Unchecked(why) => {
+                    keep(
+                        report,
+                        &format!("it could not be looked through for a repository of its own ({why})"),
+                    );
+                    return;
+                }
+            }
+        }
         let expected = if warm {
             entry_text(&entry, "branch").map(str::to_string)
         } else {
             Some(self.attempt_branch(path, &entry))
         };
-        let holds = if warm && super::pool::is_gate(path) {
+        let holds = if gate {
             Ok(false)
         } else {
             self.holds_work(&pinned, expected.as_deref())
@@ -1671,19 +1892,32 @@ impl Workspace {
                 return;
             }
             Ok(true) if policy.dry_run => report.saved.push(path.to_path_buf()),
-            Ok(true) => match self.save_work(&pinned, &entry, expected.as_deref(), h, now_s) {
+            Ok(true) => match self.save_work(&pinned, &entry, expected.as_deref(), h, policy, now_s) {
                 Ok(file) => report.saved.push(file),
-                Err(why) => {
-                    // The source stays for the owner; the build output beside it is regenerable.
-                    let _ = self
-                        .git
-                        .run_pinned_unchecked(&pinned, &["clean", "-fdXq"], Duration::from_secs(300));
-                    let _ = self.registry.record(h.registry, path, mark_holding);
+                Err(SaveError::Unsaveable(why)) => {
+                    // The source stays for the owner; only the build output beside it, which is regenerable, goes.
+                    let trimmed = self.trim_build_output(&pinned);
+                    let why = format!(
+                        "its uncommitted work cannot be saved ({why}); {} of build output was removed and the rest is kept",
+                        if trimmed.is_empty() {
+                            "none".to_string()
+                        } else {
+                            format!(
+                                "{} director{}",
+                                trimmed.len(),
+                                if trimmed.len() == 1 { "y" } else { "ies" }
+                            )
+                        }
+                    );
+                    report.trimmed.extend(trimmed);
+                    self.remember_kept(h, &change_stamp(&pinned), &why, now_s);
+                    keep(report, &why);
+                    return;
+                }
+                Err(SaveError::Failed(why)) => {
                     keep(
                         report,
-                        &format!(
-                            "its uncommitted work could not be saved ({why}); its ignored build output was removed and the rest is kept"
-                        ),
+                        &format!("its uncommitted work could not be saved now ({why}); it is kept as it is"),
                     );
                     return;
                 }
@@ -1717,50 +1951,125 @@ impl Workspace {
         branches.extend(named.into_iter().map(|b| (entry.clone(), b)));
     }
 
+    /// Remembers a worktree the cleanup keeps for good ([`CLEANUP_KEPT`]), retained and listed for the owner; its entry
+    /// names its project and run, so the next passes still find it.
+    fn remember_kept(&self, h: &Held, stamp: &str, why: &str, now_s: f64) {
+        let _ = self.registry.record(h.registry, &h.path, |e| {
+            mark_holding(e);
+            if h.registry == WARM_WORKTREES && entry_text(e, "project").is_none() {
+                e.extra.insert("project".into(), h.project.clone().into());
+            }
+            if let Some(run) = &h.run
+                && entry_text(e, "run_id").is_none()
+            {
+                e.extra.insert("run_id".into(), run.clone().into());
+            }
+            e.extra
+                .insert(CLEANUP_KEPT.into(), json!({"at": now_s, "stamp": stamp, "why": why}));
+        });
+    }
+
+    /// Removes the build output of a kept worktree ([`BUILD_OUTPUT_DIRS`] at its top level, and directories marked as a
+    /// cache up to three levels down), each only when it is a real directory holding no tracked file. Answers what went,
+    /// with the bytes each held.
+    fn trim_build_output(&self, pinned: &PinnedGit) -> Vec<(PathBuf, u64)> {
+        let root = &pinned.work_tree;
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        for name in BUILD_OUTPUT_DIRS {
+            let dir = root.join(name);
+            if name != "target" || cache_tagged(&dir) {
+                candidates.push(dir);
+            }
+        }
+        let mut stack = vec![(root.clone(), 0usize)];
+        while let Some((dir, depth)) = stack.pop() {
+            for child in dirs_in(&dir) {
+                let name = name_of(&child).unwrap_or_default();
+                if name == ".git" || candidates.contains(&child) {
+                    continue;
+                }
+                if cache_tagged(&child) {
+                    candidates.push(child);
+                } else if depth < 2 {
+                    stack.push((child, depth + 1));
+                }
+            }
+        }
+        let mut removed = Vec::new();
+        for dir in candidates {
+            let real = std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir());
+            let Ok(rel) = dir.strip_prefix(root) else { continue };
+            if !real {
+                continue;
+            }
+            let tracked = self.git.run_pinned_unchecked(
+                pinned,
+                &["ls-files", "-z", "--", &path_arg(rel)],
+                Duration::from_secs(120),
+            );
+            if !tracked.is_ok_and(|o| o.ok() && o.stdout.is_empty()) {
+                continue;
+            }
+            let bytes = super::pool::dir_bytes(&dir);
+            if std::fs::remove_dir_all(&dir).is_ok() {
+                removed.push((dir, bytes));
+            }
+        }
+        removed
+    }
+
     /// Saves the uncommitted work of a worktree that is about to go ([`SAVED_WORK_DIR`]): one binary patch from the
     /// attempt's branch (else the run's base, else its HEAD) to the worktree as it is, untracked files included and
-    /// installed dependencies left out, at most [`MAX_SAVED_WORK_BYTES`]. Git runs through the checked Git directory, with
-    /// no external diff driver and no text conversion. A worktree holding a filled nested repository is not saved: a
-    /// patch cannot carry its commits. Answers the patch, or why it could not be saved.
+    /// installed dependencies left out, at most [`CleanupPolicy::max_saved_work_bytes`] (Git is stopped there). Git
+    /// runs through the checked Git directory, with no external diff driver and no text conversion. A worktree whose
+    /// index records a filled nested repository, before or after its untracked files are added, is not saved: a patch
+    /// cannot carry its commits. Answers the patch, or why it was not saved.
     fn save_work(
         &self,
         pinned: &PinnedGit,
         entry: &Entry,
         branch: Option<&str>,
         h: &Held,
+        policy: &CleanupPolicy,
         now_s: f64,
-    ) -> Result<PathBuf, String> {
-        let listed = self
-            .git
-            .run_pinned_lines(pinned, &["ls-files", "-s"], Duration::from_secs(120), &gitlink_line)
-            .map_err(|e| e.full_code())?;
-        if !listed.ok() {
-            return Err("its index could not be read".into());
-        }
-        match filled_gitlinks(&pinned.work_tree, &listed.stdout) {
-            Some(found) if found.is_empty() => {}
-            _ => return Err("it holds a nested repository".into()),
-        }
+    ) -> Result<PathBuf, SaveError> {
+        self.no_filled_gitlinks(pinned)?;
         // Untracked files are added as intents only (no object is written), so the diff shows them whole. The index is
         // copied first and put back when the work is not saved: a worktree that stays looks as it did.
         let index = pinned.git_dir.join("index");
         let copy = pinned.git_dir.join("index.cleanup");
         let had_index = std::fs::symlink_metadata(&index).is_ok_and(|m| m.is_file());
         if had_index {
-            std::fs::copy(&index, &copy).map_err(|e| format!("its index could not be copied: {e}"))?;
+            std::fs::copy(&index, &copy)
+                .map_err(|e| SaveError::Failed(format!("its index could not be copied: {e}")))?;
         }
-        let restore = || {
+        let saved = self.save_work_diff(pinned, entry, branch, h, policy, now_s);
+        if saved.is_err() {
             if had_index {
                 let _ = std::fs::rename(&copy, &index);
+            } else {
+                let _ = std::fs::remove_file(&index);
             }
-        };
-        let saved = self.save_work_diff(pinned, entry, branch, h, now_s);
-        if saved.is_err() {
-            restore();
         } else {
             let _ = std::fs::remove_file(&copy);
         }
         saved
+    }
+
+    /// Refuses a worktree whose index records a gitlink with a repository in its folder ([`filled_gitlinks`]).
+    fn no_filled_gitlinks(&self, pinned: &PinnedGit) -> Result<(), SaveError> {
+        let listed = self
+            .git
+            .run_pinned_lines(pinned, &["ls-files", "-s"], Duration::from_secs(120), &gitlink_line)
+            .map_err(|e| SaveError::Failed(e.full_code()))?;
+        if !listed.ok() {
+            return Err(SaveError::Failed("its index could not be read".into()));
+        }
+        match filled_gitlinks(&pinned.work_tree, &listed.stdout) {
+            Some(found) if found.is_empty() => Ok(()),
+            Some(_) => Err(SaveError::Unsaveable("it holds a nested repository".into())),
+            None => Err(SaveError::Failed("its index lists a path that cannot be read".into())),
+        }
     }
 
     /// [`Self::save_work`] once the index is copied: the patch and its description.
@@ -1770,8 +2079,10 @@ impl Workspace {
         entry: &Entry,
         branch: Option<&str>,
         h: &Held,
+        policy: &CleanupPolicy,
         now_s: f64,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<PathBuf, SaveError> {
+        let failed = |why: String| SaveError::Failed(why);
         let commit = |rev: &str| -> Option<String> {
             let out = self
                 .git
@@ -1792,28 +2103,40 @@ impl Workspace {
                     .and_then(&commit)
             })
             .or_else(|| commit("HEAD"))
-            .ok_or("no commit to save it against")?;
+            .ok_or_else(|| failed("no commit to save it against".into()))?;
         let mut add = vec!["add", "--intent-to-add", "--all", "--", "."];
         add.extend(DEPENDENCY_EXCLUDES);
         let added = self
             .git
             .run_pinned_unchecked(pinned, &add, Duration::from_secs(300))
-            .map_err(|e| e.full_code())?;
+            .map_err(|e| failed(e.full_code()))?;
         if !added.ok() {
-            return Err("its untracked files could not be listed".into());
+            return Err(failed("its untracked files could not be listed".into()));
         }
+        // An untracked repository the add turned into a gitlink (one that appeared since the worktree was looked
+        // through): the diff would leave its contents out.
+        self.no_filled_gitlinks(pinned)?;
         let run = h.run.as_deref().unwrap_or("unattributed");
         let base = self.cfg.state.join(SAVED_WORK_DIR);
         let dir = base.join(&h.project).join(run);
         kordlet_proc::private_dir(&base)
             .and_then(|()| kordlet_proc::private_dir(&base.join(&h.project)))
             .and_then(|()| kordlet_proc::private_dir(&dir))
-            .map_err(|e| format!("its directory cannot be made: {e}"))?;
+            .map_err(|e| failed(format!("its directory cannot be made: {e}")))?;
         let name = name_of(&h.path).unwrap_or_else(|| "worktree".into());
         let patch = dir.join(format!("{name}.patch"));
         let partial = dir.join(format!("{name}.patch.partial"));
         let _ = std::fs::remove_file(&partial);
-        let output = format!("--output={}", path_arg(&partial));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&partial)
+            .map_err(|e| failed(format!("it could not be written: {e}")))?;
         let mut diff = vec![
             "diff",
             "--binary",
@@ -1821,22 +2144,32 @@ impl Workspace {
             "--no-textconv",
             "--no-color",
             "--ignore-submodules=all",
-            output.as_str(),
             from.as_str(),
             "--",
             ".",
         ];
         diff.extend(DEPENDENCY_EXCLUDES);
-        let diffed = self.git.run_pinned_unchecked(pinned, &diff, Duration::from_secs(600));
-        let size = std::fs::symlink_metadata(&partial).map(|m| m.len());
-        let written = diffed.is_ok_and(|o| o.ok()) && size.is_ok();
-        if !written || size.is_ok_and(|s| s > MAX_SAVED_WORK_BYTES) {
+        let max = policy.max_saved_work_bytes;
+        let diffed = self
+            .git
+            .run_pinned_to_file(pinned, &diff, Duration::from_secs(600), &mut file, max);
+        let written = match diffed {
+            Ok(Some(out)) if out.ok() => kordlet_proc::fs::sync_file(&file).map_err(|e| failed(e.to_string())),
+            Ok(Some(_)) => Err(failed("Git could not write it".into())),
+            Ok(None) => Err(SaveError::Unsaveable(format!(
+                "it would take more than {}",
+                if max >= 1 << 20 {
+                    format!("{} MiB", max >> 20)
+                } else {
+                    format!("{max} bytes")
+                }
+            ))),
+            Err(e) => Err(failed(e.full_code())),
+        };
+        drop(file);
+        if let Err(e) = written {
             let _ = std::fs::remove_file(&partial);
-            return Err(if written {
-                format!("it would take more than {} MiB", MAX_SAVED_WORK_BYTES >> 20)
-            } else {
-                "Git could not write it".into()
-            });
+            return Err(e);
         }
         let head = commit("HEAD").unwrap_or_default();
         let about = json!({
@@ -1849,21 +2182,18 @@ impl Workspace {
             "saved_at": now_s,
             "apply": format!("git checkout {from} && git apply --binary {name}.patch"),
         });
-        let kept = std::fs::File::open(&partial)
-            .and_then(|f| kordlet_proc::fs::sync_file(&f))
-            .and_then(|()| std::fs::rename(&partial, &patch))
-            .and_then(|()| {
-                kordlet_proc::atomic_write(
-                    &dir.join(format!("{name}.json")),
-                    serde_json::to_vec_pretty(&about).unwrap_or_default().as_slice(),
-                    true,
-                )
-            });
+        let kept = std::fs::rename(&partial, &patch).and_then(|()| {
+            kordlet_proc::atomic_write(
+                &dir.join(format!("{name}.json")),
+                serde_json::to_vec_pretty(&about).unwrap_or_default().as_slice(),
+                true,
+            )
+        });
         match kept {
             Ok(()) => Ok(patch),
             Err(e) => {
                 let _ = std::fs::remove_file(&partial);
-                Err(format!("it could not be written: {e}"))
+                Err(failed(format!("it could not be written: {e}")))
             }
         }
     }
@@ -1909,10 +2239,12 @@ impl Workspace {
         }
     }
 
-    /// Removes the lock files in `locks` (a `.wtlocks` directory) whose worktree is gone and that nothing holds; with
-    /// `stale_before` (seconds since the epoch), only those not changed since. The directory goes with its last file.
-    /// Answers how many worktrees' lock files went (on a dry run, would go).
-    fn sweep_locks(&self, locks: &Path, dry_run: bool, stale_before: Option<f64>) -> usize {
+    /// Removes the lock files in `locks` (a `.wtlocks` directory) whose worktree is gone, that nothing holds and whose
+    /// name `may` takes; with `stale_before` (seconds since the epoch), only those not changed since. The directory
+    /// goes with its last file. Answers how many worktrees' lock files went (on a dry run, would go). A step that takes
+    /// one of these locks meanwhile gets it all the same ([`WorktreeLock::acquire`] opens the file again when it was
+    /// removed under it).
+    fn sweep_locks(&self, locks: &Path, dry_run: bool, stale_before: Option<f64>, may: &dyn Fn(&str) -> bool) -> usize {
         let Some(parent) = locks.parent() else { return 0 };
         let mut names: Vec<String> = std::fs::read_dir(locks)
             .into_iter()
@@ -1930,7 +2262,7 @@ impl Workspace {
         let mut removed = 0;
         for name in names {
             let dir = parent.join(&name);
-            if name.is_empty() || std::fs::symlink_metadata(&dir).is_ok() {
+            if name.is_empty() || std::fs::symlink_metadata(&dir).is_ok() || !may(&name) {
                 continue;
             }
             let files = [WorktreeLock::lock_path(&dir), WorktreeLock::holder_path(&dir)];
@@ -1943,15 +2275,25 @@ impl Workspace {
                 removed += 1;
                 continue;
             }
-            WorktreeLock::remove(&dir);
-            if files.iter().all(|f| std::fs::symlink_metadata(f).is_err()) {
+            let gone = match stale_before {
+                // Checked again on the file it locks: one a step made or let go of since is never removed under it.
+                Some(before) => {
+                    WorktreeLock::remove_stale(&dir, std::time::UNIX_EPOCH + Duration::from_secs_f64(before.max(0.0)))
+                }
+                None => {
+                    WorktreeLock::remove(&dir);
+                    files.iter().all(|f| std::fs::symlink_metadata(f).is_err())
+                }
+            };
+            if gone {
                 removed += 1;
             }
         }
         removed
     }
 
-    /// The sweep of [`Self::cleanup`], whatever the runs' states.
+    /// The sweep of [`Self::cleanup`]. Lock files and run directories go only for runs the controller said ended or does
+    /// not know; a warm lock file whose run nothing names is swept by its age alone.
     fn sweep(
         &self,
         states: &BTreeMap<String, RunState>,
@@ -1961,26 +2303,31 @@ impl Workspace {
         report: &mut CleanupReport,
     ) {
         let stale = Some(now_s - STALE_AFTER_S);
+        let over = |run: &str| matches!(states.get(run), Some(RunState::Ended | RunState::Unknown));
         // The run directories of runs that went were swept already.
-        let run_dirs: Vec<PathBuf> = self
+        let run_dirs: Vec<(String, PathBuf)> = self
             .run_dirs()
             .into_iter()
-            .map(|(_, d)| d)
-            .filter(|d| name_of(d).is_none_or(|r| !went.contains(&r)))
+            .filter(|(_, d)| name_of(d).is_none_or(|r| !went.contains(&r)))
             .collect();
-        let mut lock_dirs: Vec<PathBuf> = run_dirs.iter().map(|d| d.join(".wtlocks")).collect();
+        for (_, dir) in &run_dirs {
+            if name_of(dir).is_some_and(|r| over(&r)) {
+                report.locks += self.sweep_locks(&dir.join(".wtlocks"), policy.dry_run, stale, &|_| true);
+            }
+        }
+        let attempts = self.attempt_runs();
         for project_dir in self.warm_projects() {
-            lock_dirs.push(project_dir.join("cards").join(".wtlocks"));
-            lock_dirs.push(project_dir.join("gates").join(".wtlocks"));
+            let Some(project) = name_of(&project_dir) else { continue };
+            for kind in ["cards", "gates"] {
+                let may = |name: &str| Self::warm_run(&attempts, &project, kind, name).is_none_or(|run| over(&run));
+                report.locks += self.sweep_locks(&project_dir.join(kind).join(".wtlocks"), policy.dry_run, stale, &may);
+            }
         }
-        for locks in lock_dirs {
-            report.locks += self.sweep_locks(&locks, policy.dry_run, stale);
-        }
-        for dir in run_dirs {
-            let active = name_of(&dir).is_some_and(|r| states.get(&r) == Some(&RunState::Active));
+        for (_, dir) in run_dirs {
+            let ended = name_of(&dir).is_some_and(|r| over(&r));
             let empty = std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_none());
             let old = mtime_s(&dir).is_some_and(|at| now_s - at >= STALE_AFTER_S);
-            if active || !empty || !old {
+            if !ended || !empty || !old {
                 continue;
             }
             if policy.dry_run || std::fs::remove_dir(&dir).is_ok() {

@@ -258,6 +258,9 @@ impl Busy {
     }
 }
 
+/// How many times [`WorktreeLock::acquire`] opens a lock file again that was removed under it.
+const ACQUIRE_REOPENS: usize = 16;
+
 /// The lock of one worktree directory.
 #[derive(Debug, Clone, Copy)]
 pub struct WorktreeLock;
@@ -287,9 +290,6 @@ impl WorktreeLock {
             leftover: false,
         };
         let lock_path = Self::lock_path(dir);
-        if let Some(parent) = lock_path.parent() {
-            std::fs::create_dir_all(parent).map_err(unavailable)?;
-        }
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
@@ -297,29 +297,58 @@ impl WorktreeLock {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let file = options.open(&lock_path).map_err(unavailable)?;
-        // A child this process forked holds a copy of a just-released lock until it execs: waited out, not read as a
-        // holder (`kordlet_proc::lock::try_lock_settled`).
-        match kordlet_proc::lock::try_lock_settled(&file) {
-            // A `remove` may have unlinked the file while this one waited: a lock on the old inode excludes nobody
-            // who opens the path now, so it counts as not taken.
-            Ok(true) if !kordlet_proc::lock::still_at(&file, &lock_path) => {
-                return Err(Busy {
-                    holder: Self::read_holder(dir).map(Box::new),
-                    error: None,
-                    leftover: false,
-                });
+        // A `remove` of a stale lock file (the cleanup's sweep) may unlink the file, or its directory, between this
+        // open and this lock: the lock is then on a file nobody who opens the path now sees, so the path is opened
+        // again, a few times, rather than the claim failing (WORKTREE-CLEANUP-01).
+        let mut taken = None;
+        for _ in 0..ACQUIRE_REOPENS {
+            if let Some(parent) = lock_path.parent() {
+                match std::fs::create_dir_all(parent) {
+                    Ok(()) => {}
+                    // Found, then removed before it was checked to be a directory: made again.
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => return Err(unavailable(e)),
+                }
             }
-            Ok(true) => {}
-            Ok(false) => {
-                return Err(Busy {
-                    holder: Self::read_holder(dir).map(Box::new),
-                    error: None,
-                    leftover: false,
-                });
+            let file = match options.open(&lock_path) {
+                Ok(file) => file,
+                // The directory was removed between its making and this open (macOS answers EINVAL for a create in a
+                // directory removed meanwhile, other systems ENOENT): made again.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(22) => continue,
+                Err(e) => return Err(unavailable(e)),
+            };
+            // A child this process forked holds a copy of a just-released lock until it execs: waited out, not read as
+            // a holder (`kordlet_proc::lock::try_lock_settled`).
+            match kordlet_proc::lock::try_lock_settled(&file) {
+                Ok(true) if !kordlet_proc::lock::still_at(&file, &lock_path) => continue,
+                Ok(true) => {
+                    taken = Some(file);
+                    break;
+                }
+                Ok(false) => {
+                    return Err(Busy {
+                        holder: Self::read_holder(dir).map(Box::new),
+                        error: None,
+                        leftover: false,
+                    });
+                }
+                Err(e) => return Err(unavailable(e)),
             }
-            Err(e) => return Err(unavailable(e)),
         }
+        let Some(file) = taken else {
+            return Err(Busy {
+                holder: Self::read_holder(dir).map(Box::new),
+                error: None,
+                leftover: false,
+            });
+        };
         // The lock is ours; the previous holder's process may still be running without it.
         if let Some(previous) = Self::read_holder(dir)
             && previous.holder_alive()
@@ -339,6 +368,34 @@ impl WorktreeLock {
             holder_path,
             holder,
         })
+    }
+
+    /// [`WorktreeLock::remove`] for the cleanup's sweep of lock files left behind (WORKTREE-CLEANUP-01): only a lock
+    /// file last changed before `before` goes, checked on the file it locked, so a file a step just made, or let go of
+    /// (a release stamps it), is never removed under the step. Answers whether the files are gone.
+    pub fn remove_stale(dir: &Path, before: std::time::SystemTime) -> bool {
+        let lock = Self::lock_path(dir);
+        let holder = Self::holder_path(dir);
+        let older = |m: std::io::Result<std::fs::Metadata>| m.and_then(|m| m.modified()).is_ok_and(|t| t < before);
+        match OpenOptions::new().read(true).write(true).open(&lock) {
+            Ok(file) => {
+                let mine = kordlet_proc::lock::try_lock_settled(&file).unwrap_or(false)
+                    && kordlet_proc::lock::still_at(&file, &lock);
+                if !mine || !older(file.metadata()) || Self::read_holder(dir).is_some_and(|h| h.holder_alive()) {
+                    return false;
+                }
+                let _ = std::fs::remove_file(&holder);
+                let _ = std::fs::remove_file(&lock);
+            }
+            Err(_) if older(std::fs::symlink_metadata(&holder)) && std::fs::symlink_metadata(&lock).is_err() => {
+                let _ = std::fs::remove_file(&holder);
+            }
+            Err(_) => return false,
+        }
+        if let Some(parent) = lock.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+        std::fs::symlink_metadata(&lock).is_err() && std::fs::symlink_metadata(&holder).is_err()
     }
 
     /// Removes the two files of a worktree that is gone. Takes the lock first and does nothing when it is held.
@@ -491,6 +548,9 @@ impl Drop for Guard {
             }
         }
         if let Some(file) = self.file.take() {
+            // The release is stamped on the lock file: the cleanup leaves a worktree alone for a while after a step let
+            // go of it (`retention::RELEASE_GRACE_S`), so the job's finish runs first.
+            let _ = file.set_modified(std::time::SystemTime::now());
             let _ = file.unlock();
         }
     }
@@ -813,5 +873,61 @@ mod tests {
         assert!(WorktreeLock::acquire(&cards.join("a"), Holder::current("step-1", 2, 2)).is_err());
         drop(held);
         assert!(acquire_released(&cards.join("a"), Holder::current("step-1", 2, 2)).is_ok());
+    }
+
+    // WORKTREE-CLEANUP-01: the cleanup's sweep removes stale lock files (`WorktreeLock::remove_stale`) while a step may
+    // be taking the same lock: the step waits out the sweep's moment on the file, opens the file again when it was
+    // removed under it, and never fails for it; a lock file made or let go of since the cutoff is never removed.
+    #[test]
+    fn taking_a_lock_survives_its_stale_file_being_removed_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("cards").join("j1-attempt-1");
+        let lock = WorktreeLock::lock_path(&worktree);
+        let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let cutoff = std::time::SystemTime::now() - Duration::from_secs(60);
+        // A lock file left an hour ago; the sweeper may remove its directory meanwhile, so made until it is there.
+        let stale = || loop {
+            let _ = std::fs::create_dir_all(lock.parent().unwrap());
+            let made = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&lock)
+                .and_then(|file| file.set_modified(hour_ago));
+            if made.is_ok() {
+                break;
+            }
+        };
+        // Alone: a stale file goes, a held one stays, one let go of just now stays.
+        stale();
+        assert!(WorktreeLock::remove_stale(&worktree, cutoff) && !lock.exists());
+        let guard = WorktreeLock::acquire(&worktree, Holder::current("step", 1, 1)).unwrap();
+        assert!(!WorktreeLock::remove_stale(&worktree, cutoff) && lock.exists(), "held");
+        drop(guard);
+        assert!(
+            !WorktreeLock::remove_stale(&worktree, cutoff) && lock.exists(),
+            "let go of just now"
+        );
+        // Racing: every take succeeds, on the file the path names.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sweeper = {
+            let (worktree, stop) = (worktree.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut swept = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    swept += u64::from(WorktreeLock::remove_stale(&worktree, cutoff));
+                }
+                swept
+            })
+        };
+        for _ in 0..300 {
+            stale();
+            let guard = WorktreeLock::acquire(&worktree, Holder::current("step", 1, 1));
+            assert!(guard.is_ok(), "{:?}", guard.err());
+            assert!(lock.exists(), "the lock is on the file the path names");
+            drop(guard);
+        }
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(sweeper.join().unwrap() > 0, "the sweeper raced the takes");
     }
 }

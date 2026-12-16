@@ -323,6 +323,80 @@ impl OutputSink for LineFilter<'_> {
     }
 }
 
+/// A Git run's answer: its output whatever the exit code; a command that could not run, timed out, was cancelled or
+/// printed more than the caps allow is a failure.
+fn ran_out(
+    ran: Result<kordlet_proc::RunResult, RunError>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+) -> Result<GitOut, FailureCode> {
+    match ran {
+        Ok(result) if result.timed_out => Err(v1_fail("timeout", "Git command interrupted: timeout")),
+        Ok(result) if result.stdout_truncated || result.stderr_truncated => Err(v1_fail(
+            "output_limit",
+            "Git command printed more than the output limit",
+        )),
+        Ok(result) => Ok(GitOut {
+            code: result.exit_code,
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        }),
+        Err(RunError::Cancelled { .. }) => Err(v1_fail("cancelled", "Git command interrupted: cancelled")),
+        Err(RunError::CleanupFailed { .. }) => Err(fail(
+            FailureClass::Workspace,
+            "cleanup_failed",
+            "A Git process tree could not be confirmed stopped",
+        )),
+        Err(RunError::Refused(why)) => Err(v1_fail("executable_missing", &why)),
+        Err(RunError::Spawn(error)) => Err(v1_fail(
+            "executable_missing",
+            &format!("Git command unavailable: {error}"),
+        )),
+    }
+}
+
+/// Writes a command's stdout to a file, at most `max` bytes ([`Git::run_pinned_to_file`]); past them, or when a write
+/// fails, it stops the command. Its stderr is kept, at most 64 KiB.
+struct FileSink<'a> {
+    file: &'a mut std::fs::File,
+    written: u64,
+    max: u64,
+    over: bool,
+    error: Option<std::io::Error>,
+    stderr: Vec<u8>,
+    stop: CancelToken,
+    /// The Git runner's own token: a cancelled worker stops this command too.
+    outer: CancelToken,
+}
+
+impl OutputSink for FileSink<'_> {
+    fn stdout(&mut self, chunk: &[u8]) {
+        use std::io::Write as _;
+        if self.outer.is_cancelled() {
+            self.stop.cancel();
+        }
+        if self.over || self.error.is_some() {
+            return;
+        }
+        if self.written.saturating_add(chunk.len() as u64) > self.max {
+            self.over = true;
+            self.stop.cancel();
+            return;
+        }
+        match self.file.write_all(chunk) {
+            Ok(()) => self.written += chunk.len() as u64,
+            Err(e) => {
+                self.error = Some(e);
+                self.stop.cancel();
+            }
+        }
+    }
+    fn stderr(&mut self, chunk: &[u8]) {
+        let room = (64usize << 10).saturating_sub(self.stderr.len());
+        self.stderr.extend_from_slice(&chunk[..chunk.len().min(room)]);
+    }
+}
+
 /// The gitlinks of `git ls-files -s` output (mode 160000) under `work_tree` whose folder holds a repository (`.git`),
 /// with the commit each records. A path Git quoted is unquoted; `None` when one cannot be read (or a line not), so the
 /// caller counts that as work.
@@ -622,6 +696,72 @@ impl Git {
         timeout: Duration,
         keep: Option<KeepLine<'_>>,
     ) -> Result<GitOut, FailureCode> {
+        let mut command = self.command(root, args, timeout);
+        let mut sink = LineFilter {
+            keep,
+            partial: Vec::new(),
+            out: CollectSink::default(),
+        };
+        if keep.is_some() {
+            // The lines dropped count toward the totals too: only the line cap bounds a filtered listing.
+            command.caps.general = usize::MAX / 2;
+            command.caps.session = usize::MAX / 2;
+        }
+        let ran = self.runner.run(&command, &mut sink, &self.cancel);
+        sink.flush();
+        let sink = sink.out;
+        ran_out(ran, sink.stdout, sink.stderr)
+    }
+
+    /// WORKTREE-CLEANUP-01: runs Git in a checked worktree ([`Git::run_pinned_unchecked`]) with its stdout written to
+    /// `out`, at most `max` bytes. Output past them stops the command, and the answer is `Ok(None)`: nothing more is
+    /// written, so a diff larger than the limit never fills the disk first. A write that fails stops it too, as a
+    /// failure.
+    pub(crate) fn run_pinned_to_file(
+        &self,
+        pinned: &PinnedGit,
+        args: &[&str],
+        timeout: Duration,
+        out: &mut std::fs::File,
+        max: u64,
+    ) -> Result<Option<GitOut>, FailureCode> {
+        let argv = pinned.argv(&self.no_hooks(), args);
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let mut command = self.command(&pinned.work_tree, &argv, timeout);
+        // Only the limit bounds what is written; a line longer than twice the limit is over it anyway.
+        command.caps.general = usize::MAX / 2;
+        command.caps.session = usize::MAX / 2;
+        command.caps.line = usize::try_from(max.saturating_mul(2))
+            .unwrap_or(usize::MAX / 2)
+            .max(1 << 20);
+        let stop = CancelToken::new();
+        let mut sink = FileSink {
+            file: out,
+            written: 0,
+            max,
+            over: false,
+            error: None,
+            stderr: Vec::new(),
+            stop: stop.clone(),
+            outer: self.cancel.clone(),
+        };
+        let ran = self.runner.run(&command, &mut sink, &stop);
+        if let Some(e) = sink.error.take() {
+            let disk = e.raw_os_error() == Some(28);
+            return Err(fail(
+                FailureClass::Workspace,
+                if disk { "disk_full" } else { "checkout_failed" },
+                &format!("Git output could not be written: {e}"),
+            ));
+        }
+        if sink.over || ran.as_ref().is_ok_and(|r| r.stdout_truncated) {
+            return Ok(None);
+        }
+        ran_out(ran, Vec::new(), std::mem::take(&mut sink.stderr)).map(Some)
+    }
+
+    /// The command [`Git::run_unchecked`] runs: Git with the worker's settings, in `root`.
+    fn command(&self, root: &Path, args: &[&str], timeout: Duration) -> BoundedCommand {
         let mut argv: Vec<OsString> = [
             "git",
             "-c",
@@ -681,42 +821,7 @@ impl Git {
                 ..Default::default()
             });
         }
-        let mut sink = LineFilter {
-            keep,
-            partial: Vec::new(),
-            out: CollectSink::default(),
-        };
-        if keep.is_some() {
-            // The lines dropped count toward the totals too: only the line cap bounds a filtered listing.
-            command.caps.general = usize::MAX / 2;
-            command.caps.session = usize::MAX / 2;
-        }
-        let ran = self.runner.run(&command, &mut sink, &self.cancel);
-        sink.flush();
-        let sink = sink.out;
-        match ran {
-            Ok(result) if result.timed_out => Err(v1_fail("timeout", "Git command interrupted: timeout")),
-            Ok(result) if result.stdout_truncated || result.stderr_truncated => Err(v1_fail(
-                "output_limit",
-                "Git command printed more than the output limit",
-            )),
-            Ok(result) => Ok(GitOut {
-                code: result.exit_code,
-                stdout: String::from_utf8_lossy(&sink.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&sink.stderr).into_owned(),
-            }),
-            Err(RunError::Cancelled { .. }) => Err(v1_fail("cancelled", "Git command interrupted: cancelled")),
-            Err(RunError::CleanupFailed { .. }) => Err(fail(
-                FailureClass::Workspace,
-                "cleanup_failed",
-                "A Git process tree could not be confirmed stopped",
-            )),
-            Err(RunError::Refused(why)) => Err(v1_fail("executable_missing", &why)),
-            Err(RunError::Spawn(error)) => Err(v1_fail(
-                "executable_missing",
-                &format!("Git command unavailable: {error}"),
-            )),
-        }
+        command
     }
 
     /// Runs Git in a checked worktree ([`PinnedGit`]) and returns its output whatever the exit code: its Git directory
@@ -4545,6 +4650,7 @@ mod tests {
             dry_run,
             orphan_ceiling_s: 14.0 * 86_400.0,
             saved_work_s: 30.0 * 86_400.0,
+            max_saved_work_bytes: super::super::retention::MAX_SAVED_WORK_BYTES,
         }
     }
 
@@ -4566,6 +4672,11 @@ mod tests {
 
     fn later(now: TsUs, days: i64) -> TsUs {
         TsUs(now.0 + days * 86_400 * 1_000_000)
+    }
+
+    /// An hour on: past the grace a worktree gets after a step let go of it.
+    fn soon(now: TsUs) -> TsUs {
+        TsUs(now.0 + 3_600 * 1_000_000)
     }
 
     // A run that ended loses everything the worker kept for it: its warm card worktree (whose uncommitted work is saved
@@ -4606,9 +4717,9 @@ mod tests {
         assert_eq!(rig.ws.held_runs(), ["run-1", "run-2"]);
 
         let report = rig.ws.cleanup(
-            &states(&[("run-1", RunState::Ended), ("run-2", RunState::Active)]),
+            Some(&states(&[("run-1", RunState::Ended), ("run-2", RunState::Active)])),
             &cleanup_policy(false),
-            now,
+            soon(now),
         );
         assert!(!card_path.exists() && !v1_path.exists(), "{report:?}");
         let removed: Vec<&PathBuf> = report.removed.iter().map(|(p, _)| p).collect();
@@ -4648,9 +4759,11 @@ mod tests {
             .unwrap();
         assert_eq!(rig.ws.held_runs(), ["run-2"]);
         // A second pass finds nothing more to do.
-        let again = rig
-            .ws
-            .cleanup(&states(&[("run-2", RunState::Active)]), &cleanup_policy(false), now);
+        let again = rig.ws.cleanup(
+            Some(&states(&[("run-2", RunState::Active)])),
+            &cleanup_policy(false),
+            soon(now),
+        );
         assert!(again.removed.is_empty() && again.saved.is_empty(), "{again:?}");
     }
 
@@ -4668,9 +4781,11 @@ mod tests {
         std::fs::write(card_path.join("unsaved.txt"), "mine\n").unwrap();
         drop(card);
         rig.ws.finish("j1", now);
-        let report = rig
-            .ws
-            .cleanup(&states(&[("run-1", RunState::Ended)]), &cleanup_policy(true), now);
+        let report = rig.ws.cleanup(
+            Some(&states(&[("run-1", RunState::Ended)])),
+            &cleanup_policy(true),
+            soon(now),
+        );
         assert!(report.dry_run);
         assert_eq!(report.removed.len(), 1, "{report:?}");
         assert_eq!(report.removed[0].0, card_path);
@@ -4704,84 +4819,39 @@ mod tests {
             .prepare(&warm_job("j1", "implement", 1), &project(&rig), &rig.art)
             .unwrap();
         let card_path = card.path().to_path_buf();
-        let report = rig
-            .ws
-            .cleanup(&states(&[("run-1", RunState::Ended)]), &cleanup_policy(false), now);
+        let report = rig.ws.cleanup(
+            Some(&states(&[("run-1", RunState::Ended)])),
+            &cleanup_policy(false),
+            soon(now),
+        );
         assert!(card_path.is_dir());
         assert_eq!(report.kept, [(card_path.clone(), "a step holds it".to_string())]);
         drop(card);
         rig.ws.finish("j1", now);
         let unknown = states(&[("run-1", RunState::Unknown)]);
-        let report = rig.ws.cleanup(&unknown, &cleanup_policy(false), later(now, 13));
+        let report = rig.ws.cleanup(Some(&unknown), &cleanup_policy(false), later(now, 13));
         assert!(card_path.is_dir() && report.removed.is_empty(), "{report:?}");
         let report = rig
             .ws
-            .cleanup(&BTreeMap::new(), &cleanup_policy(false), later(now, 400));
+            .cleanup(Some(&BTreeMap::new()), &cleanup_policy(false), later(now, 400));
         assert!(
             card_path.is_dir() && report.removed.is_empty(),
             "no answer, nothing removed"
         );
-        let report = rig.ws.cleanup(&unknown, &cleanup_policy(false), later(now, 15));
+        let report = rig.ws.cleanup(None, &cleanup_policy(false), later(now, 400));
+        assert!(
+            report.unanswered && card_path.is_dir(),
+            "no answer at all, nothing looked at"
+        );
+        let report = rig.ws.cleanup(Some(&unknown), &cleanup_policy(false), later(now, 15));
         assert!(!card_path.exists(), "{report:?}");
         assert!(report.saved.is_empty(), "a clean worktree has nothing to save");
     }
 
-    // Work that cannot be saved as a patch (here a nested repository) keeps the worktree's source, retained for the
-    // owner, and only its ignored build output goes.
-    #[test]
-    fn work_that_cannot_be_saved_keeps_its_source_and_loses_only_its_build_output() {
-        use super::super::retention::RunState;
-        let rig = rig(false);
-        let now = kordlet_proc::clock::wall_us();
-        let card = rig
-            .ws
-            .prepare(&warm_job("j1", "implement", 1), &project(&rig), &rig.art)
-            .unwrap();
-        let card_path = card.path().to_path_buf();
-        drop(card);
-        rig.ws.finish("j1", now);
-        let nested = card_path.join("nested");
-        std::fs::create_dir_all(&nested).unwrap();
-        session_git(&nested, &["init", "-q"]);
-        std::fs::write(nested.join("f"), "x").unwrap();
-        session_git(&nested, &["add", "f"]);
-        session_git(
-            &nested,
-            &[
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@example.invalid",
-                "commit",
-                "-q",
-                "-m",
-                "n",
-            ],
-        );
-        session_git(&card_path, &["add", "nested"]);
-        std::fs::write(card_path.join(".gitignore"), "target/\n").unwrap();
-        std::fs::create_dir_all(card_path.join("target/debug")).unwrap();
-        std::fs::write(card_path.join("target/debug/out"), "built").unwrap();
-        let report = rig
-            .ws
-            .cleanup(&states(&[("run-1", RunState::Ended)]), &cleanup_policy(false), now);
-        assert!(report.removed.is_empty() && report.saved.is_empty(), "{report:?}");
-        assert_eq!(report.kept.len(), 1, "{report:?}");
-        assert!(report.kept[0].1.contains("nested repository"), "{report:?}");
-        assert!(!card_path.join("target").exists(), "the ignored build output went");
-        assert!(card_path.join(".gitignore").is_file() && nested.join("f").is_file());
-        let entry = &rig.ws.registry().load(WARM_WORKTREES)[&card_path.to_string_lossy().into_owned()];
-        assert_eq!(entry.retained, Some(true));
-        let saved = rig.dir.path().join("state/ended-run-work/demo/run-1");
-        assert!(!saved.join("run-1.patch").exists() && !saved.join("run-1.patch.partial").exists());
-        let status = rig.ws.git().git(&card_path, &["status", "--porcelain"]).unwrap();
-        assert!(status.text().contains("?? .gitignore"), "{}", status.text());
-    }
-
-    // The sweep, whatever the runs' states: lock files whose worktree is gone and empty run directories left alone for
-    // an hour, saved work past its retention, and this worker's attempt branches in the mirror that the enrolled
-    // repository has and no worktree names. A branch the enrolled repository lacks, or one a worktree still names,
-    // stays; so does a fresh lock file.
+    // The sweep: lock files whose worktree is gone and empty run directories, of runs that ended or that the controller
+    // does not know, left alone for an hour; saved work past its retention; and this worker's attempt branches in the
+    // mirror that the enrolled repository has and no worktree names. A branch the enrolled repository lacks, or one a
+    // worktree still names, stays; so do a fresh lock file and an active run's.
     #[test]
     fn the_sweep_removes_stale_locks_empty_run_directories_expired_work_and_redundant_mirror_branches() {
         use super::super::retention::RunState;
@@ -4828,8 +4898,14 @@ mod tests {
         .unwrap();
 
         // Fresh: the lock files and run directories stay.
-        let active = states(&[("run-1", RunState::Active), ("run-6", RunState::Active)]);
-        let report = rig.ws.cleanup(&active, &cleanup_policy(false), now);
+        let active = states(&[
+            ("run-1", RunState::Active),
+            ("run-6", RunState::Active),
+            ("run-7", RunState::Unknown),
+            ("run-8", RunState::Unknown),
+            ("run-9", RunState::Unknown),
+        ]);
+        let report = rig.ws.cleanup(Some(&active), &cleanup_policy(false), now);
         assert_eq!((report.locks, report.dirs), (0, 0), "{report:?}");
         assert!(stale_lock.exists() && warm_lock.exists());
         assert_eq!(report.branches, ["codex/swarm-worker-1-old-attempt-1".to_string()]);
@@ -4846,11 +4922,11 @@ mod tests {
             "another worker's"
         );
 
-        let report = rig.ws.cleanup(&active, &cleanup_policy(false), later(now, 31));
-        // The two above, and the one the warm attempt took at its v1 path and left when it finished.
-        assert_eq!(report.locks, 3, "{report:?}");
+        let report = rig.ws.cleanup(Some(&active), &cleanup_policy(false), later(now, 31));
+        // The two above; the one the warm attempt took at its v1 path stays while its run is active.
+        assert_eq!(report.locks, 2, "{report:?}");
         assert!(!stale_lock.exists() && !warm_lock.exists());
-        assert!(!worktrees.join("demo/run-1/.wtlocks/j1-attempt-1.wtlock").exists());
+        assert!(worktrees.join("demo/run-1/.wtlocks/j1-attempt-1.wtlock").exists());
         assert!(!worktrees.join("demo/run-9").exists() && !worktrees.join("demo/run-7").exists());
         assert!(worktrees.join("demo/run-6").is_dir(), "an active run's directory stays");
         assert_eq!(report.expired, std::slice::from_ref(&saved));
@@ -4859,5 +4935,315 @@ mod tests {
             worktrees.join(".warm/demo/cards/run-1").is_dir(),
             "an active run's worktree stays"
         );
+    }
+
+    fn commit_in(dir: &Path) {
+        session_git(dir, &["init", "-q"]);
+        std::fs::write(dir.join("f"), "x").unwrap();
+        session_git(dir, &["add", "f"]);
+        session_git(
+            dir,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "n",
+            ],
+        );
+    }
+
+    fn kept_entry(rig: &Rig, registry: &str, path: &Path) -> Option<serde_json::Value> {
+        rig.ws.registry().load(registry)[&path.to_string_lossy().into_owned()]
+            .extra
+            .get(super::super::retention::CLEANUP_KEPT)
+            .cloned()
+    }
+
+    // A repository inside a worktree, untracked or ignored, is never deleted with it: `git add --intent-to-add` would
+    // turn an untracked one into a gitlink the patch leaves out, and `git worktree remove --force` would delete it
+    // with its commits. Such a worktree is kept whole, remembered, and not looked through again while it is unchanged.
+    #[test]
+    fn a_worktree_holding_a_repository_of_its_own_is_kept_whole() {
+        use super::super::retention::RunState;
+        let rig = rig(false);
+        let now = kordlet_proc::clock::wall_us();
+        let card = rig
+            .ws
+            .prepare(&warm_job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let card_path = card.path().to_path_buf();
+        drop(card);
+        rig.ws.finish("j1", now);
+        let untracked = card_path.join("vendor/lib");
+        std::fs::create_dir_all(&untracked).unwrap();
+        commit_in(&untracked);
+        let mut other = job("j2", "implement", 1);
+        other.run_id = "run-2".into();
+        let v1 = rig.ws.prepare(&other, &project(&rig), &rig.art).unwrap();
+        let v1_path = v1.path().to_path_buf();
+        drop(v1);
+        rig.ws.finish("j2", now);
+        std::fs::write(v1_path.join(".gitignore"), "cache/\n").unwrap();
+        let ignored = v1_path.join("cache/clone");
+        std::fs::create_dir_all(&ignored).unwrap();
+        commit_in(&ignored);
+        let ended = states(&[("run-1", RunState::Ended), ("run-2", RunState::Ended)]);
+        let report = rig.ws.cleanup(Some(&ended), &cleanup_policy(false), soon(now));
+        assert!(report.removed.is_empty() && report.saved.is_empty(), "{report:?}");
+        assert_eq!(report.kept.len(), 2, "{report:?}");
+        assert!(
+            report.kept.iter().all(|(_, why)| why.contains("repository of its own")),
+            "{report:?}"
+        );
+        assert!(untracked.join(".git").is_dir() && untracked.join("f").is_file());
+        assert!(ignored.join(".git").is_dir() && v1_path.join(".gitignore").is_file());
+        assert!(
+            !rig.dir
+                .path()
+                .join("state/ended-run-work/demo/run-1/run-1.patch")
+                .exists()
+        );
+        assert!(kept_entry(&rig, WARM_WORKTREES, &card_path).is_some());
+        assert!(kept_entry(&rig, JOB_WORKTREES, &v1_path).is_some());
+        // Unchanged: not looked through again.
+        let two_hours = TsUs(now.0 + 2 * 3_600 * 1_000_000);
+        let report = rig.ws.cleanup(Some(&ended), &cleanup_policy(false), two_hours);
+        assert_eq!((report.deferred, report.kept.len()), (2, 0), "{report:?}");
+        assert!(untracked.join(".git").is_dir() && ignored.join(".git").is_dir());
+    }
+
+    // A repository the worktree tracks (a filled gitlink) keeps it whole too, its build output included: nothing in it
+    // is removed or saved, and it is listed for the owner.
+    #[test]
+    fn a_tracked_nested_repository_keeps_its_worktree_whole_with_its_build_output() {
+        use super::super::retention::RunState;
+        let rig = rig(false);
+        let now = kordlet_proc::clock::wall_us();
+        let card = rig
+            .ws
+            .prepare(&warm_job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let card_path = card.path().to_path_buf();
+        drop(card);
+        rig.ws.finish("j1", now);
+        let nested = card_path.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        commit_in(&nested);
+        session_git(&card_path, &["add", "nested"]);
+        std::fs::write(card_path.join(".gitignore"), "target/\n").unwrap();
+        std::fs::create_dir_all(card_path.join("target/debug")).unwrap();
+        std::fs::write(
+            card_path.join("target/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        let report = rig.ws.cleanup(
+            Some(&states(&[("run-1", RunState::Ended)])),
+            &cleanup_policy(false),
+            soon(now),
+        );
+        assert!(report.removed.is_empty() && report.saved.is_empty(), "{report:?}");
+        assert!(report.trimmed.is_empty(), "{report:?}");
+        assert_eq!(report.kept.len(), 1, "{report:?}");
+        assert!(report.kept[0].1.contains("repository of its own"), "{report:?}");
+        assert!(card_path.join("target/CACHEDIR.TAG").is_file() && nested.join(".git").is_dir());
+        let entry = &rig.ws.registry().load(WARM_WORKTREES)[&card_path.to_string_lossy().into_owned()];
+        assert_eq!(entry.retained, Some(true));
+        let saved = rig.dir.path().join("state/ended-run-work/demo/run-1");
+        assert!(!saved.join("run-1.patch").exists() && !saved.join("run-1.patch.partial").exists());
+    }
+
+    // Work over the limit cannot be saved: the worktree keeps its source and everything ignored a person keeps (a local
+    // `.env`, notes), and loses only its build output (Cargo's tagged `target`, installed dependencies). The patch is
+    // stopped at the limit, never written whole. The worktree is remembered, not re-diffed each pass, and looked at
+    // again once it changed or a day passed.
+    #[test]
+    fn work_too_large_to_save_keeps_its_source_and_loses_only_its_build_output() {
+        use super::super::retention::RunState;
+        let rig = rig(false);
+        let now = kordlet_proc::clock::wall_us();
+        let card = rig
+            .ws
+            .prepare(&warm_job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let card_path = card.path().to_path_buf();
+        drop(card);
+        rig.ws.finish("j1", now);
+        std::fs::write(card_path.join("big.txt"), "line of work\n".repeat(1000)).unwrap();
+        std::fs::write(card_path.join(".gitignore"), "target/\n.env\nnotes/\nnode_modules/\n").unwrap();
+        std::fs::create_dir_all(card_path.join("target/debug")).unwrap();
+        std::fs::write(
+            card_path.join("target/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n# cargo\n",
+        )
+        .unwrap();
+        std::fs::write(card_path.join("target/debug/out"), "built").unwrap();
+        std::fs::create_dir_all(card_path.join("node_modules/dep")).unwrap();
+        std::fs::write(card_path.join("node_modules/dep/index.js"), "installed").unwrap();
+        std::fs::write(card_path.join(".env"), "LOCAL=1\n").unwrap();
+        std::fs::create_dir_all(card_path.join("notes")).unwrap();
+        std::fs::write(card_path.join("notes/todo"), "keep me").unwrap();
+        let policy = super::super::retention::CleanupPolicy {
+            max_saved_work_bytes: 1024,
+            ..cleanup_policy(false)
+        };
+        let ended = states(&[("run-1", RunState::Ended)]);
+        let report = rig.ws.cleanup(Some(&ended), &policy, soon(now));
+        assert!(report.removed.is_empty() && report.saved.is_empty(), "{report:?}");
+        assert_eq!(report.kept.len(), 1, "{report:?}");
+        assert!(report.kept[0].1.contains("more than 1024 bytes"), "{report:?}");
+        let trimmed: Vec<&PathBuf> = report.trimmed.iter().map(|(p, _)| p).collect();
+        assert_eq!(
+            trimmed,
+            [&card_path.join("target"), &card_path.join("node_modules")],
+            "{report:?}"
+        );
+        assert!(!card_path.join("target").exists() && !card_path.join("node_modules").exists());
+        assert!(card_path.join(".env").is_file() && card_path.join("notes/todo").is_file());
+        assert!(card_path.join("big.txt").is_file());
+        let saved = rig.dir.path().join("state/ended-run-work/demo/run-1");
+        assert!(!saved.join("run-1.patch").exists() && !saved.join("run-1.patch.partial").exists());
+        let entry = &rig.ws.registry().load(WARM_WORKTREES)[&card_path.to_string_lossy().into_owned()];
+        assert_eq!(entry.retained, Some(true));
+        assert!(kept_entry(&rig, WARM_WORKTREES, &card_path).is_some());
+        // Unchanged: remembered, not re-diffed.
+        let two_hours = TsUs(now.0 + 2 * 3_600 * 1_000_000);
+        let report = rig.ws.cleanup(Some(&ended), &policy, two_hours);
+        assert_eq!((report.deferred, report.kept.len()), (1, 0), "{report:?}");
+        // Looked at after the pass above, which ran no Git in it: `git status` refreshes the index's stat data.
+        let status = rig.ws.git().git(&card_path, &["status", "--porcelain"]).unwrap();
+        assert!(
+            status.text().contains("?? big.txt"),
+            "the index was put back: {}",
+            status.text()
+        );
+        // A day on, or once it changed, it is looked at again.
+        let report = rig.ws.cleanup(Some(&ended), &policy, later(now, 2));
+        assert_eq!((report.deferred, report.kept.len()), (0, 1), "{report:?}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(card_path.join("more.txt"), "x").unwrap();
+        let report = rig.ws.cleanup(Some(&ended), &policy, later(now, 2));
+        assert_eq!((report.deferred, report.kept.len()), (0, 1), "{report:?}");
+    }
+
+    // A save that fails this time (here: the saved-work directory cannot be made) keeps everything as it is, ignored
+    // files and build output included, and is tried again next pass, when it is saved and the worktree goes.
+    #[test]
+    fn a_failed_save_keeps_everything_and_is_tried_again() {
+        use super::super::retention::RunState;
+        let rig = rig(false);
+        let now = kordlet_proc::clock::wall_us();
+        let card = rig
+            .ws
+            .prepare(&warm_job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let card_path = card.path().to_path_buf();
+        drop(card);
+        rig.ws.finish("j1", now);
+        std::fs::write(card_path.join("unsaved.txt"), "mine\n").unwrap();
+        std::fs::write(card_path.join(".gitignore"), "target/\n.env\n").unwrap();
+        std::fs::create_dir_all(card_path.join("target")).unwrap();
+        std::fs::write(
+            card_path.join("target/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        std::fs::write(card_path.join(".env"), "LOCAL=1\n").unwrap();
+        let blocker = rig.dir.path().join("state/ended-run-work");
+        std::fs::write(&blocker, "not a directory").unwrap();
+        let ended = states(&[("run-1", RunState::Ended)]);
+        let report = rig.ws.cleanup(Some(&ended), &cleanup_policy(false), soon(now));
+        assert_eq!(report.kept.len(), 1, "{report:?}");
+        assert!(report.kept[0].1.contains("could not be saved now"), "{report:?}");
+        assert!(report.trimmed.is_empty());
+        assert!(card_path.join("target/CACHEDIR.TAG").is_file() && card_path.join(".env").is_file());
+        assert!(
+            kept_entry(&rig, WARM_WORKTREES, &card_path).is_none(),
+            "not remembered as kept for good"
+        );
+        std::fs::remove_file(&blocker).unwrap();
+        let report = rig.ws.cleanup(Some(&ended), &cleanup_policy(false), later(now, 1));
+        assert_eq!(report.saved.len(), 1, "{report:?}");
+        assert!(!card_path.exists());
+    }
+
+    // Without an answer from the controller a pass removes nothing at all, however old things are. A worktree whose
+    // entry names no run is matched to its run by its name (a card's own worktree) or by the lock file its attempt took
+    // at its v1 path; one nothing matches to a run (here a gate no lock names) is never removed by the cleanup.
+    #[test]
+    fn without_an_answer_nothing_goes_and_runs_are_found_by_name_or_lock_file() {
+        use super::super::retention::RunState;
+        let rig = rig(false);
+        let now = kordlet_proc::clock::wall_us();
+        let warm = rig.dir.path().join("worktrees/.warm/demo");
+        let card = rig
+            .ws
+            .prepare(&warm_job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let card_path = card.path().to_path_buf();
+        // Beside the held card: an attempt worktree of the same run.
+        let beside = rig
+            .ws
+            .prepare(&warm_job("j2", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let attempt_path = beside.path().to_path_buf();
+        assert_eq!(attempt_path, warm.join("cards/j2-attempt-1"));
+        drop(beside);
+        drop(card);
+        rig.ws.finish("j1", now);
+        rig.ws.finish("j2", now);
+        // Entries as an older worker wrote them (no run), and an attempt no registry names.
+        rig.ws
+            .registry()
+            .record(WARM_WORKTREES, &card_path, |e| {
+                e.extra.remove("run_id");
+            })
+            .unwrap();
+        rig.ws
+            .registry()
+            .forget(WARM_WORKTREES, &attempt_path.to_string_lossy())
+            .unwrap();
+        let gate = warm.join("gates/zz-attempt-1-0123456789ab");
+        std::fs::create_dir_all(&gate).unwrap();
+        assert_eq!(rig.ws.held_runs(), ["run-1"]);
+        let report = rig.ws.cleanup(None, &cleanup_policy(false), later(now, 400));
+        assert!(report.unanswered && report.is_empty(), "{report:?}");
+        assert!(card_path.is_dir() && attempt_path.is_dir() && gate.is_dir());
+        assert!(
+            rig.dir
+                .path()
+                .join("worktrees/demo/run-1/.wtlocks/j1-attempt-1.wtlock")
+                .exists()
+        );
+        let ended = states(&[("run-1", RunState::Ended)]);
+        let report = rig.ws.cleanup(Some(&ended), &cleanup_policy(false), later(now, 400));
+        assert!(!card_path.exists() && !attempt_path.exists(), "{report:?}");
+        assert!(gate.is_dir(), "no run names it: left alone");
+    }
+
+    // A step lets go of its checkout before the worker finishes the job (publishes its attempt branch): a worktree let
+    // go of moments ago is left alone, even when its run has ended, and goes on a later pass.
+    #[test]
+    fn a_worktree_let_go_of_moments_ago_is_left_for_the_jobs_finish() {
+        use super::super::retention::RunState;
+        let rig = rig(false);
+        let now = kordlet_proc::clock::wall_us();
+        let card = rig
+            .ws
+            .prepare(&warm_job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let card_path = card.path().to_path_buf();
+        drop(card);
+        let ended = states(&[("run-1", RunState::Ended)]);
+        let report = rig.ws.cleanup(Some(&ended), &cleanup_policy(false), now);
+        assert!(card_path.is_dir(), "{report:?}");
+        assert!(report.kept[0].1.contains("moments ago"), "{report:?}");
+        rig.ws.finish("j1", now);
+        let report = rig.ws.cleanup(Some(&ended), &cleanup_policy(false), soon(now));
+        assert!(!card_path.exists(), "{report:?}");
     }
 }

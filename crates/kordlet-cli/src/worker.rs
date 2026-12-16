@@ -1213,6 +1213,7 @@ fn start_cleanup(
         dry_run: settings.dry_run,
         orphan_ceiling_s: settings.orphan_ceiling_hours as f64 * 3600.0,
         saved_work_s: settings.saved_work_days as f64 * 86_400.0,
+        max_saved_work_bytes: kordlet_targets::worktree::retention::MAX_SAVED_WORK_BYTES,
     };
     let target = settings.card_target.as_ref().map(|t| SharedTarget {
         dir: t.dir.clone(),
@@ -1236,8 +1237,8 @@ fn start_cleanup(
                 let states = ask_run_states(&runs, live.heartbeat_fields(), |body| {
                     client.heartbeat(body).map_err(|e| e.message)
                 });
-                let report = host.workspace.cleanup(&states, &policy, host.clock.now());
-                log_cleanup(&report, runs.len(), states.len());
+                let report = host.workspace.cleanup(states.as_ref(), &policy, host.clock.now());
+                log_cleanup(&report, runs.len(), states.as_ref().map_or(0, |s| s.len()));
                 if let Some(target) = &target {
                     let now_s = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -1259,14 +1260,15 @@ fn start_cleanup(
 
 /// What the controller says of `runs` (WORKTREE-CLEANUP-01): a heartbeat carrying `fields` (the worker's usual
 /// heartbeat fields, so the controller's view of the worker stays as it was) and `runs_asked`, at most
-/// [`kordlet_domain::command::worker::MAX_RUNS_ASKED`] runs a heartbeat, answered in the reply's `runs`. A run the
-/// reply does not state (an older controller, a failed heartbeat, a state this worker does not read) is left out, and
-/// the cleanup leaves it alone.
+/// [`kordlet_domain::command::worker::MAX_RUNS_ASKED`] runs a heartbeat, answered in the reply's `runs`. `None` unless
+/// every heartbeat was answered with `runs` (a failed heartbeat, an older controller): the cleanup then removes
+/// nothing at all this pass. A run the answer does not state, or states in a way this worker does not read, is left
+/// out, and the cleanup leaves it alone.
 fn ask_run_states(
     runs: &[String],
     fields: serde_json::Map<String, Value>,
     heartbeat: impl Fn(&Value) -> Result<Value, String>,
-) -> std::collections::BTreeMap<String, kordlet_targets::worktree::retention::RunState> {
+) -> Option<std::collections::BTreeMap<String, kordlet_targets::worktree::retention::RunState>> {
     use kordlet_targets::worktree::retention::RunState;
     let mut states = std::collections::BTreeMap::new();
     for chunk in runs.chunks(kordlet_domain::command::worker::MAX_RUNS_ASKED) {
@@ -1275,12 +1277,13 @@ fn ask_run_states(
         let reply = match heartbeat(&Value::Object(body)) {
             Ok(reply) => reply,
             Err(e) => {
-                tracing::warn!(target: "kordlet::worktree", error = %e, "the controller could not be asked which runs ended; their worktrees stay this pass");
-                continue;
+                tracing::warn!(target: "kordlet::worktree", error = %e, "the controller could not be asked which runs ended; nothing is removed this pass");
+                return None;
             }
         };
         let Some(answered) = reply.get("runs").and_then(Value::as_object) else {
-            continue;
+            tracing::info!(target: "kordlet::worktree", "the controller does not say which runs ended; nothing is removed this pass");
+            return None;
         };
         for run in chunk {
             if let Some(state) = answered.get(run).and_then(Value::as_str).and_then(RunState::parse) {
@@ -1288,7 +1291,7 @@ fn ask_run_states(
             }
         }
     }
-    states
+    Some(states)
 }
 
 /// Logs a cleanup pass: one line with the counts when it found anything, and one per worktree removed, saved or kept.
@@ -1307,8 +1310,14 @@ fn log_cleanup(report: &kordlet_targets::worktree::retention::CleanupReport, ask
     for (path, why) in &report.kept {
         tracing::info!(target: "kordlet::worktree", path = %path.display(), why = %why, "cleanup kept the worktree of a run that ended");
     }
+    for (path, bytes) in &report.trimmed {
+        tracing::info!(target: "kordlet::worktree", path = %path.display(), mib = bytes / (1 << 20), "cleanup {would} the build output of a kept worktree");
+    }
+    if report.unanswered {
+        return;
+    }
     if report.is_empty() {
-        tracing::debug!(target: "kordlet::worktree", asked, answered, "cleanup pass found nothing to remove");
+        tracing::debug!(target: "kordlet::worktree", asked, answered, deferred = report.deferred, "cleanup pass found nothing to remove");
         return;
     }
     tracing::info!(
@@ -1320,6 +1329,8 @@ fn log_cleanup(report: &kordlet_targets::worktree::retention::CleanupReport, ask
         mib = report.bytes() / (1 << 20),
         saved = report.saved.len(),
         kept = report.kept.len(),
+        kept_unchanged = report.deferred,
+        build_output_dirs = report.trimmed.len(),
         branches = report.branches.len(),
         lock_files = report.locks,
         run_dirs = report.dirs,
@@ -2993,8 +3004,8 @@ mod evidence_retry_tests {
     use serde_json::json;
 
     // WORKTREE-CLEANUP-01: the cleanup asks about its runs in heartbeats of at most 200 runs each, carrying the usual
-    // heartbeat fields; it reads only the states it asked about and knows, and a failed heartbeat or an older
-    // controller's reply (no `runs`) leaves those runs without a state, so nothing of them is removed.
+    // heartbeat fields; it reads only the states it asked about and knows. A failed heartbeat or an older controller's
+    // reply (no `runs`) is no answer at all, and the pass then removes nothing.
     #[test]
     fn the_cleanup_asks_the_controller_about_its_runs_in_bounded_heartbeats() {
         use kordlet_targets::worktree::retention::RunState;
@@ -3014,6 +3025,13 @@ mod evidence_retry_tests {
             }}))
         });
         assert_eq!(*asked.lock().unwrap(), [200, 50]);
+        assert!(states.is_none(), "one heartbeat failed: no answer, nothing is removed");
+        let answer = |_: &Value| -> Result<Value, String> {
+            Ok(json!({"ok": true, "runs": {
+                "run-000": "ended", "run-001": "active", "run-002": "unknown", "run-003": "mystery", "run-999": "ended"
+            }}))
+        };
+        let states = ask_run_states(&runs, fields.clone(), answer).unwrap();
         assert_eq!(
             states.into_iter().collect::<Vec<_>>(),
             [
@@ -3022,8 +3040,10 @@ mod evidence_retry_tests {
                 ("run-002".to_string(), RunState::Unknown),
             ]
         );
-        let older = ask_run_states(&runs[..3], fields, |_| Ok(json!({"ok": true})));
-        assert!(older.is_empty());
+        let older = ask_run_states(&runs[..3], fields.clone(), |_| Ok(json!({"ok": true})));
+        assert!(older.is_none(), "an older controller's reply is no answer");
+        let nothing = ask_run_states(&[], fields, |_| -> Result<Value, String> { panic!("nothing to ask") });
+        assert_eq!(nothing, Some(Default::default()));
     }
 
     // REVIEW-FIXES-02: the retention pass's report reached nothing the owner sees; a branch that cannot be published

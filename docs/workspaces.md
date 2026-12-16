@@ -32,13 +32,21 @@ run left: its job and warm card checkouts with their build output, their lock
 files and run directory, and the attempt branches in the project's mirror that
 the enrolled repository already has. A kept checkout's uncommitted work is saved
 first as a binary patch under `state_dir/ended-run-work/<project>/<run>/` (with
-a `.json` naming the commit it applies to), kept 30 days. A checkout whose work
-cannot be saved (a nested repository, or a patch over 64 MiB) loses only its
-ignored build output and stays listed. A checkout a running step holds, and one
-whose attempt branch is not in the enrolled repository yet, are never removed.
-Leftovers of runs the controller no longer knows go two weeks after their last
-use. `[cleanup.card_target]` keeps the projects' shared Test build directory
-under a budget; see `examples/worker.example.toml`.
+a `.json` naming the commit it applies to), kept 30 days. A checkout holding a
+repository of its own (a submodule's checkout, a clone, tracked, untracked or
+ignored) is kept whole. One whose patch would pass 64 MiB stays listed and loses
+only its build output: a `target` directory Cargo tagged as a cache, other
+directories tagged so, and installed dependencies (`node_modules`,
+`.kordlet-dependencies`); other ignored files such as a local `.env` stay. A
+kept checkout is looked at again after a day, or sooner when its Git index,
+`HEAD` or top-level listing changed. When
+saving fails for another reason (a full disk, a timeout), everything stays and
+the next pass tries again. A checkout a running step holds, or let go of in the
+last ten minutes, and one whose attempt branch is not in the enrolled repository
+yet, are never removed. Leftovers of runs the controller says it does not know
+go two weeks after their last use; a pass the controller did not answer removes
+nothing at all. `[cleanup.card_target]` keeps the projects' shared Test build
+directory under a budget; see `examples/worker.example.toml`.
 
 For Windows, place both the enrolled project clone (`projects.<id>.root`) and
 `worktree_dir` under a normal Development folder that the existing Codex sandbox

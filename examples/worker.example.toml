@@ -32,8 +32,10 @@ run_mode = "system"
 # removes what those runs left: their worktrees with their build output, lock files, run directories, and the attempt
 # branches in the project's mirror that the enrolled repository already has. Uncommitted work is first saved as a
 # patch under <state_dir>/ended-run-work/<project>/<run>/ and kept saved_work_days (30; 0 keeps it). A worktree a step
-# holds, or one whose branch is not in the enrolled repository yet, stays. What is left of a run the controller no
-# longer knows goes orphan_ceiling_hours (336) after its last use. dry_run = true only logs what would go.
+# holds (or let go of in the last ten minutes), one holding a repository of its own, and one whose branch is not in the
+# enrolled repository yet stay. What is left of a run the controller says it does not know goes orphan_ceiling_hours
+# (336) after its last use; a pass the controller does not answer removes nothing. dry_run = true only logs what would
+# go.
 # [cleanup]
 # enabled = true
 # dry_run = false
