@@ -238,10 +238,12 @@ mod tests {
             .expect("joined")
     }
 
+    /// A minimal v1 tree: v1's handover hook, a placeholder entry point and a `pyproject.toml`, shared with the
+    /// bridge tests of `kordlet-compat-v1`.
     #[cfg(unix)]
     fn repo() -> String {
         Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
+            .join("../kordlet-compat-v1/tests/fixtures/v1_tree")
             .canonicalize()
             .unwrap()
             .to_string_lossy()
