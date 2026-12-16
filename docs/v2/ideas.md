@@ -1,0 +1,189 @@
+# Ideas: one branch and one pull request per plan
+
+A brainstorm turns an idea into a plan of tasks, and each task becomes a card. In the **idea branch** publish mode the
+cards of one plan do not publish on their own. They share a branch, each card's tested work goes straight into it, and
+when the last card is done Kordlet tests the whole branch, reviews it, and opens one pull request into the target
+branch. Auto-merge and auto-fix of that pull request are separate settings.
+
+```
+idea ── brainstorm ── plan + contracts ── cards (parallel where the plan allows)
+                                            │  each: plan → implement → test → review
+                                            ▼
+                     kordlet/<idea>  ◄── tested work merged straight in (no PR per card)
+                                            │  all cards done
+                                            ▼
+                     finish: bring up to date → test whole branch → review → one PR into the target
+                                            │  auto-fix repairs failing checks; auto-merge merges when they pass
+                                            ▼
+                                          target (for example main)
+```
+
+## Publish modes
+
+A project chooses what happens when a task is done (`publication.mode`):
+
+| Mode | Behaviour |
+|---|---|
+| `idea_branch` | Cards of one plan merge into the plan's idea branch; one pull request per plan goes into the target. A card made on its own is an idea of one. |
+| `auto_merge` | Each card merges into its target branch on its own. |
+| `manual_merge` | Each card is published for the owner to merge. |
+| `verify` | Nothing is published; the verified work stays with the worker. |
+
+A project created from the hub or the phone starts in `idea_branch`. An existing project keeps its mode until the
+owner changes it. A brainstorm can override the mode for its own plan (`publish_mode`: `idea_branch`, `per_card` or
+`verify`; `per_card` is the project's own per-card publication).
+
+## Settings
+
+Project (`publication` in `POST /api/v1/projects[/<id>]`):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `mode` | `idea_branch` for new projects | See above. |
+| `branch_prefix` | `kordlet/` | Prefix of every idea branch. Lowercase letters, digits and `._-/`, 1–32 characters, ends with `/`, no empty segment, no `..`, never `refs/`. |
+| `pr_auto_merge` | `false` | Merge an idea's pull request once its required checks pass. |
+| `auto_fix` | `true` | Repair failing checks of an idea's pull request (the project's `ci_autofix`). |
+| `subagents` | `true` | Let every step use subagents (see below). |
+
+Brainstorm draft (create and update): `publish_mode`, `target_branch`, `pr_auto_merge`, `ci_autofix`, `subagents`. Each is copied
+from the project when absent. They can change until the plan is added to To do; after that the idea keeps its own copy,
+and `pr_auto_merge` and `ci_autofix` stay editable on the idea (`POST /api/v1/brainstorms/<id>/idea`).
+
+Only the owner can turn `pr_auto_merge` on: a brain, an MCP participant or a hub principal that asks for it gets an
+owner approval, and the idea opens its pull request without merging until the owner approves.
+
+## The idea
+
+Adding a plan to To do in idea mode stores an `idea` object on the draft:
+
+```json
+{"branch": "kordlet/<slug>", "target_branch": "main", "prefix": "kordlet/",
+ "pr_auto_merge": false, "ci_autofix": true, "status": "active",
+ "head": null, "card_ids": ["card-…"], "dropped_card_ids": [],
+ "finish_card_id": null, "pr": null, "created_at": "…", "updated_at": "…"}
+```
+
+- **Branch name.** `<prefix><slug>`, where the slug is the plan's title in lowercase ASCII words joined by `-`, at
+  most 48 characters. A name an active idea of the project already uses, or one in the project's reported GitHub
+  branch list, gets `-2`, `-3`, …
+- **Target.** The draft's `target_branch`, else the project's default target branch, else its default branch.
+- **Status.** `active` → `finishing` (finish card created) → `pr_open` → `merged`; or `needs_owner` (a card failed or
+  was cancelled, see below) and `closed` (the pull request was closed without merging, or the owner abandoned the
+  idea).
+- **Head.** The idea branch's head after the last publication into it. `null` until the first card lands.
+
+Every card of the idea gets `target_branch` = the idea branch, `completion_action` = `merge` and `idea_id` = the draft
+id. The idea branch is accepted as a source and a merge destination wherever an enrolled branch is (source allowlist,
+merge branches, the branch report before Done), and only for that project and only while the idea is not `closed`
+or `merged`. It is never the repository's default branch.
+
+**Before the branch exists** (`head` is `null`) a card's run starts from the head of the idea's target branch, and
+its publication creates the idea branch. After that every card starts from the idea branch's current head, so it sees
+the work of the cards that landed before it.
+
+**Dependencies** work as for any merging card: a dependent card waits until its prerequisites have merged into the
+same target (the idea branch) and starts from that head.
+
+## Contracts
+
+The brainstorm's plan carries `contracts`: the shared data formats, interfaces and file owners that the tasks agree
+on, at most 8000 characters. The owner sees them with the plan before adding it to To do. Every card of the idea
+carries them in its prompt. A separate contracts task, which the others depend on, is planned only when shared code
+(a common type, schema or module) has to exist before the other tasks can start. Tasks of one idea need not ship on
+their own; they must keep the contracts.
+
+## Publishing a card into the idea branch
+
+After its review a card's merge step publishes into the idea branch without a pull request:
+
+- **Unchanged branch.** The tested head is pushed as is (`direct_push`), as for any non-default enrolled branch.
+- **Branch moved** (another card landed first). The worker fetches the idea branch, merges the tested head into it
+  (`git merge --no-ff`, message `Merge <card title> into <idea branch>`), and pushes the merge commit when the merge is
+  clean. Receipt: `{"merged": true, "method": "idea_merge", "target_branch", "head" (the tested head),
+  "base_head" (the idea head it merged onto), "merge_commit", "tree", "merged_tree"}`. GitHub's branch head must be the
+  merge commit, and the merge commit's parents must be exactly `base_head` and `head`. `idea_merge` is accepted only
+  into the branch of a live idea of the card's project.
+- **Conflict.** Nothing is pushed. The card is brought up to date with the idea branch, the conflict is resolved, and
+  the card is tested again, as when any destination moves after testing.
+
+A clean merge is not tested again on its own: the whole branch is tested before the pull request opens.
+
+## A card that fails or is cancelled
+
+When a card of an idea is cancelled, moved to Trash, or stops with no automatic recovery left, the idea moves to
+`needs_owner` and the owner gets one attention item with three choices:
+
+- **Retry** the card (with its finished work kept, as for any retry).
+- **Finish without it.** The card is dropped from the idea (`dropped_card_ids`); cards that depend on it stop waiting
+  for it and start from the idea branch as it is.
+- **Re-plan.** The brainstorm reopens with the idea's state so the brain can plan the rest.
+
+## Finishing
+
+When every card of the idea that is not dropped is done, Kordlet creates the **finish card** (`origin.source` =
+`idea_finish`) without asking:
+
+- Its run starts from the idea branch head (`source_branch` = the idea branch) and publishes from the idea branch
+  (`publication_branch` = the idea branch) into the idea's target.
+- **Bring up to date.** Its single task merges the target into the idea branch when the target moved and resolves any
+  conflict, changing nothing else. When the target has not moved, the task changes nothing.
+- **Test.** The project's test command runs on the whole branch.
+- **Review.** The reviewer sees the plan, the contracts, every card's title, summary and acceptance criteria, and the
+  whole change from the target to the idea branch. It writes the pull request's title and description: what the idea
+  does, a section per card, the test result, and what it could not confirm. When the repository squash-merges, the
+  description follows the repository's commit-message rules.
+- **Pull request.** The worker pushes the tested head to the idea branch, then opens the pull request into the target
+  with that title and description (or updates the open one).
+  - With `pr_auto_merge` on, it turns on GitHub's auto-merge for the pull request (squash, using the description), so
+    GitHub merges it the moment the required checks pass. When the repository does not allow auto-merge, Kordlet waits
+    for the checks and merges itself, as a merging card does.
+  - With `pr_auto_merge` off, the pull request waits for the owner.
+  - With `ci_autofix` on, failing checks start the usual CI repair on the idea branch (at most two repairs in 72
+    hours).
+- **Done.** The finish card is done when the pull request is merged, or, with auto-merge off, when it is open and its
+  checks have passed. The idea's `pr` holds `{"number", "url", "state", "checks"}`.
+
+## Machines that cannot push
+
+Agents never push: an agent leaves its changes uncommitted in its sandbox, and the worker records them. A card's
+merge step is not tied to the machine that tested it: the test step uploads the tested work as a git bundle, and the
+publishing worker rebuilds the exact tested commit from it, so work done on a machine with no GitHub access is
+published by one that has it. The controller only stores the bundle; it never holds a credential that can push.
+
+A worker advertises the publishing capabilities (`github-pr-merge-v1`, `github-pr-open-v1`) for a repository only when
+its GitHub login can push to that repository (`permissions.push` of `GET /repos/<owner>/<name>`, re-read every ten
+minutes). A worker that cannot push never claims a merge step, and the card names the missing publisher instead of
+failing on the push.
+
+## Subagents
+
+Every step may use its harness's own native subagents (Claude Code's subagents through its `Task` tool, Codex's
+and omp's own subagent features where their CLI has them) unless the project or the idea turns them off (`subagents`,
+default `true`). Kordlet does not imitate subagents; it lets the harness use its own:
+
+- Plan and review sessions get read-only subagents, with the same read-only tools as the session.
+- The implement prompt asks the agent to split independent parts of its task across subagents working in the same
+  worktree, each with its own files, and to integrate and check their work before it finishes.
+- A driver whose CLI has no subagents runs the step without them; the card says so.
+
+## On the board
+
+- The brainstorm and the board show an idea's progress: cards landed out of total, the idea branch, the finish card
+  and the pull request with its checks.
+- The New window (Start task and Brainstorm) has an **Advanced** section with the publish mode, the target branch,
+  auto-merge and auto-fix, prefilled from the project. The phone's task options and brainstorm sheet have the same
+  fields.
+- The project settings have the publish mode, the branch prefix, auto-merge and auto-fix.
+
+## Worker contract
+
+The merge step's job carries `target_branch`, `publication_branch` and `publish_mode`:
+
+| `publish_mode` | Job also carries | Worker does | Result |
+|---|---|---|---|
+| `idea_branch` (a card of an idea; `target_branch` is the idea branch) | — | Reads the idea branch. Absent: creates it at the tested head (push with a lease that the branch does not exist). At the run's base, or an ancestor of the tested head: fast-forward push. Moved: `merge --no-ff` onto its head; clean → push the merge commit with a lease on that head; conflict → `destination_changed`. | `direct_push` receipt (plus `"created": true` when it created the branch), or the `idea_merge` receipt above, or the usual `destination_changed` receipt. |
+| `idea_pull_request` (the finish card; `target_branch` is the idea's target, `publication_branch` the idea branch) | `pull_request {title, body}`, `pr_auto_merge`, `ci_autofix` | Fast-forward pushes the tested head to the idea branch (lease on the run's base). Opens the pull request into the target, or updates the title and body of the open one. `pr_auto_merge`: enables GitHub auto-merge (squash, with the title and body); if the repository does not allow it, waits for the checks and merges. Otherwise waits for the checks up to the step's wait. | Merged: the usual merge receipt with `pr_number` and `pr_url`. Not merged: `{"method": "idea_pull_request", "pull_request_opened": true, "merged": false, "auto_merge": bool, "checks": "passed" | "pending", "pr_number", "pr_url", "head", "target_branch", "source_branch"}`. Failing checks: the usual `ci_failed` result with `source_branch` = the idea branch. |
+
+The controller verifies every receipt against GitHub as for other publications, and keeps reading an idea's open pull
+request (state, checks, merge) through its own read-only GitHub access until it is merged or closed, so an auto-merge
+that completes after the step ended still finishes the idea.
