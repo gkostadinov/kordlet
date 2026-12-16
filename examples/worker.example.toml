@@ -43,9 +43,9 @@ run_mode = "system"
 #
 # The build directory the projects' Test commands share (their CARGO_TARGET_DIR), kept under budget_gb (40). The
 # worker trims it while holding the lock file those commands build under (lock, `<dir>.lock` by default, as in
-# `lockf -k <lock> cargo ...`), never while a build holds it: first artifacts of the workspace's own crates or of
-# checkouts that are gone, then, over the budget, incremental state and the least recently written artifacts. Nothing
-# written in the last stale_hours (3) is removed.
+# `lockf -k <lock> cargo ...`) and Cargo's own lock files there, never while a build holds either: first artifacts of
+# the workspace's own crates or of checkouts that are gone, then, over the budget, incremental state and the least
+# recently written artifacts. Nothing written in the last stale_hours (3) is removed.
 # [cleanup.card_target]
 # dir = "/absolute/path/to/.cache/kordlet-card-target"
 # lock = "/absolute/path/to/.cache/kordlet-card-target.lock"

@@ -1,0 +1,10 @@
+# Rust tests added by work package WORKTREE-CLEANUP-02 (fixes from the review of WORKTREE-CLEANUP-01: a worktree holding
+# a repository of its own is kept whole; a pass the controller did not answer removes nothing and runs are found by
+# name or lock file; unsaveable work is bounded while written, remembered and loses only named build output; a failed
+# save keeps everything; a worktree a step just let go of waits for the job's finish; taking a worktree lock survives
+# the sweep removing its stale file; the shared build directory is not trimmed while Cargo holds its own locks), per
+# crate.
+package = "WORKTREE-CLEANUP-02"
+
+[added]
+kordlet-targets = 1

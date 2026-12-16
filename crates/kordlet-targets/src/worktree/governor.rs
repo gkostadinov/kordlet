@@ -431,8 +431,8 @@ fn artifacts(target: &Path) -> Vec<Artifact> {
 }
 
 impl SharedTarget {
-    /// Trims the directory under its lock, which it takes without waiting: while a build holds it nothing is looked at
-    /// ([`TrimReport::busy`]). First every stale artifact group of the workspace's own crates, or of a checkout that is
+    /// Trims the directory under its lock, which it takes without waiting, and under Cargo's own locks in it: while a
+    /// build holds any of them nothing is looked at ([`TrimReport::busy`]). First every stale artifact group of the workspace's own crates, or of a checkout that is
     /// gone ([`Built::Stale`]), that nothing wrote for [`SharedTarget::stale_s`]; then, while the directory is still over
     /// [`SharedTarget::budget_bytes`], incremental states and after them the other groups (dependencies, build script
     /// output) not written for as long, the least recently written first. A group goes whole (its library, metadata,
@@ -458,6 +458,11 @@ impl SharedTarget {
             report.busy = true;
             return Ok(report);
         }
+        // Cargo's own locks too: a build that did not go through the Test command's lock holds them while it builds.
+        let Some(cargo_locks) = cargo_locks(&self.dir)? else {
+            report.busy = true;
+            return Ok(report);
+        };
         let mut seen = std::collections::HashSet::new();
         report.bytes_before = disk_bytes(&self.dir, &mut seen);
         let cutoff = now_s.saturating_sub(i64::try_from(self.stale_s).unwrap_or(i64::MAX));
@@ -506,9 +511,38 @@ impl SharedTarget {
         report.incremental = by_budget(&incremental, &mut freed);
         report.evicted = by_budget(&others, &mut freed);
         report.freed = freed;
+        drop(cargo_locks);
         drop(lock);
         Ok(report)
     }
+}
+
+/// The lock files Cargo holds while it builds in a target directory (`.cargo-lock`, `.cargo-build-lock`,
+/// `.cargo-artifact-lock`: every `.cargo-*lock` it made in the directory and in each profile), each taken without
+/// waiting; `None` when any is held. None is ever made here. Held for the trim, so a build that starts meanwhile waits
+/// ("Blocking waiting for file lock on build directory").
+fn cargo_locks(target: &Path) -> std::io::Result<Option<Vec<std::fs::File>>> {
+    let mut dirs = vec![target.to_path_buf()];
+    dirs.extend(profile_dirs(target));
+    let mut held = Vec::new();
+    for dir in dirs {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with(".cargo-") && name.ends_with("lock")) || !entry.file_type().is_ok_and(|t| t.is_file())
+            {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(&path) else {
+                continue;
+            };
+            if !kordlet_proc::lock::try_lock_settled(&file)? {
+                return Ok(None);
+            }
+            held.push(file);
+        }
+    }
+    Ok(Some(held))
 }
 
 #[cfg(test)]
@@ -770,5 +804,44 @@ mod tests {
         assert_eq!(report.evicted, 1, "{report:?}");
         assert!(!present(&profile, "serde", "00000000000000c3"));
         assert!(live_src.exists(), "sources are never touched");
+    }
+
+    // A build that did not take the Test command's lock still holds Cargo's own locks in the directory: the trim does not
+    // run then either, and once they are free it does, holding them so a build that starts meanwhile waits.
+    #[test]
+    fn the_shared_target_is_not_trimmed_while_cargo_holds_its_own_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("card-target");
+        let profile = target.join("debug");
+        unit(
+            &profile,
+            "kordlet_a",
+            "00000000000000a1",
+            &["crates/a/src/lib.rs"],
+            4096,
+        );
+        let shared = SharedTarget {
+            dir: target.clone(),
+            lock: dir.path().join("card-target.lock"),
+            budget_bytes: 1 << 40,
+            stale_s: 3600,
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        for name in [".cargo-lock", ".cargo-build-lock"] {
+            let path = profile.join(name);
+            std::fs::write(&path, "").unwrap();
+            let cargo = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+            assert!(kordlet_proc::lock::try_lock_settled(&cargo).unwrap());
+            let report = shared.trim(now + 7200, false).unwrap();
+            assert!(report.busy && report.removed() == 0, "{name}: {report:?}");
+            assert!(present(&profile, "kordlet_a", "00000000000000a1"));
+            drop(cargo);
+        }
+        let report = shared.trim(now + 7200, false).unwrap();
+        assert!(!report.busy && report.stale == 1, "{report:?}");
+        assert!(profile.join(".cargo-lock").is_file(), "Cargo's lock files stay");
     }
 }
