@@ -797,7 +797,7 @@ impl Workspace {
     /// tries to put it into the enrolled repository again ([`Self::warm_retry_bundled`]); it no longer keeps the
     /// worktree, and it also stays in the mirror. A branch no repository on this node can bundle, or whose bundle
     /// cannot be listed, keeps its worktree, the only copy left, and stays named.
-    fn warm_settle_owed(&self, path: &Path, entry: &Entry, report: &mut GcReport, now_s: f64) -> bool {
+    pub(crate) fn warm_settle_owed(&self, path: &Path, entry: &Entry, report: &mut GcReport, now_s: f64) -> bool {
         let still = self.warm_publish_all(path, entry, false);
         if still.is_empty() {
             if PUBLISH_COUNTS.iter().any(|f| entry.extra.contains_key(*f)) {
@@ -1357,12 +1357,12 @@ enum WarmRemoval {
 }
 
 /// Whether a warm worktree's entry still owes the enrolled repository a branch: its own, or an earlier attempt's.
-fn owes_branches(entry: &Entry) -> bool {
+pub(crate) fn owes_branches(entry: &Entry) -> bool {
     entry.extra.get("unpublished") == Some(&serde_json::Value::Bool(true)) || !pending_branches(entry).is_empty()
 }
 
 /// The branches earlier attempts left unpublished at a warm worktree's path ([`PENDING_BRANCHES`]).
-fn pending_branches(entry: &Entry) -> Vec<String> {
+pub(crate) fn pending_branches(entry: &Entry) -> Vec<String> {
     entry
         .extra
         .get(PENDING_BRANCHES)
@@ -1377,12 +1377,12 @@ fn pending_branches(entry: &Entry) -> Vec<String> {
 }
 
 /// Whether a warm worktree is a gate checkout: it holds nothing of an agent's, so it is removed whatever its state.
-fn is_gate(path: &Path) -> bool {
+pub(crate) fn is_gate(path: &Path) -> bool {
     path.parent().and_then(Path::file_name).is_some_and(|n| n == "gates")
 }
 
 /// The bytes of the files under `path`, links not followed; what cannot be read counts as nothing.
-fn dir_bytes(path: &Path) -> u64 {
+pub(crate) fn dir_bytes(path: &Path) -> u64 {
     let mut total = 0u64;
     let mut stack = vec![path.to_path_buf()];
     while let Some(dir) = stack.pop() {

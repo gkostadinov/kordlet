@@ -110,6 +110,130 @@ pub struct WorkerConfig {
     /// pressure and free disk points ([`GovernorSettings`]). Absent, the defaults of [`Thresholds`]. v1 ignores the key.
     #[serde(default)]
     pub governor: Option<GovernorSettings>,
+    /// WORKTREE-CLEANUP-01: removing what the runs this worker served left behind, once the controller says they can no
+    /// longer continue, and keeping the cards' shared build directory under a budget ([`CleanupSettings`]). Absent, on
+    /// with its defaults. v1 ignores the key.
+    #[serde(default)]
+    pub cleanup: Option<CleanupSettings>,
+}
+
+/// The worker's cleanup (`[cleanup]`, WORKTREE-CLEANUP-01). Each pass asks the controller about the runs the worker
+/// keeps anything for; a run that ended loses its worktrees (their uncommitted work saved as a patch first), build
+/// output, lock files and the attempt branches in the project's mirror the enrolled repository has. A run the
+/// controller does not know goes after `orphan_ceiling_hours`. `[cleanup.card_target]` names the build directory the
+/// cards' Test commands share, kept under `budget_gb`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CleanupSettings {
+    /// Off: no pass runs.
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Each pass logs what it would remove and removes nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Minutes between passes; the first runs a minute after the worker starts.
+    #[serde(default = "default_sweep_minutes")]
+    pub sweep_minutes: u64,
+    /// Hours after its last use that what is left of a run the controller does not know goes.
+    #[serde(default = "default_orphan_ceiling_hours")]
+    pub orphan_ceiling_hours: u64,
+    /// Days the saved uncommitted work of removed worktrees is kept; 0 keeps it until the owner removes it.
+    #[serde(default = "default_saved_work_days")]
+    pub saved_work_days: u64,
+    #[serde(default)]
+    pub card_target: Option<CardTargetSettings>,
+}
+
+/// The build directory the cards' Test commands share (`CARGO_TARGET_DIR`), and the lock file those commands hold
+/// while they build (`lockf -k <lock> ...`). The worker trims it under that lock, never while a build holds it.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CardTargetSettings {
+    pub dir: PathBuf,
+    /// Absent, `<dir>.lock`.
+    #[serde(default)]
+    pub lock: Option<PathBuf>,
+    /// Past this many GB (10^9 bytes), incremental state and then the least recently written stale artifacts go.
+    #[serde(default = "default_card_target_budget_gb")]
+    pub budget_gb: u64,
+    /// Nothing written in the last this many hours is removed; artifacts of crates whose checkout is gone, or of the
+    /// workspace's own crates, go once older, whatever the budget.
+    #[serde(default = "default_card_target_stale_hours")]
+    pub stale_hours: u64,
+}
+
+fn default_sweep_minutes() -> u64 {
+    20
+}
+
+fn default_orphan_ceiling_hours() -> u64 {
+    336
+}
+
+fn default_saved_work_days() -> u64 {
+    30
+}
+
+fn default_card_target_budget_gb() -> u64 {
+    40
+}
+
+fn default_card_target_stale_hours() -> u64 {
+    3
+}
+
+impl Default for CleanupSettings {
+    fn default() -> Self {
+        CleanupSettings {
+            enabled: true,
+            dry_run: false,
+            sweep_minutes: default_sweep_minutes(),
+            orphan_ceiling_hours: default_orphan_ceiling_hours(),
+            saved_work_days: default_saved_work_days(),
+            card_target: None,
+        }
+    }
+}
+
+impl CleanupSettings {
+    /// Whether these settings can be used, or the first key that cannot. A message names the key, never its value.
+    pub fn check(&self) -> Result<(), ConfigError> {
+        if !(5..=1440).contains(&self.sweep_minutes) {
+            return err("cleanup.sweep_minutes must be between 5 and 1440");
+        }
+        if !(24..=8760).contains(&self.orphan_ceiling_hours) {
+            return err("cleanup.orphan_ceiling_hours must be between 24 and 8760");
+        }
+        if self.saved_work_days > 3650 {
+            return err("cleanup.saved_work_days must be at most 3650");
+        }
+        if let Some(target) = &self.card_target {
+            if !target.dir.is_absolute() || target.lock.as_ref().is_some_and(|l| !l.is_absolute()) {
+                return err("cleanup.card_target.dir and cleanup.card_target.lock must be absolute");
+            }
+            if target.lock.as_ref().is_some_and(|l| within(l, &target.dir)) {
+                return err("cleanup.card_target.lock must be outside cleanup.card_target.dir");
+            }
+            if !(1..=100_000).contains(&target.budget_gb) {
+                return err("cleanup.card_target.budget_gb must be between 1 and 100000");
+            }
+            if !(1..=8760).contains(&target.stale_hours) {
+                return err("cleanup.card_target.stale_hours must be between 1 and 8760");
+            }
+        }
+        Ok(())
+    }
+}
+
+impl CardTargetSettings {
+    /// The lock file: as set, or `<dir>.lock` beside the directory.
+    pub fn lock_path(&self) -> PathBuf {
+        self.lock.clone().unwrap_or_else(|| {
+            let mut name = self.dir.as_os_str().to_os_string();
+            name.push(".lock");
+            PathBuf::from(name)
+        })
+    }
 }
 
 /// A machine's governor points, each optional: a key left out keeps its default ([`Thresholds::default`]: load per
@@ -329,6 +453,19 @@ impl WorkerConfig {
         self.governor.and_then(|g| g.thresholds().ok()).unwrap_or_default()
     }
 
+    /// The cleanup's settings: the `[cleanup]` table, or the defaults (on, no shared build directory). A table that
+    /// would not pass [`WorkerConfig::validate`], held by one built by hand, turns the cleanup off.
+    pub fn cleanup_settings(&self) -> CleanupSettings {
+        match &self.cleanup {
+            None => CleanupSettings::default(),
+            Some(c) if c.check().is_ok() => c.clone(),
+            Some(c) => CleanupSettings {
+                enabled: false,
+                ..c.clone()
+            },
+        }
+    }
+
     /// v1's admission checks.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if !identifier_ok(&self.id) {
@@ -397,6 +534,9 @@ impl WorkerConfig {
         }
         if let Some(governor) = &self.governor {
             governor.thresholds()?;
+        }
+        if let Some(cleanup) = &self.cleanup {
+            cleanup.check()?;
         }
         self.retention_hours("job_worktree_retention_hours")?;
         self.retention_hours("app_worktree_retention_hours")?;
@@ -624,6 +764,63 @@ mod tests {
 
     fn parse(m: serde_json::Map<String, Value>) -> Result<WorkerConfig, ConfigError> {
         WorkerConfig::from_v1_json(&Value::Object(m).to_string())
+    }
+
+    // WORKTREE-CLEANUP-01: the cleanup is on with its defaults when `[cleanup]` is absent; a table sets its keys, the
+    // shared build directory's lock defaulting to `<dir>.lock`; a key out of range or unknown refuses the configuration.
+    #[test]
+    fn the_cleanup_table_is_on_by_default_and_checked() {
+        let toml = |table: &str| {
+            format!(
+                "id = \"worker-1\"\nmachine = \"host-a\"\ncontroller = \"https://ctl.example.com/\"\n\
+                 token_file = \"/tmp/token\"\nstate_dir = \"/tmp/state\"\nmanaged_projects = true\n{table}"
+            )
+        };
+        let none = WorkerConfig::from_toml(&toml("")).unwrap();
+        let settings = none.cleanup_settings();
+        assert!(settings.enabled && !settings.dry_run);
+        assert_eq!(
+            (
+                settings.sweep_minutes,
+                settings.orphan_ceiling_hours,
+                settings.saved_work_days
+            ),
+            (20, 336, 30)
+        );
+        assert!(settings.card_target.is_none());
+        let set = WorkerConfig::from_toml(&toml(
+            "[cleanup]\ndry_run = true\nsweep_minutes = 30\n[cleanup.card_target]\ndir = \"/cache/card-target\"\n",
+        ))
+        .unwrap();
+        let settings = set.cleanup_settings();
+        assert!(settings.enabled && settings.dry_run);
+        assert_eq!(settings.sweep_minutes, 30);
+        let target = settings.card_target.unwrap();
+        assert_eq!((target.budget_gb, target.stale_hours), (40, 3));
+        assert_eq!(target.lock_path(), PathBuf::from("/cache/card-target.lock"));
+        let locked = WorkerConfig::from_toml(&toml(
+            "[cleanup.card_target]\ndir = \"/cache/t\"\nlock = \"/locks/t.lock\"\nbudget_gb = 60\n",
+        ))
+        .unwrap();
+        let target = locked.cleanup_settings().card_target.unwrap();
+        assert_eq!(
+            (target.lock_path(), target.budget_gb),
+            (PathBuf::from("/locks/t.lock"), 60)
+        );
+        let off = WorkerConfig::from_toml(&toml("[cleanup]\nenabled = false\n")).unwrap();
+        assert!(!off.cleanup_settings().enabled);
+        for bad in [
+            "[cleanup]\nsweep_minutes = 1\n",
+            "[cleanup]\norphan_ceiling_hours = 1\n",
+            "[cleanup]\nsaved_work_days = 99999\n",
+            "[cleanup]\nunknown = 1\n",
+            "[cleanup.card_target]\ndir = \"relative\"\n",
+            "[cleanup.card_target]\ndir = \"/t\"\nlock = \"/t/inside.lock\"\n",
+            "[cleanup.card_target]\ndir = \"/t\"\nbudget_gb = 0\n",
+            "[cleanup.card_target]\ndir = \"/t\"\nstale_hours = 0\n",
+        ] {
+            assert!(WorkerConfig::from_toml(&toml(bad)).is_err(), "{bad}");
+        }
     }
 
     // A `[governor]` table sets this machine's points; a close point alone brings its reopening point along as the

@@ -999,6 +999,7 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
             stop.clone(),
         );
     }
+    start_cleanup(&cfg, host.clone(), client.clone(), live.clone(), stop.clone());
     let gc_host = host.clone();
     let last_gc: Arc<std::sync::Mutex<Option<std::time::Instant>>> = Arc::new(std::sync::Mutex::new(None));
     // `Slots`' governor; it also carries what the logged retention pass found to every link beat.
@@ -1181,6 +1182,178 @@ fn log_gc(report: &GcReport) {
     for notice in gc_notices(report) {
         tracing::warn!(target: "kordlet::worktree", "{notice}");
     }
+}
+
+/// How long after the worker starts its first cleanup pass runs: after its registration, before most claims.
+const CLEANUP_FIRST: Duration = Duration::from_secs(60);
+
+/// WORKTREE-CLEANUP-01: the worker's cleanup (`[cleanup]`, on by default), one pass shortly after the start and then
+/// every `sweep_minutes`, on a thread of its own. Each pass asks the controller about the runs this worker keeps
+/// anything for ([`ask_run_states`]), removes what the runs that ended left ([`Workspace::cleanup`]: worktrees, their
+/// build output, lock files, mirror branches; uncommitted work saved as a patch first), sweeps orphans, and trims the
+/// cards' shared build directory under its builds' lock when `[cleanup.card_target]` names one. Each pass logs what it
+/// removed, or on a dry run what it would; paths and byte counts only.
+///
+/// [`Workspace::cleanup`]: kordlet_targets::worktree::checkout::Workspace::cleanup
+fn start_cleanup(
+    cfg: &WorkerConfig,
+    host: Arc<WorkerHost>,
+    client: V1Client,
+    live: Arc<live::Live>,
+    stop: Arc<AtomicBool>,
+) {
+    use kordlet_targets::worktree::governor::SharedTarget;
+    use kordlet_targets::worktree::retention::CleanupPolicy;
+    let settings = cfg.cleanup_settings();
+    if !settings.enabled {
+        tracing::info!(target: "kordlet::worktree", "the worktree cleanup is off ([cleanup] enabled = false)");
+        return;
+    }
+    let policy = CleanupPolicy {
+        dry_run: settings.dry_run,
+        orphan_ceiling_s: settings.orphan_ceiling_hours as f64 * 3600.0,
+        saved_work_s: settings.saved_work_days as f64 * 86_400.0,
+    };
+    let target = settings.card_target.as_ref().map(|t| SharedTarget {
+        dir: t.dir.clone(),
+        lock: t.lock_path(),
+        budget_bytes: t.budget_gb.saturating_mul(1_000_000_000),
+        stale_s: t.stale_hours.saturating_mul(3600),
+    });
+    let every = Duration::from_secs(settings.sweep_minutes.saturating_mul(60));
+    let wait = move |stop: &AtomicBool, span: Duration| {
+        let until = kordlet_proc::continuous_us().saturating_add(span.as_micros() as u64);
+        while !stop.load(Ordering::SeqCst) && kordlet_proc::continuous_us() < until {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    };
+    let spawned = std::thread::Builder::new()
+        .name("worktree-cleanup".into())
+        .spawn(move || {
+            wait(&stop, CLEANUP_FIRST);
+            while !stop.load(Ordering::SeqCst) {
+                let runs = host.workspace.held_runs();
+                let states = ask_run_states(&runs, live.heartbeat_fields(), |body| {
+                    client.heartbeat(body).map_err(|e| e.message)
+                });
+                let report = host.workspace.cleanup(&states, &policy, host.clock.now());
+                log_cleanup(&report, runs.len(), states.len());
+                if let Some(target) = &target {
+                    let now_s = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+                    match target.trim(now_s, policy.dry_run) {
+                        Ok(trim) => log_trim(target, &trim),
+                        Err(e) => {
+                            tracing::warn!(target: "kordlet::worktree", dir = %target.dir.display(), error = %e, "the shared build directory could not be trimmed")
+                        }
+                    }
+                }
+                wait(&stop, every);
+            }
+        });
+    if spawned.is_err() {
+        tracing::warn!(target: "kordlet::worktree", "the worktree cleanup could not start its thread");
+    }
+}
+
+/// What the controller says of `runs` (WORKTREE-CLEANUP-01): a heartbeat carrying `fields` (the worker's usual
+/// heartbeat fields, so the controller's view of the worker stays as it was) and `runs_asked`, at most
+/// [`kordlet_domain::command::worker::MAX_RUNS_ASKED`] runs a heartbeat, answered in the reply's `runs`. A run the
+/// reply does not state (an older controller, a failed heartbeat, a state this worker does not read) is left out, and
+/// the cleanup leaves it alone.
+fn ask_run_states(
+    runs: &[String],
+    fields: serde_json::Map<String, Value>,
+    heartbeat: impl Fn(&Value) -> Result<Value, String>,
+) -> std::collections::BTreeMap<String, kordlet_targets::worktree::retention::RunState> {
+    use kordlet_targets::worktree::retention::RunState;
+    let mut states = std::collections::BTreeMap::new();
+    for chunk in runs.chunks(kordlet_domain::command::worker::MAX_RUNS_ASKED) {
+        let mut body = fields.clone();
+        body.insert("runs_asked".into(), serde_json::json!(chunk));
+        let reply = match heartbeat(&Value::Object(body)) {
+            Ok(reply) => reply,
+            Err(e) => {
+                tracing::warn!(target: "kordlet::worktree", error = %e, "the controller could not be asked which runs ended; their worktrees stay this pass");
+                continue;
+            }
+        };
+        let Some(answered) = reply.get("runs").and_then(Value::as_object) else {
+            continue;
+        };
+        for run in chunk {
+            if let Some(state) = answered.get(run).and_then(Value::as_str).and_then(RunState::parse) {
+                states.insert(run.clone(), state);
+            }
+        }
+    }
+    states
+}
+
+/// Logs a cleanup pass: one line with the counts when it found anything, and one per worktree removed, saved or kept.
+fn log_cleanup(report: &kordlet_targets::worktree::retention::CleanupReport, asked: usize, answered: usize) {
+    let would = if report.dry_run {
+        "would remove (dry run)"
+    } else {
+        "removed"
+    };
+    for (path, bytes) in &report.removed {
+        tracing::info!(target: "kordlet::worktree", path = %path.display(), mib = bytes / (1 << 20), "cleanup {would} the worktree of a run that ended");
+    }
+    for patch in &report.saved {
+        tracing::info!(target: "kordlet::worktree", path = %patch.display(), dry_run = report.dry_run, "cleanup saved the uncommitted work of a removed worktree");
+    }
+    for (path, why) in &report.kept {
+        tracing::info!(target: "kordlet::worktree", path = %path.display(), why = %why, "cleanup kept the worktree of a run that ended");
+    }
+    if report.is_empty() {
+        tracing::debug!(target: "kordlet::worktree", asked, answered, "cleanup pass found nothing to remove");
+        return;
+    }
+    tracing::info!(
+        target: "kordlet::worktree",
+        dry_run = report.dry_run,
+        runs_asked = asked,
+        runs_answered = answered,
+        worktrees = report.removed.len(),
+        mib = report.bytes() / (1 << 20),
+        saved = report.saved.len(),
+        kept = report.kept.len(),
+        branches = report.branches.len(),
+        lock_files = report.locks,
+        run_dirs = report.dirs,
+        entries_forgotten = report.forgotten,
+        saved_work_expired = report.expired.len(),
+        "cleanup pass {would}"
+    );
+}
+
+/// Logs a trim of the shared build directory when it removed anything or the builds held it.
+fn log_trim(
+    target: &kordlet_targets::worktree::governor::SharedTarget,
+    trim: &kordlet_targets::worktree::governor::TrimReport,
+) {
+    if trim.busy {
+        tracing::debug!(target: "kordlet::worktree", dir = %target.dir.display(), "a build holds the shared build directory; it is trimmed next pass");
+        return;
+    }
+    if trim.removed() == 0 {
+        tracing::debug!(target: "kordlet::worktree", dir = %target.dir.display(), mib = trim.bytes_before / (1 << 20), "the shared build directory needs no trim");
+        return;
+    }
+    tracing::info!(
+        target: "kordlet::worktree",
+        dir = %target.dir.display(),
+        dry_run = trim.dry_run,
+        stale = trim.stale,
+        incremental = trim.incremental,
+        evicted = trim.evicted,
+        mib_before = trim.bytes_before / (1 << 20),
+        mib_freed = trim.freed / (1 << 20),
+        budget_mib = target.budget_bytes / (1 << 20),
+        "trimmed the shared build directory"
+    );
 }
 
 /// The version a worker registers with. The controller keeps a registration's `version` only in v1's shape (8 to 64
@@ -2815,6 +2988,40 @@ mod evidence_retry_tests {
     use super::*;
     use kordlet_worker::v1_client::ControllerError;
     use serde_json::json;
+
+    // WORKTREE-CLEANUP-01: the cleanup asks about its runs in heartbeats of at most 200 runs each, carrying the usual
+    // heartbeat fields; it reads only the states it asked about and knows, and a failed heartbeat or an older
+    // controller's reply (no `runs`) leaves those runs without a state, so nothing of them is removed.
+    #[test]
+    fn the_cleanup_asks_the_controller_about_its_runs_in_bounded_heartbeats() {
+        use kordlet_targets::worktree::retention::RunState;
+        let runs: Vec<String> = (0..250).map(|n| format!("run-{n:03}")).collect();
+        let mut fields = serde_json::Map::new();
+        fields.insert("project_enrollment".into(), json!({"demo": {}}));
+        let asked = std::sync::Mutex::new(Vec::new());
+        let states = ask_run_states(&runs, fields.clone(), |body| {
+            let chunk: Vec<String> = serde_json::from_value(body["runs_asked"].clone()).unwrap();
+            assert_eq!(body["project_enrollment"], json!({"demo": {}}));
+            asked.lock().unwrap().push(chunk.len());
+            if chunk[0] == "run-200" {
+                return Err("controller unreachable".into());
+            }
+            Ok(json!({"ok": true, "runs": {
+                "run-000": "ended", "run-001": "active", "run-002": "unknown", "run-003": "mystery", "run-999": "ended"
+            }}))
+        });
+        assert_eq!(*asked.lock().unwrap(), [200, 50]);
+        assert_eq!(
+            states.into_iter().collect::<Vec<_>>(),
+            [
+                ("run-000".to_string(), RunState::Ended),
+                ("run-001".to_string(), RunState::Active),
+                ("run-002".to_string(), RunState::Unknown),
+            ]
+        );
+        let older = ask_run_states(&runs[..3], fields, |_| Ok(json!({"ok": true})));
+        assert!(older.is_empty());
+    }
 
     // REVIEW-FIXES-02: the retention pass's report reached nothing the owner sees; a branch that cannot be published
     // kept its worktree under the floor with `capacity.disk_low` and no word why. Each part is now a logged line.

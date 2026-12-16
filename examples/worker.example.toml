@@ -26,6 +26,32 @@ run_mode = "system"
 # [governor]
 # load_close = 4.0
 
+# What the worker removes on its own (on by default; every key is optional). A pass runs a minute after the start and
+# then every sweep_minutes (20). Each asks the controller which of the runs this worker keeps anything for can no
+# longer continue (the card is done or in Trash, the run completed or was cancelled, or the card has a newer run), and
+# removes what those runs left: their worktrees with their build output, lock files, run directories, and the attempt
+# branches in the project's mirror that the enrolled repository already has. Uncommitted work is first saved as a
+# patch under <state_dir>/ended-run-work/<project>/<run>/ and kept saved_work_days (30; 0 keeps it). A worktree a step
+# holds, or one whose branch is not in the enrolled repository yet, stays. What is left of a run the controller no
+# longer knows goes orphan_ceiling_hours (336) after its last use. dry_run = true only logs what would go.
+# [cleanup]
+# enabled = true
+# dry_run = false
+# sweep_minutes = 20
+# orphan_ceiling_hours = 336
+# saved_work_days = 30
+#
+# The build directory the projects' Test commands share (their CARGO_TARGET_DIR), kept under budget_gb (40). The
+# worker trims it while holding the lock file those commands build under (lock, `<dir>.lock` by default, as in
+# `lockf -k <lock> cargo ...`), never while a build holds it: first artifacts of the workspace's own crates or of
+# checkouts that are gone, then, over the budget, incremental state and the least recently written artifacts. Nothing
+# written in the last stale_hours (3) is removed.
+# [cleanup.card_target]
+# dir = "/absolute/path/to/.cache/kordlet-card-target"
+# lock = "/absolute/path/to/.cache/kordlet-card-target.lock"
+# budget_gb = 40
+# stale_hours = 3
+
 [harnesses.codex]
 binary = "/home/user/.local/bin/codex"
 

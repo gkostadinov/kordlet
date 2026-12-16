@@ -10,6 +10,7 @@
 //! Ported from `swarmhub/worker.py:916-994` (`_gc_job_worktrees`, `_free_bytes`, `_relieve_disk_pressure`),
 //! `:996-1026` (`_gc_owner_worktrees`) and `:2112-2136` (`_finish_worktrees`).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -1210,6 +1211,879 @@ fn attempt_dirs(root: &Path) -> Vec<PathBuf> {
         }
     }
     found
+}
+
+// ------------------------------------------------------------------------------------------------- ended runs
+
+/// WORKTREE-CLEANUP-01: what the controller says of a run, for the worker's cleanup ([`Workspace::cleanup`]); the
+/// answer of a heartbeat's `runs_asked` (`kordlet_domain::command::worker::run_state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunState {
+    /// It runs, waits, or can still be retried or resumed: everything of it stays.
+    Active,
+    /// It can no longer continue (its card is done, in Trash or has a newer run; it completed or was cancelled): its
+    /// worktrees, their build output, its lock files and its branches in the project's mirror go.
+    Ended,
+    /// The controller holds no such run for this worker: what is left of it goes once it has been left alone for the
+    /// orphan ceiling ([`CleanupPolicy::orphan_ceiling_s`]).
+    Unknown,
+}
+
+impl RunState {
+    /// A state as a heartbeat answers it; anything else is no answer, and a run without one is left alone.
+    pub fn parse(text: &str) -> Option<RunState> {
+        match text {
+            "active" => Some(RunState::Active),
+            "ended" => Some(RunState::Ended),
+            "unknown" => Some(RunState::Unknown),
+            _ => None,
+        }
+    }
+}
+
+/// Under the worker's state: `<project>/<run>/<worktree>.patch` (with `<worktree>.json` beside it), the uncommitted
+/// work of an ended run's worktree, saved before the worktree went: one binary patch from the attempt's branch (or the
+/// run's base) to the worktree as it was, untracked files included. `git apply` puts it back on that commit.
+pub const SAVED_WORK_DIR: &str = "ended-run-work";
+
+/// The largest patch [`SAVED_WORK_DIR`] takes. A worktree whose work would need more is not removed: its ignored build
+/// output goes, and the rest stays retained and listed, for the owner.
+pub const MAX_SAVED_WORK_BYTES: u64 = 64 << 20;
+
+/// How long a lock file whose worktree is gone, or an empty run directory, must have been left alone before the sweep
+/// removes it: a step that takes a worktree locks it before it makes it.
+pub const STALE_AFTER_S: f64 = 3600.0;
+
+/// How a cleanup pass runs ([`Workspace::cleanup`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CleanupPolicy {
+    /// Report what would go and remove nothing.
+    pub dry_run: bool,
+    /// Seconds after its last use that what is left of a run the controller does not know (and a worktree no registry
+    /// names) is removed: the hard ceiling for orphans.
+    pub orphan_ceiling_s: f64,
+    /// Seconds saved work ([`SAVED_WORK_DIR`]) is kept; `0` keeps it until the owner removes it.
+    pub saved_work_s: f64,
+}
+
+/// What a cleanup pass removed, or would remove on a dry run.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CleanupReport {
+    pub dry_run: bool,
+    /// Worktrees removed, each with the bytes it held.
+    pub removed: Vec<(PathBuf, u64)>,
+    /// The patches the uncommitted work of removed worktrees was saved to (on a dry run, the worktrees whose work would
+    /// be saved).
+    pub saved: Vec<PathBuf>,
+    /// Worktrees of runs that ended that stay, each with why: in use, an attempt branch not in the enrolled
+    /// repository yet, work that could not be saved, a `.git` that leads elsewhere.
+    pub kept: Vec<(PathBuf, String)>,
+    /// Attempt branches deleted from the projects' mirrors: the enrolled repository has their commits.
+    pub branches: Vec<String>,
+    /// Registry entries forgotten because their worktree is gone.
+    pub forgotten: usize,
+    /// Lock files of worktrees that are gone, removed.
+    pub locks: usize,
+    /// Empty run directories removed.
+    pub dirs: usize,
+    /// Saved work removed past its retention.
+    pub expired: Vec<PathBuf>,
+}
+
+impl CleanupReport {
+    /// The bytes the removed worktrees held.
+    pub fn bytes(&self) -> u64 {
+        self.removed.iter().map(|(_, b)| *b).sum()
+    }
+
+    /// Whether the pass found nothing to do.
+    pub fn is_empty(&self) -> bool {
+        self.removed.is_empty()
+            && self.saved.is_empty()
+            && self.kept.is_empty()
+            && self.branches.is_empty()
+            && self.forgotten == 0
+            && self.locks == 0
+            && self.dirs == 0
+            && self.expired.is_empty()
+    }
+}
+
+/// One worktree a cleanup pass looks at: a registry's entry, or a directory no registry names.
+#[derive(Debug, Clone)]
+struct Held {
+    path: PathBuf,
+    /// [`WARM_WORKTREES`] or [`JOB_WORKTREES`].
+    registry: &'static str,
+    /// The run it belongs to; `None` for a warm attempt worktree no entry names.
+    run: Option<String>,
+    project: String,
+    /// Seconds since the epoch: its entry's finish (or start) or its directory's last change, the later.
+    last_used: f64,
+}
+
+fn mtime_s(path: &Path) -> Option<f64> {
+    std::fs::symlink_metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64())
+}
+
+fn dirs_in(dir: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .collect();
+    out.sort();
+    out
+}
+
+fn name_of(path: &Path) -> Option<String> {
+    path.file_name().map(|n| n.to_string_lossy().into_owned())
+}
+
+/// Whether a directory name is an attempt's (`<job>-attempt-N`).
+fn attempt_named(name: &str) -> bool {
+    name.rsplit_once("-attempt-")
+        .is_some_and(|(job, n)| !job.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn entry_text<'e>(entry: &'e Entry, key: &str) -> Option<&'e str> {
+    entry.extra.get(key).and_then(serde_json::Value::as_str)
+}
+
+/// Whether nothing holds the lock of the worktree at `dir`: its lock file is not locked (or is missing) and no recorded
+/// holder is alive. Looks only; the lock is let go at once.
+fn lock_free(dir: &Path) -> bool {
+    let lock = WorktreeLock::lock_path(dir);
+    let free = match std::fs::OpenOptions::new().read(true).write(true).open(&lock) {
+        Ok(file) => kordlet_proc::lock::try_lock_settled(&file).unwrap_or(false),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    free && !WorktreeLock::read_holder(dir).is_some_and(|h| h.holder_alive())
+}
+
+impl Workspace {
+    /// The project directories of v1's job worktrees (`<worktrees>/<project>`), the warm root and dot directories left out.
+    fn job_projects(&self) -> Vec<PathBuf> {
+        dirs_in(&self.cfg.worktrees)
+            .into_iter()
+            .filter(|p| name_of(p).is_some_and(|n| !n.starts_with('.') && is_identifier(&n)))
+            .collect()
+    }
+
+    /// The run directories of v1's job worktrees (`<worktrees>/<project>/<run>`), with their project.
+    fn run_dirs(&self) -> Vec<(String, PathBuf)> {
+        let mut out = Vec::new();
+        for project in self.job_projects() {
+            let Some(name) = name_of(&project) else { continue };
+            for run in dirs_in(&project) {
+                if name_of(&run).is_some_and(|r| !r.starts_with('.') && is_identifier(&r) && !attempt_named(&r)) {
+                    out.push((name.clone(), run));
+                }
+            }
+        }
+        out
+    }
+
+    /// The projects' warm roots (`<worktrees>/.warm/<project>`).
+    fn warm_projects(&self) -> Vec<PathBuf> {
+        dirs_in(&self.cfg.worktrees.join(super::pool::WARM_DIR))
+            .into_iter()
+            .filter(|p| name_of(p).is_some_and(|n| is_identifier(&n)))
+            .collect()
+    }
+
+    /// Every worktree a cleanup pass looks at: the warm and job registries' entries whose worktree is there, and the
+    /// worktree directories no registry names.
+    fn held(&self) -> Vec<Held> {
+        let mut out: Vec<Held> = Vec::new();
+        let used = |entry: Option<&Entry>, path: &Path| -> f64 {
+            let at = entry.and_then(|e| e.finished_at.or(e.created_at)).unwrap_or(0.0);
+            at.max(mtime_s(path).unwrap_or(0.0))
+        };
+        let warm = self.registry.load(WARM_WORKTREES);
+        for (text, entry) in &warm {
+            let path = PathBuf::from(text);
+            let Some(project) = entry_text(entry, "project").filter(|p| is_identifier(p)) else {
+                continue;
+            };
+            // A card's or a gate's worktree; the pool's spares are the pool's own.
+            let kind = path.parent().and_then(name_of);
+            if std::fs::symlink_metadata(&path).is_err() || !matches!(kind.as_deref(), Some("cards" | "gates")) {
+                continue;
+            }
+            // An entry that names no run (or no valid one) is an orphan's: it goes past the ceiling only.
+            let run = entry_text(entry, "run_id")
+                .filter(|r| is_identifier(r))
+                .map(str::to_string);
+            out.push(Held {
+                last_used: used(Some(entry), &path),
+                path,
+                registry: WARM_WORKTREES,
+                run,
+                project: project.to_string(),
+            });
+        }
+        for project_dir in self.warm_projects() {
+            let Some(project) = name_of(&project_dir) else { continue };
+            for kind in ["cards", "gates"] {
+                for path in dirs_in(&project_dir.join(kind)) {
+                    let Some(name) = name_of(&path).filter(|n| !n.starts_with('.') && is_identifier(n)) else {
+                        continue;
+                    };
+                    if warm.contains_key(&path.to_string_lossy().into_owned()) {
+                        continue;
+                    }
+                    // A card's own worktree is named after its run; an attempt's (or a gate's) names no run.
+                    let run = (kind == "cards" && !attempt_named(&name)).then_some(name);
+                    out.push(Held {
+                        last_used: used(None, &path),
+                        path,
+                        registry: WARM_WORKTREES,
+                        run,
+                        project: project.clone(),
+                    });
+                }
+            }
+        }
+        let jobs = self.registry.load(JOB_WORKTREES);
+        for (project, run_dir) in self.run_dirs() {
+            let Some(run) = name_of(&run_dir) else { continue };
+            for path in dirs_in(&run_dir) {
+                if !name_of(&path).is_some_and(|n| attempt_named(&n)) {
+                    continue;
+                }
+                let entry = jobs.get(&path.to_string_lossy().into_owned());
+                out.push(Held {
+                    last_used: used(entry, &path),
+                    path,
+                    registry: JOB_WORKTREES,
+                    run: Some(run.clone()),
+                    project: project.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    /// WORKTREE-CLEANUP-01: the runs this worker keeps anything for (a worktree, a run directory, a lock file), to ask
+    /// the controller about ([`RunState`]).
+    pub fn held_runs(&self) -> Vec<String> {
+        let mut runs: std::collections::BTreeSet<String> = self.held().into_iter().filter_map(|h| h.run).collect();
+        for (_, run_dir) in self.run_dirs() {
+            runs.extend(name_of(&run_dir));
+        }
+        for project_dir in self.warm_projects() {
+            for file in std::fs::read_dir(project_dir.join("cards").join(".wtlocks"))
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let name = file.file_name().to_string_lossy().into_owned();
+                if let Some(run) = name
+                    .strip_suffix(".wtlock")
+                    .filter(|r| is_identifier(r) && !attempt_named(r))
+                {
+                    runs.insert(run.to_string());
+                }
+            }
+        }
+        runs.into_iter().collect()
+    }
+
+    /// WORKTREE-CLEANUP-01: the cleanup pass. `states` is what the controller said of the runs [`Self::held_runs`]
+    /// named; a run it said nothing of is left alone.
+    ///
+    /// Everything of a run that [`RunState::Ended`] goes: its warm worktrees (the card's, its attempts' and gates'), its
+    /// job worktrees, with their ignored build output, their registry entries and lock files, its emptied run directory,
+    /// and the attempt branches of its warm worktrees in the project's mirror once the enrolled repository has their
+    /// commits. The same goes for a run the controller does not know ([`RunState::Unknown`]) once nothing of it was used
+    /// for [`CleanupPolicy::orphan_ceiling_s`], and for a warm attempt worktree no registry names after as long. A
+    /// worktree a step holds (its lock is held, or a process of an earlier attempt still runs there) is never touched, nor
+    /// one whose `.git` no longer leads to the repository the worker made it in. Uncommitted work is saved first
+    /// ([`SAVED_WORK_DIR`]); a worktree whose work cannot be saved keeps its source, retained and listed, and loses only
+    /// its ignored build output. An attempt branch the enrolled repository has not taken yet keeps its worktree, as
+    /// retention does.
+    ///
+    /// Then the sweep, whatever the runs' states: registry entries whose worktree is gone, lock files of worktrees that
+    /// are gone and empty run directories (both left alone for [`STALE_AFTER_S`] first), saved work past
+    /// [`CleanupPolicy::saved_work_s`], and this worker's attempt branches in the projects' mirrors that the enrolled
+    /// repository has and no kept worktree names. Nothing here walks a worktree's files except one being removed, whose
+    /// bytes it counts.
+    pub fn cleanup(&self, states: &BTreeMap<String, RunState>, policy: &CleanupPolicy, now: TsUs) -> CleanupReport {
+        let now_s = seconds(now);
+        let mut report = CleanupReport {
+            dry_run: policy.dry_run,
+            ..CleanupReport::default()
+        };
+        for name in [WARM_WORKTREES, JOB_WORKTREES] {
+            for text in self.registry.load(name).keys() {
+                if std::fs::symlink_metadata(text).is_err() {
+                    if !policy.dry_run {
+                        let _ = self.registry.forget(name, text);
+                    }
+                    report.forgotten += 1;
+                }
+            }
+        }
+        let held = self.held();
+        // A run's last use: the latest of its worktrees' and its run directory's.
+        let mut last_used: BTreeMap<String, f64> = BTreeMap::new();
+        for h in &held {
+            if let Some(run) = &h.run {
+                let at = last_used.entry(run.clone()).or_insert(0.0);
+                *at = at.max(h.last_used);
+            }
+        }
+        let run_dirs = self.run_dirs();
+        for (_, dir) in &run_dirs {
+            if let Some(run) = name_of(dir) {
+                let at = last_used.entry(run).or_insert(0.0);
+                *at = at.max(mtime_s(dir).unwrap_or(0.0));
+            }
+        }
+        let past_ceiling = |at: f64| now_s - at >= policy.orphan_ceiling_s;
+        let doomed = |run: &str| match states.get(run) {
+            Some(RunState::Ended) => true,
+            Some(RunState::Unknown) => past_ceiling(last_used.get(run).copied().unwrap_or(0.0)),
+            _ => false,
+        };
+        let mut branches: Vec<(Entry, String)> = Vec::new();
+        let mut went: std::collections::BTreeSet<String> = Default::default();
+        for h in &held {
+            let gone = match &h.run {
+                Some(run) => doomed(run),
+                None => past_ceiling(h.last_used),
+            };
+            if gone {
+                self.cleanup_worktree(h, policy, now_s, &mut report, &mut branches);
+            }
+        }
+        // The run directories of the runs that went, their lock files with them.
+        for (_, dir) in &run_dirs {
+            let Some(run) = name_of(dir) else { continue };
+            if doomed(&run) {
+                went.insert(run);
+                report.locks += self.sweep_locks(&dir.join(".wtlocks"), policy.dry_run, None);
+                if !policy.dry_run && std::fs::remove_dir(dir).is_ok() {
+                    report.dirs += 1;
+                }
+            }
+        }
+        for (entry, branch) in branches {
+            if self.drop_mirror_branch(&entry, &branch, policy.dry_run) {
+                report.branches.push(branch);
+            }
+        }
+        self.sweep(states, &went, policy, now_s, &mut report);
+        report
+    }
+
+    /// Removes one worktree of a run that went ([`Self::cleanup`]), under its lock. `branches` collects the attempt
+    /// branches a removed warm worktree's entry names, to drop from the mirror.
+    fn cleanup_worktree(
+        &self,
+        h: &Held,
+        policy: &CleanupPolicy,
+        now_s: f64,
+        report: &mut CleanupReport,
+        branches: &mut Vec<(Entry, String)>,
+    ) {
+        let path = h.path.as_path();
+        let text = path.to_string_lossy().into_owned();
+        let warm = h.registry == WARM_WORKTREES;
+        let keep = |report: &mut CleanupReport, why: &str| report.kept.push((path.to_path_buf(), why.to_string()));
+        if is_link(path) {
+            keep(report, "it is a link, not a worktree");
+            return;
+        }
+        let guard = if policy.dry_run {
+            if !lock_free(path) {
+                keep(report, "a step holds it");
+                return;
+            }
+            None
+        } else {
+            match WorktreeLock::acquire(path, Holder::current("cleanup", 0, 0)) {
+                Ok(guard) => Some(guard),
+                Err(_) => {
+                    keep(report, "a step holds it");
+                    return;
+                }
+            }
+        };
+        // Read again under the lock: another run's attempt may have taken the path since it was listed.
+        let entry = self.registry.load(h.registry).get(&text).cloned();
+        if warm
+            && entry
+                .as_ref()
+                .is_some_and(|e| entry_text(e, "run_id") != h.run.as_deref())
+        {
+            return;
+        }
+        // A directory no registry names is checked against its project's mirror (or its project's repository).
+        let entry = entry.unwrap_or_else(|| {
+            let mut e = Entry::default();
+            if warm {
+                e.extra.insert("project".into(), h.project.clone().into());
+            }
+            e
+        });
+        if warm && super::pool::owes_branches(&entry) {
+            let mut owed = GcReport::default();
+            if policy.dry_run || self.warm_settle_owed(path, &entry, &mut owed, now_s) {
+                keep(
+                    report,
+                    "an attempt branch it holds is not in the enrolled repository yet",
+                );
+                return;
+            }
+        }
+        let pinned = match self.pin_worktree(path, &entry) {
+            Pin::Checked(pinned) => pinned,
+            Pin::Refused => {
+                keep(report, "its .git no longer leads to the repository it was made in");
+                return;
+            }
+            Pin::Unknown => {
+                keep(report, "no repository is known for it");
+                return;
+            }
+        };
+        let expected = if warm {
+            entry_text(&entry, "branch").map(str::to_string)
+        } else {
+            Some(self.attempt_branch(path, &entry))
+        };
+        let holds = if warm && super::pool::is_gate(path) {
+            Ok(false)
+        } else {
+            self.holds_work(&pinned, expected.as_deref())
+        };
+        match holds {
+            Err(_) => {
+                keep(report, "it could not be checked now");
+                return;
+            }
+            Ok(true) if policy.dry_run => report.saved.push(path.to_path_buf()),
+            Ok(true) => match self.save_work(&pinned, &entry, expected.as_deref(), h, now_s) {
+                Ok(file) => report.saved.push(file),
+                Err(why) => {
+                    // The source stays for the owner; the build output beside it is regenerable.
+                    let _ = self
+                        .git
+                        .run_pinned_unchecked(&pinned, &["clean", "-fdXq"], Duration::from_secs(300));
+                    let _ = self.registry.record(h.registry, path, mark_holding);
+                    keep(
+                        report,
+                        &format!(
+                            "its uncommitted work could not be saved ({why}); its ignored build output was removed and the rest is kept"
+                        ),
+                    );
+                    return;
+                }
+            },
+            Ok(false) => {}
+        }
+        let bytes = super::pool::dir_bytes(path);
+        let mut named: Vec<String> = Vec::new();
+        if warm {
+            named = super::pool::pending_branches(&entry);
+            named.extend(entry_text(&entry, "branch").map(str::to_string));
+        }
+        if policy.dry_run {
+            report.removed.push((path.to_path_buf(), bytes));
+            branches.extend(named.into_iter().map(|b| (entry.clone(), b)));
+            return;
+        }
+        if !matches!(self.remove_worktree(&pinned), Removal::Done) {
+            keep(report, "Git could not remove it now");
+            return;
+        }
+        let _ = self.registry.forget(h.registry, &text);
+        if !warm {
+            let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+            let digest = sha256_hex(resolved.to_string_lossy().as_bytes());
+            let _ = std::fs::remove_file(self.cfg.state.join("dependency-cache").join(format!("{digest}.json")));
+        }
+        drop(guard);
+        WorktreeLock::remove(path);
+        report.removed.push((path.to_path_buf(), bytes));
+        branches.extend(named.into_iter().map(|b| (entry.clone(), b)));
+    }
+
+    /// Saves the uncommitted work of a worktree that is about to go ([`SAVED_WORK_DIR`]): one binary patch from the
+    /// attempt's branch (else the run's base, else its HEAD) to the worktree as it is, untracked files included and
+    /// installed dependencies left out, at most [`MAX_SAVED_WORK_BYTES`]. Git runs through the checked Git directory, with
+    /// no external diff driver and no text conversion. A worktree holding a filled nested repository is not saved: a
+    /// patch cannot carry its commits. Answers the patch, or why it could not be saved.
+    fn save_work(
+        &self,
+        pinned: &PinnedGit,
+        entry: &Entry,
+        branch: Option<&str>,
+        h: &Held,
+        now_s: f64,
+    ) -> Result<PathBuf, String> {
+        let listed = self
+            .git
+            .run_pinned_lines(pinned, &["ls-files", "-s"], Duration::from_secs(120), &gitlink_line)
+            .map_err(|e| e.full_code())?;
+        if !listed.ok() {
+            return Err("its index could not be read".into());
+        }
+        match filled_gitlinks(&pinned.work_tree, &listed.stdout) {
+            Some(found) if found.is_empty() => {}
+            _ => return Err("it holds a nested repository".into()),
+        }
+        // Untracked files are added as intents only (no object is written), so the diff shows them whole. The index is
+        // copied first and put back when the work is not saved: a worktree that stays looks as it did.
+        let index = pinned.git_dir.join("index");
+        let copy = pinned.git_dir.join("index.cleanup");
+        let had_index = std::fs::symlink_metadata(&index).is_ok_and(|m| m.is_file());
+        if had_index {
+            std::fs::copy(&index, &copy).map_err(|e| format!("its index could not be copied: {e}"))?;
+        }
+        let restore = || {
+            if had_index {
+                let _ = std::fs::rename(&copy, &index);
+            }
+        };
+        let saved = self.save_work_diff(pinned, entry, branch, h, now_s);
+        if saved.is_err() {
+            restore();
+        } else {
+            let _ = std::fs::remove_file(&copy);
+        }
+        saved
+    }
+
+    /// [`Self::save_work`] once the index is copied: the patch and its description.
+    fn save_work_diff(
+        &self,
+        pinned: &PinnedGit,
+        entry: &Entry,
+        branch: Option<&str>,
+        h: &Held,
+        now_s: f64,
+    ) -> Result<PathBuf, String> {
+        let commit = |rev: &str| -> Option<String> {
+            let out = self
+                .git
+                .run_pinned_unchecked(
+                    pinned,
+                    &["rev-parse", "--verify", "-q", &format!("{rev}^{{commit}}")],
+                    GIT_TIMEOUT,
+                )
+                .ok()?;
+            (out.ok() && super::checkout::is_revision(out.text())).then(|| out.text().to_string())
+        };
+        let from = branch
+            .filter(|b| b.starts_with("codex/swarm-") && !b.contains(".."))
+            .and_then(|b| commit(&format!("refs/heads/{b}")))
+            .or_else(|| {
+                entry_text(entry, "base")
+                    .filter(|b| super::checkout::is_revision(b))
+                    .and_then(&commit)
+            })
+            .or_else(|| commit("HEAD"))
+            .ok_or("no commit to save it against")?;
+        let mut add = vec!["add", "--intent-to-add", "--all", "--", "."];
+        add.extend(DEPENDENCY_EXCLUDES);
+        let added = self
+            .git
+            .run_pinned_unchecked(pinned, &add, Duration::from_secs(300))
+            .map_err(|e| e.full_code())?;
+        if !added.ok() {
+            return Err("its untracked files could not be listed".into());
+        }
+        let run = h.run.as_deref().unwrap_or("unattributed");
+        let base = self.cfg.state.join(SAVED_WORK_DIR);
+        let dir = base.join(&h.project).join(run);
+        kordlet_proc::private_dir(&base)
+            .and_then(|()| kordlet_proc::private_dir(&base.join(&h.project)))
+            .and_then(|()| kordlet_proc::private_dir(&dir))
+            .map_err(|e| format!("its directory cannot be made: {e}"))?;
+        let name = name_of(&h.path).unwrap_or_else(|| "worktree".into());
+        let patch = dir.join(format!("{name}.patch"));
+        let partial = dir.join(format!("{name}.patch.partial"));
+        let _ = std::fs::remove_file(&partial);
+        let output = format!("--output={}", path_arg(&partial));
+        let mut diff = vec![
+            "diff",
+            "--binary",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--ignore-submodules=all",
+            output.as_str(),
+            from.as_str(),
+            "--",
+            ".",
+        ];
+        diff.extend(DEPENDENCY_EXCLUDES);
+        let diffed = self.git.run_pinned_unchecked(pinned, &diff, Duration::from_secs(600));
+        let size = std::fs::symlink_metadata(&partial).map(|m| m.len());
+        let written = diffed.is_ok_and(|o| o.ok()) && size.is_ok();
+        if !written || size.is_ok_and(|s| s > MAX_SAVED_WORK_BYTES) {
+            let _ = std::fs::remove_file(&partial);
+            return Err(if written {
+                format!("it would take more than {} MiB", MAX_SAVED_WORK_BYTES >> 20)
+            } else {
+                "Git could not write it".into()
+            });
+        }
+        let head = commit("HEAD").unwrap_or_default();
+        let about = json!({
+            "worktree": path_arg(&h.path),
+            "project": h.project,
+            "run_id": h.run,
+            "from": from,
+            "branch": branch,
+            "head": head,
+            "saved_at": now_s,
+            "apply": format!("git checkout {from} && git apply --binary {name}.patch"),
+        });
+        let kept = std::fs::File::open(&partial)
+            .and_then(|f| kordlet_proc::fs::sync_file(&f))
+            .and_then(|()| std::fs::rename(&partial, &patch))
+            .and_then(|()| {
+                kordlet_proc::atomic_write(
+                    &dir.join(format!("{name}.json")),
+                    serde_json::to_vec_pretty(&about).unwrap_or_default().as_slice(),
+                    true,
+                )
+            });
+        match kept {
+            Ok(()) => Ok(patch),
+            Err(e) => {
+                let _ = std::fs::remove_file(&partial);
+                Err(format!("it could not be written: {e}"))
+            }
+        }
+    }
+
+    /// Deletes an attempt branch from the project's mirror once the enrolled repository has its tip (on the same branch,
+    /// at that commit or past it): the mirror can fetch it again. Never a branch a worktree has checked out (`git branch
+    /// -D` refuses it). Answers whether it was deleted (on a dry run, whether it would be).
+    fn drop_mirror_branch(&self, entry: &Entry, branch: &str, dry_run: bool) -> bool {
+        let (Some(project), Some(root)) = (entry_text(entry, "project"), entry_text(entry, "root")) else {
+            return false;
+        };
+        let mirror = self.cfg.state.join("projects").join(project).join("mirror.git");
+        if !is_identifier(project) || !mirror.join("HEAD").exists() || !Path::new(root).is_dir() {
+            return false;
+        }
+        if !self.mirror_branch_redundant(&mirror, Path::new(root), branch) {
+            return false;
+        }
+        dry_run
+            || self
+                .git
+                .try_git(&mirror, &["branch", "-D", branch])
+                .is_ok_and(|o| o.ok())
+    }
+
+    /// Whether the enrolled repository at `root` has `branch` at the mirror's tip of it or past it.
+    fn mirror_branch_redundant(&self, mirror: &Path, root: &Path, branch: &str) -> bool {
+        if !branch.starts_with("codex/swarm-") || branch.contains("..") {
+            return false;
+        }
+        self.git.harden(mirror, true);
+        let peeled = format!("refs/heads/{branch}^{{commit}}");
+        let tip = |dir: &Path| {
+            self.git
+                .try_git(dir, &["rev-parse", "--verify", "-q", &peeled])
+                .ok()
+                .filter(|o| o.ok() && super::checkout::is_revision(o.text()))
+                .map(|o| o.text().to_string())
+        };
+        match (tip(mirror), tip(root)) {
+            (Some(ours), Some(theirs)) => ours == theirs || self.git.is_ancestor(root, &ours, &theirs).unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    /// Removes the lock files in `locks` (a `.wtlocks` directory) whose worktree is gone and that nothing holds; with
+    /// `stale_before` (seconds since the epoch), only those not changed since. The directory goes with its last file.
+    /// Answers how many worktrees' lock files went (on a dry run, would go).
+    fn sweep_locks(&self, locks: &Path, dry_run: bool, stale_before: Option<f64>) -> usize {
+        let Some(parent) = locks.parent() else { return 0 };
+        let mut names: Vec<String> = std::fs::read_dir(locks)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.strip_suffix(".wtlock")
+                    .or_else(|| name.strip_suffix(".wtholder"))
+                    .map(str::to_string)
+            })
+            .collect();
+        names.sort();
+        names.dedup();
+        let mut removed = 0;
+        for name in names {
+            let dir = parent.join(&name);
+            if name.is_empty() || std::fs::symlink_metadata(&dir).is_ok() {
+                continue;
+            }
+            let files = [WorktreeLock::lock_path(&dir), WorktreeLock::holder_path(&dir)];
+            let fresh =
+                stale_before.is_some_and(|before| files.iter().any(|f| mtime_s(f).is_some_and(|at| at > before)));
+            if fresh || !lock_free(&dir) {
+                continue;
+            }
+            if dry_run {
+                removed += 1;
+                continue;
+            }
+            WorktreeLock::remove(&dir);
+            if files.iter().all(|f| std::fs::symlink_metadata(f).is_err()) {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// The sweep of [`Self::cleanup`], whatever the runs' states.
+    fn sweep(
+        &self,
+        states: &BTreeMap<String, RunState>,
+        went: &std::collections::BTreeSet<String>,
+        policy: &CleanupPolicy,
+        now_s: f64,
+        report: &mut CleanupReport,
+    ) {
+        let stale = Some(now_s - STALE_AFTER_S);
+        // The run directories of runs that went were swept already.
+        let run_dirs: Vec<PathBuf> = self
+            .run_dirs()
+            .into_iter()
+            .map(|(_, d)| d)
+            .filter(|d| name_of(d).is_none_or(|r| !went.contains(&r)))
+            .collect();
+        let mut lock_dirs: Vec<PathBuf> = run_dirs.iter().map(|d| d.join(".wtlocks")).collect();
+        for project_dir in self.warm_projects() {
+            lock_dirs.push(project_dir.join("cards").join(".wtlocks"));
+            lock_dirs.push(project_dir.join("gates").join(".wtlocks"));
+        }
+        for locks in lock_dirs {
+            report.locks += self.sweep_locks(&locks, policy.dry_run, stale);
+        }
+        for dir in run_dirs {
+            let active = name_of(&dir).is_some_and(|r| states.get(&r) == Some(&RunState::Active));
+            let empty = std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_none());
+            let old = mtime_s(&dir).is_some_and(|at| now_s - at >= STALE_AFTER_S);
+            if active || !empty || !old {
+                continue;
+            }
+            if policy.dry_run || std::fs::remove_dir(&dir).is_ok() {
+                report.dirs += 1;
+            }
+        }
+        if policy.saved_work_s > 0.0 {
+            self.expire_saved_work(policy, now_s, report);
+        }
+        self.prune_mirror_branches(policy.dry_run, report);
+    }
+
+    /// Removes saved work ([`SAVED_WORK_DIR`]) older than [`CleanupPolicy::saved_work_s`], and the directories it
+    /// empties.
+    fn expire_saved_work(&self, policy: &CleanupPolicy, now_s: f64, report: &mut CleanupReport) {
+        let base = self.cfg.state.join(SAVED_WORK_DIR);
+        for project in dirs_in(&base) {
+            for run in dirs_in(&project) {
+                for file in std::fs::read_dir(&run).into_iter().flatten().flatten() {
+                    let path = file.path();
+                    let regular = file.file_type().is_ok_and(|t| t.is_file());
+                    if regular && mtime_s(&path).is_some_and(|at| now_s - at >= policy.saved_work_s) {
+                        if !policy.dry_run && std::fs::remove_file(&path).is_err() {
+                            continue;
+                        }
+                        report.expired.push(path);
+                    }
+                }
+                if !policy.dry_run {
+                    let _ = std::fs::remove_dir(&run);
+                }
+            }
+            if !policy.dry_run {
+                let _ = std::fs::remove_dir(&project);
+            }
+        }
+    }
+
+    /// Deletes this worker's attempt branches from each project's mirror that the enrolled repository has
+    /// ([`Self::mirror_branch_redundant`]) and that no warm worktree's entry still names (its own branch, or one an
+    /// earlier attempt left at its path) and no bundled branch is waiting for. Two listings per project; only a branch
+    /// the enrolled repository has at another commit is checked on its own.
+    fn prune_mirror_branches(&self, dry_run: bool, report: &mut CleanupReport) {
+        let mut named: std::collections::BTreeSet<String> = Default::default();
+        let mut roots: BTreeMap<String, PathBuf> = self.enrolled.read().unwrap_or_else(|p| p.into_inner()).clone();
+        for entry in self.registry.load(WARM_WORKTREES).values() {
+            named.extend(entry_text(entry, "branch").map(str::to_string));
+            named.extend(super::pool::pending_branches(entry));
+            if let (Some(project), Some(root)) = (entry_text(entry, "project"), entry_text(entry, "root")) {
+                roots.entry(project.to_string()).or_insert_with(|| PathBuf::from(root));
+            }
+        }
+        for entry in self.registry.load(super::pool::BUNDLED_BRANCHES).values() {
+            named.extend(entry_text(entry, "branch").map(str::to_string));
+        }
+        let pattern = format!("refs/heads/codex/swarm-{}-*", self.cfg.worker_id);
+        for (project, root) in roots {
+            let mirror = self.cfg.state.join("projects").join(&project).join("mirror.git");
+            if !is_identifier(&project) || !mirror.join("HEAD").exists() || !root.is_dir() {
+                continue;
+            }
+            self.git.harden(&mirror, true);
+            let listing = |dir: &Path| -> Option<BTreeMap<String, String>> {
+                let out = self
+                    .git
+                    .try_git(
+                        dir,
+                        &["for-each-ref", "--format=%(objectname) %(refname:short)", &pattern],
+                    )
+                    .ok()
+                    .filter(|o| o.ok())?;
+                Some(
+                    out.stdout
+                        .lines()
+                        .filter_map(|l| l.split_once(' '))
+                        .map(|(sha, name)| (name.to_string(), sha.to_string()))
+                        .collect(),
+                )
+            };
+            let (Some(ours), Some(theirs)) = (listing(&mirror), listing(&root)) else {
+                continue;
+            };
+            for (branch, tip) in ours {
+                if named.contains(&branch) {
+                    continue;
+                }
+                let redundant = match theirs.get(&branch) {
+                    Some(their) if *their == tip => true,
+                    Some(_) => self.mirror_branch_redundant(&mirror, &root, &branch),
+                    None => false,
+                };
+                if redundant
+                    && (dry_run
+                        || self
+                            .git
+                            .try_git(&mirror, &["branch", "-D", &branch])
+                            .is_ok_and(|o| o.ok()))
+                {
+                    report.branches.push(branch);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

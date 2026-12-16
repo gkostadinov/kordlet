@@ -4537,4 +4537,327 @@ mod tests {
         assert_eq!(subtrees[1]["tree"], src_tree);
         assert!(git.atlas(root, "HEAD").is_err(), "a revision, never a name");
     }
+
+    // ------------------------------------------------------------------------------------- WORKTREE-CLEANUP-01
+
+    fn cleanup_policy(dry_run: bool) -> super::super::retention::CleanupPolicy {
+        super::super::retention::CleanupPolicy {
+            dry_run,
+            orphan_ceiling_s: 14.0 * 86_400.0,
+            saved_work_s: 30.0 * 86_400.0,
+        }
+    }
+
+    fn states(
+        pairs: &[(&str, super::super::retention::RunState)],
+    ) -> BTreeMap<String, super::super::retention::RunState> {
+        pairs.iter().map(|(run, state)| (run.to_string(), *state)).collect()
+    }
+
+    fn in_mirror(rig: &Rig, branch: &str) -> bool {
+        let mirror = rig.dir.path().join("state/projects/demo/mirror.git");
+        !rig.ws
+            .git()
+            .git(&mirror, &["branch", "--list", branch])
+            .unwrap()
+            .text()
+            .is_empty()
+    }
+
+    fn later(now: TsUs, days: i64) -> TsUs {
+        TsUs(now.0 + days * 86_400 * 1_000_000)
+    }
+
+    // A run that ended loses everything the worker kept for it: its warm card worktree (whose uncommitted work is saved
+    // as a patch first, installed dependencies left out), its v1 job worktree, their registry entries and lock files,
+    // its run directory and its attempt branch in the project's mirror, which the enrolled repository has. A run that
+    // can still continue keeps everything.
+    #[test]
+    fn an_ended_run_loses_its_worktrees_locks_and_mirror_branch_and_its_work_is_saved_first() {
+        use super::super::retention::RunState;
+        let rig = rig(false);
+        let now = kordlet_proc::clock::wall_us();
+        let warm = rig.dir.path().join("worktrees/.warm/demo");
+        let card = rig
+            .ws
+            .prepare(&warm_job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let card_path = card.path().to_path_buf();
+        std::fs::write(card_path.join("unsaved.txt"), "mine\n").unwrap();
+        std::fs::create_dir_all(card_path.join("node_modules/dep")).unwrap();
+        std::fs::write(card_path.join("node_modules/dep/index.js"), "installed\n").unwrap();
+        drop(card);
+        rig.ws.finish("j1", now);
+        let v1 = rig
+            .ws
+            .prepare(&job("j2", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let v1_path = v1.path().to_path_buf();
+        drop(v1);
+        rig.ws.finish("j2", now);
+        let mut other = job("j3", "implement", 1);
+        other.run_id = "run-2".into();
+        let kept = rig.ws.prepare(&other, &project(&rig), &rig.art).unwrap();
+        let kept_path = kept.path().to_path_buf();
+        drop(kept);
+        rig.ws.finish("j3", now);
+        let branch = "codex/swarm-worker-1-j1-attempt-1";
+        assert!(in_mirror(&rig, branch));
+        assert_eq!(rig.ws.held_runs(), ["run-1", "run-2"]);
+
+        let report = rig.ws.cleanup(
+            &states(&[("run-1", RunState::Ended), ("run-2", RunState::Active)]),
+            &cleanup_policy(false),
+            now,
+        );
+        assert!(!card_path.exists() && !v1_path.exists(), "{report:?}");
+        let removed: Vec<&PathBuf> = report.removed.iter().map(|(p, _)| p).collect();
+        assert!(
+            removed.contains(&&card_path) && removed.contains(&&v1_path),
+            "{report:?}"
+        );
+        assert!(report.bytes() > 0);
+        assert!(
+            !rig.dir.path().join("worktrees/demo/run-1").exists(),
+            "the run directory went"
+        );
+        assert!(kept_path.exists(), "a run that can continue keeps its worktree");
+        assert!(!warm.join("cards/.wtlocks/run-1.wtlock").exists(), "its lock file went");
+        assert!(
+            !in_mirror(&rig, branch),
+            "the mirror's copy of a branch the enrolled repository has went"
+        );
+        assert_eq!(report.branches, [branch.to_string()]);
+        for name in [WARM_WORKTREES, JOB_WORKTREES] {
+            let entries = rig.ws.registry().load(name);
+            assert!(!entries.contains_key(&card_path.to_string_lossy().into_owned()));
+            assert!(!entries.contains_key(&v1_path.to_string_lossy().into_owned()));
+        }
+        // The card's work, saved: the untracked file, never the installed dependency; it applies to the enrolled
+        // repository's commit it was saved against.
+        assert_eq!(report.saved.len(), 1, "{report:?}");
+        let patch = &report.saved[0];
+        assert!(patch.ends_with("ended-run-work/demo/run-1/run-1.patch"), "{patch:?}");
+        let text = std::fs::read_to_string(patch).unwrap();
+        assert!(text.contains("unsaved.txt") && text.contains("+mine"), "{text}");
+        assert!(!text.contains("node_modules"), "{text}");
+        assert!(patch.with_extension("json").is_file());
+        rig.ws
+            .git()
+            .git(rig.repo.path(), &["apply", "--check", &path_arg(patch)])
+            .unwrap();
+        assert_eq!(rig.ws.held_runs(), ["run-2"]);
+        // A second pass finds nothing more to do.
+        let again = rig
+            .ws
+            .cleanup(&states(&[("run-2", RunState::Active)]), &cleanup_policy(false), now);
+        assert!(again.removed.is_empty() && again.saved.is_empty(), "{again:?}");
+    }
+
+    // A dry run reports what would go, with its bytes, and changes nothing: no worktree, entry, branch or saved work.
+    #[test]
+    fn a_cleanup_dry_run_reports_what_would_go_and_removes_nothing() {
+        use super::super::retention::RunState;
+        let rig = rig(false);
+        let now = kordlet_proc::clock::wall_us();
+        let card = rig
+            .ws
+            .prepare(&warm_job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let card_path = card.path().to_path_buf();
+        std::fs::write(card_path.join("unsaved.txt"), "mine\n").unwrap();
+        drop(card);
+        rig.ws.finish("j1", now);
+        let report = rig
+            .ws
+            .cleanup(&states(&[("run-1", RunState::Ended)]), &cleanup_policy(true), now);
+        assert!(report.dry_run);
+        assert_eq!(report.removed.len(), 1, "{report:?}");
+        assert_eq!(report.removed[0].0, card_path);
+        assert!(report.removed[0].1 > 0);
+        assert_eq!(
+            report.saved,
+            std::slice::from_ref(&card_path),
+            "the worktree whose work would be saved"
+        );
+        assert_eq!(report.branches, ["codex/swarm-worker-1-j1-attempt-1".to_string()]);
+        assert!(card_path.join("unsaved.txt").is_file());
+        assert!(in_mirror(&rig, "codex/swarm-worker-1-j1-attempt-1"));
+        assert!(
+            rig.ws
+                .registry()
+                .load(WARM_WORKTREES)
+                .contains_key(&card_path.to_string_lossy().into_owned())
+        );
+        assert!(!rig.dir.path().join("state/ended-run-work").exists());
+    }
+
+    // A worktree a step holds is never touched, even when its run has ended; it goes on a later pass, once free. A run the
+    // controller does not know goes only after the orphan ceiling, and one it said nothing of never.
+    #[test]
+    fn a_held_worktree_stays_and_an_unknown_run_waits_for_the_orphan_ceiling() {
+        use super::super::retention::RunState;
+        let rig = rig(false);
+        let now = kordlet_proc::clock::wall_us();
+        let card = rig
+            .ws
+            .prepare(&warm_job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let card_path = card.path().to_path_buf();
+        let report = rig
+            .ws
+            .cleanup(&states(&[("run-1", RunState::Ended)]), &cleanup_policy(false), now);
+        assert!(card_path.is_dir());
+        assert_eq!(report.kept, [(card_path.clone(), "a step holds it".to_string())]);
+        drop(card);
+        rig.ws.finish("j1", now);
+        let unknown = states(&[("run-1", RunState::Unknown)]);
+        let report = rig.ws.cleanup(&unknown, &cleanup_policy(false), later(now, 13));
+        assert!(card_path.is_dir() && report.removed.is_empty(), "{report:?}");
+        let report = rig
+            .ws
+            .cleanup(&BTreeMap::new(), &cleanup_policy(false), later(now, 400));
+        assert!(
+            card_path.is_dir() && report.removed.is_empty(),
+            "no answer, nothing removed"
+        );
+        let report = rig.ws.cleanup(&unknown, &cleanup_policy(false), later(now, 15));
+        assert!(!card_path.exists(), "{report:?}");
+        assert!(report.saved.is_empty(), "a clean worktree has nothing to save");
+    }
+
+    // Work that cannot be saved as a patch (here a nested repository) keeps the worktree's source, retained for the
+    // owner, and only its ignored build output goes.
+    #[test]
+    fn work_that_cannot_be_saved_keeps_its_source_and_loses_only_its_build_output() {
+        use super::super::retention::RunState;
+        let rig = rig(false);
+        let now = kordlet_proc::clock::wall_us();
+        let card = rig
+            .ws
+            .prepare(&warm_job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let card_path = card.path().to_path_buf();
+        drop(card);
+        rig.ws.finish("j1", now);
+        let nested = card_path.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        session_git(&nested, &["init", "-q"]);
+        std::fs::write(nested.join("f"), "x").unwrap();
+        session_git(&nested, &["add", "f"]);
+        session_git(
+            &nested,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "n",
+            ],
+        );
+        session_git(&card_path, &["add", "nested"]);
+        std::fs::write(card_path.join(".gitignore"), "target/\n").unwrap();
+        std::fs::create_dir_all(card_path.join("target/debug")).unwrap();
+        std::fs::write(card_path.join("target/debug/out"), "built").unwrap();
+        let report = rig
+            .ws
+            .cleanup(&states(&[("run-1", RunState::Ended)]), &cleanup_policy(false), now);
+        assert!(report.removed.is_empty() && report.saved.is_empty(), "{report:?}");
+        assert_eq!(report.kept.len(), 1, "{report:?}");
+        assert!(report.kept[0].1.contains("nested repository"), "{report:?}");
+        assert!(!card_path.join("target").exists(), "the ignored build output went");
+        assert!(card_path.join(".gitignore").is_file() && nested.join("f").is_file());
+        let entry = &rig.ws.registry().load(WARM_WORKTREES)[&card_path.to_string_lossy().into_owned()];
+        assert_eq!(entry.retained, Some(true));
+        let saved = rig.dir.path().join("state/ended-run-work/demo/run-1");
+        assert!(!saved.join("run-1.patch").exists() && !saved.join("run-1.patch.partial").exists());
+        let status = rig.ws.git().git(&card_path, &["status", "--porcelain"]).unwrap();
+        assert!(status.text().contains("?? .gitignore"), "{}", status.text());
+    }
+
+    // The sweep, whatever the runs' states: lock files whose worktree is gone and empty run directories left alone for
+    // an hour, saved work past its retention, and this worker's attempt branches in the mirror that the enrolled
+    // repository has and no worktree names. A branch the enrolled repository lacks, or one a worktree still names,
+    // stays; so does a fresh lock file.
+    #[test]
+    fn the_sweep_removes_stale_locks_empty_run_directories_expired_work_and_redundant_mirror_branches() {
+        use super::super::retention::RunState;
+        let rig = rig(false);
+        let now = kordlet_proc::clock::wall_us();
+        rig.ws
+            .set_enrolled_roots(BTreeMap::from([("demo".to_string(), rig.repo.path().to_path_buf())]));
+        let card = rig
+            .ws
+            .prepare(&warm_job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        drop(card);
+        rig.ws.finish("j1", now);
+        let worktrees = rig.dir.path().join("worktrees");
+        let stale_lock = worktrees.join("demo/run-9/.wtlocks/j9-attempt-1.wtlock");
+        let warm_lock = worktrees.join(".warm/demo/cards/.wtlocks/run-8.wtlock");
+        for lock in [&stale_lock, &warm_lock] {
+            std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+            std::fs::write(lock, "").unwrap();
+        }
+        std::fs::create_dir_all(worktrees.join("demo/run-7")).unwrap();
+        std::fs::create_dir_all(worktrees.join("demo/run-6")).unwrap();
+        let saved = rig.dir.path().join("state/ended-run-work/demo/run-5/x.patch");
+        std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+        std::fs::write(&saved, "diff").unwrap();
+        let mirror = rig.dir.path().join("state/projects/demo/mirror.git");
+        let head = rig.repo.head().to_string();
+        let git = rig.ws.git();
+        git.git(&mirror, &["branch", "codex/swarm-worker-1-old-attempt-1", &head])
+            .unwrap();
+        git.git(
+            rig.repo.path(),
+            &["branch", "codex/swarm-worker-1-old-attempt-1", &head],
+        )
+        .unwrap();
+        git.git(&mirror, &["branch", "codex/swarm-worker-1-mine-attempt-1", &head])
+            .unwrap();
+        git.git(&mirror, &["branch", "codex/swarm-worker-2-other-attempt-1", &head])
+            .unwrap();
+        git.git(
+            rig.repo.path(),
+            &["branch", "codex/swarm-worker-2-other-attempt-1", &head],
+        )
+        .unwrap();
+
+        // Fresh: the lock files and run directories stay.
+        let active = states(&[("run-1", RunState::Active), ("run-6", RunState::Active)]);
+        let report = rig.ws.cleanup(&active, &cleanup_policy(false), now);
+        assert_eq!((report.locks, report.dirs), (0, 0), "{report:?}");
+        assert!(stale_lock.exists() && warm_lock.exists());
+        assert_eq!(report.branches, ["codex/swarm-worker-1-old-attempt-1".to_string()]);
+        assert!(
+            in_mirror(&rig, "codex/swarm-worker-1-j1-attempt-1"),
+            "a worktree names it"
+        );
+        assert!(
+            in_mirror(&rig, "codex/swarm-worker-1-mine-attempt-1"),
+            "the enrolled repository lacks it"
+        );
+        assert!(
+            in_mirror(&rig, "codex/swarm-worker-2-other-attempt-1"),
+            "another worker's"
+        );
+
+        let report = rig.ws.cleanup(&active, &cleanup_policy(false), later(now, 31));
+        // The two above, and the one the warm attempt took at its v1 path and left when it finished.
+        assert_eq!(report.locks, 3, "{report:?}");
+        assert!(!stale_lock.exists() && !warm_lock.exists());
+        assert!(!worktrees.join("demo/run-1/.wtlocks/j1-attempt-1.wtlock").exists());
+        assert!(!worktrees.join("demo/run-9").exists() && !worktrees.join("demo/run-7").exists());
+        assert!(worktrees.join("demo/run-6").is_dir(), "an active run's directory stays");
+        assert_eq!(report.expired, std::slice::from_ref(&saved));
+        assert!(!saved.exists());
+        assert!(
+            worktrees.join(".warm/demo/cards/run-1").is_dir(),
+            "an active run's worktree stays"
+        );
+    }
 }

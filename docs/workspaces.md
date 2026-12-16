@@ -25,6 +25,21 @@ Installed dependencies (`node_modules`, `.kordlet-dependencies`) never count as
 changes. Checkouts made by an older worker count from their creation and go a
 day after the window.
 
+Once the controller says a run can no longer continue (its card is done or in
+Trash, the run completed or was cancelled, or the card has a newer run), the
+worker's cleanup (`[cleanup]`, on by default, every 20 minutes) removes what the
+run left: its job and warm card checkouts with their build output, their lock
+files and run directory, and the attempt branches in the project's mirror that
+the enrolled repository already has. A kept checkout's uncommitted work is saved
+first as a binary patch under `state_dir/ended-run-work/<project>/<run>/` (with
+a `.json` naming the commit it applies to), kept 30 days. A checkout whose work
+cannot be saved (a nested repository, or a patch over 64 MiB) loses only its
+ignored build output and stays listed. A checkout a running step holds, and one
+whose attempt branch is not in the enrolled repository yet, are never removed.
+Leftovers of runs the controller no longer knows go two weeks after their last
+use. `[cleanup.card_target]` keeps the projects' shared Test build directory
+under a budget; see `examples/worker.example.toml`.
+
 For Windows, place both the enrolled project clone (`projects.<id>.root`) and
 `worktree_dir` under a normal Development folder that the existing Codex sandbox
 can access. Git worktrees use their primary clone's Git metadata, so relocating

@@ -1,0 +1,12 @@
+# Rust tests added by work package WORKTREE-CLEANUP-01 (the worker removes what the runs it served left once the
+# controller says they can no longer continue: worktrees with their build output, lock files, run directories and
+# redundant mirror branches, uncommitted work saved as a patch first; it sweeps orphans and keeps the cards' shared
+# build directory under a budget under its builds' lock; a heartbeat's `runs_asked` is answered with the runs' states),
+# per crate.
+package = "WORKTREE-CLEANUP-01"
+
+[added]
+kordlet-domain = 3
+kordlet-targets = 7
+kordlet-worker = 1
+kordlet-cli = 1
