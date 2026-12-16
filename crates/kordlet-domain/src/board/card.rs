@@ -5843,8 +5843,9 @@ mod tests {
     }
 
     // The body's publish_mode decides how a card publishes: verify publishes nothing, idea_branch makes an idea of one
-    // in any project that merges, and per_card keeps today's card, except that in an idea_branch project it opens a
-    // pull request into its target and merges nothing. Bad values and an idea the card cannot be are refused.
+    // in any project that merges, and per_card keeps a card of its own, which in an idea_branch project merges into
+    // its target by its own auto-merge and otherwise waits for the owner's merge. Bad values and an idea the card
+    // cannot be are refused.
     #[test]
     fn a_cards_publish_mode_decides_how_it_publishes() {
         let mut w = idea_project();

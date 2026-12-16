@@ -1342,8 +1342,9 @@ pub fn for_card(
 }
 
 /// IDEAS-01: the one attention item of an idea whose card stopped (`needs_owner`): retry the card, finish the idea
-/// without it, or re-plan the rest, each through `POST /api/v1/brainstorms/<id>/idea`. `None` for any other idea,
-/// and while the brainstorm re-plans.
+/// without it, or re-plan the rest, each through `POST /api/v1/brainstorms/<id>/idea`; for its stopped finish card
+/// (`stopped.finish`), retry it, re-plan the rest or abandon the idea. An idea of one card made on its own has no
+/// re-plan. `None` for any other idea, and while the brainstorm re-plans.
 pub fn for_idea(public: &Value) -> Option<Value> {
     let idea = public.get("idea").filter(|i| i.is_object())?;
     if text(idea, "status") != "needs_owner" || truthy(idea.get("replanning").unwrap_or(&Value::Null)) {
@@ -1370,6 +1371,36 @@ pub fn for_idea(public: &Value) -> Option<Value> {
             json!({"action": "finish_without"}),
         )
     };
+    let replan = || call(action("replan", "Re-plan the rest"), &path, json!({"action": "replan"}));
+    // The finish card is the idea's pull request: it is retried, or the idea is re-planned or abandoned, never
+    // finished without (the controller refuses that).
+    if truthy(stopped.get("finish").unwrap_or(&Value::Null)) {
+        let mut abandon = call(
+            action("abandon", "Abandon the idea"),
+            &path,
+            json!({"action": "abandon"}),
+        );
+        abandon.insert("danger".into(), json!(true));
+        let (actions, explanation) = if one_card {
+            (
+                vec![retry, abandon],
+                format!("“{title}” {why}. Retry it or abandon the idea; the idea waits until you choose."),
+            )
+        } else {
+            (
+                vec![retry, replan(), abandon],
+                format!(
+                    "“{title}” {why}. Retry it, re-plan the rest or abandon the idea; the idea waits until you choose."
+                ),
+            )
+        };
+        return Some(
+            json!({"level": "error", "title": "The finish card of this idea needs you",
+            "explanation": explanation,
+            "card_id": stopped.get("card_id").cloned().unwrap_or(Value::Null),
+            "actions": actions.into_iter().map(Value::Object).collect::<Vec<_>>()}),
+        );
+    }
     let (actions, explanation) = if one_card {
         (
             vec![retry, without("Close the idea")],
@@ -1377,11 +1408,7 @@ pub fn for_idea(public: &Value) -> Option<Value> {
         )
     } else {
         (
-            vec![
-                retry,
-                without("Finish without it"),
-                call(action("replan", "Re-plan the rest"), &path, json!({"action": "replan"})),
-            ],
+            vec![retry, without("Finish without it"), replan()],
             format!(
                 "“{title}” {why}. Retry it, finish the idea without it, or re-plan what is left; the idea waits until you choose."
             ),

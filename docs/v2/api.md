@@ -74,10 +74,11 @@ optimistically.
 Most read routes are for the owner only.
 
 **Ideas (IDEAS-01).** A merge step of an idea carries `publish_mode` `idea_branch` (a card landing in its idea
-branch, with `idea_head`, the branch head the controller recorded or `null`) or `idea_pull_request` (the finish card's
-one pull request, with `pull_request {title, body}`, `pr_auto_merge`, `ci_autofix`, `idea_lease`, and for an
-abandoned idea `idea_followup: "disable_auto_merge"`, which may run on a finished run and only turns GitHub's
-auto-merge off); the finish review step carries `review_output: "pull_request"` and answers `pr_title` and
+branch, with `idea_head`, the branch head the controller recorded when a worker claimed it, or `null`) or
+`idea_pull_request` (the finish card's one pull request, with `pull_request {title, body}`, `pr_auto_merge`,
+`ci_autofix`, `idea_lease`, and `idea_followup: "disable_auto_merge"` when it only turns GitHub's auto-merge off: for
+an abandoned idea, after the owner turned auto-merge off, or before more cards land; it may run on a finished or
+stopped run, and its `project_config.idea_branches` keeps a closed idea's branch); the finish review step carries `review_output: "pull_request"` and answers `pr_title` and
 `pr_body`. `GET /api/v2/machines/queue` shows a merge step no machine may publish as
 `queued.publisher_unavailable`, naming the pinned publisher when the step or project has one. The receipts and the controller's reading of the pull request are in
 [ideas](ideas.md#worker-contract).
@@ -234,7 +235,9 @@ plan ([ideas](ideas.md)). The routes are the hub's (`/api/v1`):
   taken on an out-of-date view reaches no other card. `retry` with the `card_id` of a dropped card brings it back
   while the idea is live. A setting sent to a `merged` or `closed` idea is refused (`409`). Turning `pr_auto_merge`
   off while GitHub's auto-merge is on shows the idea's `pr.auto_merge` as `turning_off` until the worker confirms it
-  off. Answers `{"draft": ...}`.
+  off; `retry` of a card other than the finish card, bringing a dropped card back and `replan` turn it off the same
+  way first, and are refused (`409`) while it may be on and no merge step of the finish card can turn it off.
+  `finish_without` is refused (`409`) for a stopped finish card. Answers `{"draft": ...}`.
 
 A card of an idea carries `idea_id` (the draft id) and `idea`, `{draft_id, branch, target_branch, status, landed,
 total, pr}`, in `GET /api/v2/cards[/<id>]` and in the hub's card reads; `pr` is `{number, url, state, checks,

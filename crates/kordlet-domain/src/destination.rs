@@ -250,12 +250,77 @@ pub fn handle_moved_with(
     // change (the target merged into the idea branch) onto the new target.
     if crate::idea_finish::finish_of_run(ctx.view, &run.to_v1()).is_some() {
         let mut work = crate::board::card::Work::new(ctx);
-        crate::idea_finish::destination_moved(&crate::board::completion::Live, &mut work, run.id())?;
+        crate::idea_finish::destination_moved(&BoardSeams(seams), &mut work, run.id())?;
         return Ok(work.finish().events);
     }
     let mut work = Work::new(ctx);
     moved_in(&mut work, run.id(), step.id(), moved, owner, seams)?;
     Ok(work.events)
+}
+
+/// The board's seams for an idea's finish run, from the seams the destination handling was given: its step queue,
+/// plan checks and structured verdicts are the given ones; what they do not cover (starting and cancelling a run,
+/// finishing one, a plan's single step and the delegation reads) is the engine's.
+struct BoardSeams<'s>(&'s Seams);
+
+impl crate::board::completion::Seams for BoardSeams<'_> {
+    fn submit(&self, ctx: &mut Ctx<'_>, body: Map<String, Value>, lane_context: Value) -> Result<Decision, Rejection> {
+        crate::board::completion::Live.submit(ctx, body, lane_context)
+    }
+
+    fn cancel(&self, ctx: &mut Ctx<'_>, run: &Run) -> Result<Decision, Rejection> {
+        crate::board::completion::Live.cancel(ctx, run)
+    }
+
+    fn queue_step(
+        &self,
+        ctx: &mut Ctx<'_>,
+        run: &Run,
+        stage: &str,
+        prompt: &str,
+        opts: crate::pipeline::StepOptions,
+    ) -> Result<(Step, Vec<NewEvent>), Rejection> {
+        (self.0.queue_step)(ctx, run, stage, prompt, opts)
+    }
+
+    fn finish_run(
+        &self,
+        ctx: &mut Ctx<'_>,
+        run: &Run,
+        status: crate::entities::run::RunStatus,
+        summary: &str,
+        cause: Option<crate::entities::run::BlockCause>,
+    ) -> Vec<NewEvent> {
+        crate::board::completion::Live.finish_run(ctx, run, status, summary, cause)
+    }
+
+    fn validate_plan(
+        &self,
+        plan: &Map<String, Value>,
+        allowed: &[String],
+    ) -> Result<Vec<Map<String, Value>>, Rejection> {
+        (self.0.validate_plan)(plan, allowed)
+    }
+
+    fn single_step(&self, plan: Map<String, Value>, project: &Value) -> Map<String, Value> {
+        crate::board::completion::Live.single_step(plan, project)
+    }
+
+    fn structured(&self, result: &Map<String, Value>) -> Result<Map<String, Value>, Rejection> {
+        (self.0.structured)(result)
+    }
+
+    fn after_completion(&self, ctx: &mut Ctx<'_>, run: &Run) -> Vec<NewEvent> {
+        crate::board::completion::Live.after_completion(ctx, run)
+    }
+
+    fn carried_review(&self, view: &dyn View, config: &Config, run: &Run) -> Option<Step> {
+        crate::board::completion::Live.carried_review(view, config, run)
+    }
+
+    fn resolve_delegate(&self, view: &dyn View, config: &Config, run: &Run) -> Result<Option<Run>, Rejection> {
+        crate::board::completion::Live.resolve_delegate(view, config, run)
+    }
 }
 
 fn moved_in(

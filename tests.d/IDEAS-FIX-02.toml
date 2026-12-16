@@ -1,0 +1,7 @@
+# Idea fixes: abandoned ideas turn GitHub's auto-merge off, one landing at a time at the claimed head, no landing into an auto-merging pull request, a moved target under GitHub's auto-merge, a stopped finish card's actions and restart limits.
+package = "IDEAS-FIX-02"
+
+[added]
+kordlet-domain = 9
+kordlet-targets = 1
+kordlet-worker = 1

@@ -219,6 +219,95 @@ pub fn of_card(view: &dyn View, card: &Value) -> Option<Idea> {
     (same && idea.live() && landing_refusal(view, card).is_none()).then_some(idea)
 }
 
+/// Whether GitHub's auto-merge of the idea's open pull request may be on: the pull request is open and its
+/// `pr.auto_merge` is [`AUTO_MERGE_ENABLED`] or [`AUTO_MERGE_TURNING_OFF`].
+pub fn auto_merge_may_be_on(idea: &Idea) -> bool {
+    idea.pr().get("state").and_then(Value::as_str) == Some("open")
+        && matches!(idea.pr_auto_merge(), AUTO_MERGE_ENABLED | AUTO_MERGE_TURNING_OFF)
+}
+
+/// Whether a step is a finish run's merge step queued only to turn GitHub's auto-merge off ([`FOLLOWUP_DISABLE`]).
+pub fn is_disable_followup(job: &Value) -> bool {
+    job.get("stage").and_then(Value::as_str) == Some("merge")
+        && crate::publication::state::idea_pull_request(job)
+        && job.get(FOLLOWUP_KEY).and_then(Value::as_str) == Some(FOLLOWUP_DISABLE)
+        && job.get(AUTO_MERGE_KEY) != Some(&Value::Bool(true))
+}
+
+/// The idea branch entry (`{draft_id, target_branch, head, status}`) a follow-up that only turns GitHub's auto-merge
+/// off needs in its project's `idea_branches` when its idea is no longer live, keyed by the branch: only the branch
+/// of its own finish lineage's idea, of the run's project. `None` for any other step.
+pub fn followup_branch(view: &dyn View, run: &Value, job: &Value) -> Option<(String, Value)> {
+    if !is_disable_followup(job) {
+        return None;
+    }
+    let found = finish_lineage(view, run)?;
+    if run.get("project").and_then(Value::as_str) != Some(found.project.as_str()) {
+        return None;
+    }
+    let entry = json!({"draft_id": found.draft_id, "target_branch": found.target(),
+        "head": found.doc.get("head").cloned().unwrap_or(Value::Null), "status": found.status()});
+    Some((found.branch().to_string(), entry))
+}
+
+/// Adds [`followup_branch`] to an effective project policy (its [`crate::ideas::PROJECT_IDEAS_KEY`]) when the policy
+/// does not list that branch: an abandoned or merged idea's pull request can still have GitHub's auto-merge turned
+/// off. Nothing else ever publishes into a branch that is no live idea's.
+pub fn with_followup_branch(view: &dyn View, project: &mut Map<String, Value>, run: &Value, job: &Value) {
+    let Some((branch, entry)) = followup_branch(view, run, job) else {
+        return;
+    };
+    let ideas = project
+        .entry(crate::ideas::PROJECT_IDEAS_KEY.to_string())
+        .or_insert_with(|| json!({}));
+    if let Some(ideas) = ideas.as_object_mut() {
+        ideas.entry(branch).or_insert(entry);
+    }
+}
+
+/// Whether a card's landing in its idea branch waits: while GitHub's auto-merge of the idea's open pull request may
+/// be on (a card landing now would join a pull request GitHub may merge untested), and while another landing of the
+/// same idea is with a worker (each landing names the idea head it descends from, [`claim_head`]).
+pub fn landing_held(view: &dyn View, step: &crate::entities::step::Step) -> bool {
+    let job = step.to_v1();
+    if step.stage() != "merge" || !crate::publication::state::idea_branch(&job) {
+        return false;
+    }
+    let Some(run) = view.run(step.run_id()).map(|r| r.to_v1()) else {
+        return false;
+    };
+    let Some(found) = of_run(view, &run) else {
+        return false;
+    };
+    if auto_merge_may_be_on(&found) {
+        return true;
+    }
+    found
+        .cards()
+        .iter()
+        .filter_map(|id| view.card(id).map(|c| c.to_v1()))
+        .filter_map(|card| card.get("run_id").and_then(Value::as_str).map(str::to_string))
+        .flat_map(|run_id| view.steps_of_run(&run_id))
+        .any(|other| {
+            let doc = other.to_v1();
+            other.id() != step.id()
+                && other.stage() == "merge"
+                && doc.get("status").and_then(Value::as_str) == Some("running")
+                && crate::publication::state::idea_branch(&doc)
+        })
+}
+
+/// The idea branch head a landing claimed now names ([`IDEA_HEAD_KEY`]): the head the controller recorded for the
+/// run's live idea at the claim, not when the step was queued, so a card queued before another one landed names the
+/// head that landing left. `None` for a step that is no landing.
+pub fn claim_head(view: &dyn View, run: &Value, job: &Value) -> Option<Value> {
+    if job.get("stage").and_then(Value::as_str) != Some("merge") || !crate::publication::state::idea_branch(job) {
+        return None;
+    }
+    let found = of_run(view, run)?;
+    Some(found.head().map_or(Value::Null, |h| json!(h)))
+}
+
 /// Whether a card is an idea's finish card by its origin (`origin.source` = [`FINISH_SOURCE`]).
 pub fn is_finish_card(card: &Value) -> bool {
     card.get("origin").and_then(|o| o.get("source")).and_then(Value::as_str) == Some(FINISH_SOURCE)
@@ -498,6 +587,7 @@ pub(crate) fn maybe_finish(seams: &dyn Seams, work: &mut Work<'_, '_>, draft_id:
         drop(view);
         let mut changes = Map::new();
         changes.insert("status".to_string(), json!("finishing"));
+        changes.insert("followups".to_string(), json!(0));
         let event = put(&idea, changes, work.now());
         work.push(Some(event));
         return restart_finish(seams, work, &existing, &head);
@@ -648,6 +738,17 @@ pub(crate) fn finish_merge(view: &dyn View, idea: &Idea) -> Option<(Doc, Doc)> {
     Some((run, step))
 }
 
+/// The finish card's merge step that publishes its pull request: the one that published (or last tried to), else one
+/// of its current run queued that no worker took yet.
+fn finish_step(view: &dyn View, idea: &Idea) -> Option<(Doc, Doc)> {
+    if let Some(found) = finish_merge(view, idea) {
+        return Some(found);
+    }
+    let step = finish_queued_in(view, idea)?;
+    let run = doc_of(view.run(text(&step, "run_id")?)?.to_v1());
+    Some((run, step))
+}
+
 /// Whether a step is waiting for or held by a worker.
 fn step_active(step: &Doc) -> bool {
     matches!(text(step, "status"), Some("queued" | "running"))
@@ -698,6 +799,10 @@ pub(crate) fn requeue(work: &mut Work<'_, '_>, step: &Doc, auto_merge: bool, fol
 /// Sets a queued (not yet claimed) finish merge step's auto-merge to the idea's: the owner changed it before a
 /// worker took the step.
 pub(crate) fn retune(work: &mut Work<'_, '_>, step: &Doc, auto_merge: bool) {
+    // A follow-up that only turns GitHub's auto-merge off stays one: the next publication takes the setting.
+    if text(step, FOLLOWUP_KEY) == Some(FOLLOWUP_DISABLE) {
+        return;
+    }
     if text(step, "status") == Some("queued") && step.get(AUTO_MERGE_KEY) != Some(&json!(auto_merge)) {
         let mut job = step.clone();
         job.insert(AUTO_MERGE_KEY.to_string(), json!(auto_merge));
@@ -718,9 +823,9 @@ fn block(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, summary: &str
 }
 
 /// The finish lineage's merge step ended with a receipt. Its idea decides: a live idea records the pull request
-/// ([`pull_request_result`]); a merged idea completes the card; a closed (abandoned) one records what GitHub showed,
-/// turns GitHub's auto-merge off when it is still on, and otherwise stops the run, so a finish card never
-/// publishes outside its idea.
+/// ([`pull_request_result`]); a merged idea completes the card; a closed (abandoned) one, and a follow-up that only
+/// turned GitHub's auto-merge off, record what GitHub showed, turn GitHub's auto-merge off when it is still on, and
+/// otherwise stop the run, so a finish card never publishes outside its idea.
 pub(crate) fn finish_result(
     seams: &dyn Seams,
     work: &mut Work<'_, '_>,
@@ -757,11 +862,17 @@ pub(crate) fn finish_result(
             found.target(),
             &head,
         )
-        && proof.get("pr_number").and_then(Value::as_u64) == found.pr_number();
-    if found.status() == "merged" && !Run::from_v1(&Value::Object(run)).is_ok_and(|r| r.is_terminal()) {
+        // The idea's pull request, or the first one of a publication that was running when the idea closed.
+        && found
+            .pr_number()
+            .is_none_or(|n| proof.get("pr_number").and_then(Value::as_u64) == Some(n));
+    let terminal = Run::from_v1(&Value::Object(run)).is_ok_and(|r| r.is_terminal());
+    if found.status() == "merged" && !terminal {
         let pr = found.pr();
         return finish_card_done(seams, work, run_id, &pr_proof(&pr), true);
     }
+    // GitHub merged a live idea's pull request before the follow-up turned its auto-merge off: the idea is merged.
+    let merged_now = merged && found.live();
     if merged || opened {
         let checks = if merged {
             "passed"
@@ -773,7 +884,16 @@ pub(crate) fn finish_result(
             "pr".to_string(),
             pr_record(&found, &proof, if merged { "merged" } else { "open" }, checks),
         );
+        if merged_now {
+            changes.insert("status".to_string(), json!("merged"));
+        }
         work.push(Some(put(&found, changes, work.now())));
+    }
+    if merged_now {
+        if terminal {
+            return Ok(());
+        }
+        return finish_card_done(seams, work, run_id, &proof, true);
     }
     let still_on = opened && proof.get("auto_merge") == Some(&Value::Bool(true));
     let tries = found.count("followups");
@@ -791,7 +911,7 @@ pub(crate) fn finish_result(
                 &step,
                 false,
                 FOLLOWUP_DISABLE,
-                "GitHub's auto-merge is still on for the abandoned idea's pull request",
+                "GitHub's auto-merge of the idea's pull request is still on",
             );
             return Ok(());
         }
@@ -801,7 +921,14 @@ pub(crate) fn finish_result(
             "The idea was abandoned, but GitHub's auto-merge of its pull request could not be turned off; turn it off on GitHub"
         }
         "closed" => "The idea was abandoned, so its finish card publishes nothing more",
-        _ => "The idea is no longer open, so its finish card publishes nothing more",
+        _ if !found.live() => "The idea is no longer open, so its finish card publishes nothing more",
+        // A live idea's follow-up (the owner turned auto-merge off, or more cards land first).
+        _ if still_on => {
+            "GitHub's auto-merge of the idea's pull request could not be turned off; turn it off on GitHub"
+        }
+        _ => {
+            "GitHub's auto-merge of the idea's pull request is off; the finish card publishes again when it runs again"
+        }
     };
     block(seams, work, run_id, summary, None);
     Ok(())
@@ -960,9 +1087,9 @@ fn finish_card_done(
 
 /// The owner changed the idea's auto-merge (`pr_auto_merge`) to `on`, after the change was written. Turned off while
 /// GitHub's auto-merge is on: the idea shows it `turning_off` and the finish run's merge step turns it off (queued
-/// again when it waits, or changed before a worker takes it). Turned on: a waiting merge step is queued again to turn
-/// it on, and a finish card that finished with its pull request open starts again (its run tests, reviews and
-/// publishes with auto-merge).
+/// again when it waits, changed before a worker takes it, or, when the run stopped or ended, queued again only to turn
+/// it off). Turned on: a waiting merge step is queued again to turn it on, and a finish card that finished with its
+/// pull request open starts again (its run tests, reviews and publishes with auto-merge).
 pub(crate) fn auto_merge_changed(
     seams: &dyn Seams,
     work: &mut Work<'_, '_>,
@@ -1001,10 +1128,24 @@ pub(crate) fn auto_merge_changed(
             "The owner turned the idea's auto-merge off"
         };
         requeue(work, &step, on, "", reason);
-    } else if status == "completed" && on && found.pr().get("state").and_then(Value::as_str) == Some("open") {
+    } else if !on && !step_active(&step) && auto_merge_may_be_on(&found) {
+        // The run stopped or ended with GitHub's auto-merge on: its merge step is queued again only to turn it off.
+        requeue(
+            work,
+            &step,
+            false,
+            FOLLOWUP_DISABLE,
+            "The owner turned the idea's auto-merge off",
+        );
+    } else if status == "completed"
+        && on
+        && found.status() == "pr_open"
+        && found.pr().get("state").and_then(Value::as_str) == Some("open")
+    {
         let head = found.head().unwrap_or_default().to_string();
         let mut changes = Map::new();
         changes.insert("status".to_string(), json!("finishing"));
+        changes.insert("followups".to_string(), json!(0));
         update(work, draft_id, changes);
         let card_id = found.finish_card_id().unwrap_or_default().to_string();
         return restart_finish(seams, work, &card_id, &head);
@@ -1014,7 +1155,10 @@ pub(crate) fn auto_merge_changed(
 
 /// The finish card's queued merge step that no worker took yet (its run has no pull request yet).
 fn finish_queued(work: &Work<'_, '_>, idea: &Idea) -> Option<Doc> {
-    let view = work.view();
+    finish_queued_in(&work.view(), idea)
+}
+
+fn finish_queued_in(view: &dyn View, idea: &Idea) -> Option<Doc> {
     let card = view.card(idea.finish_card_id()?)?.to_v1();
     let run_id = card.get("run_id")?.as_str()?.to_string();
     view.steps_of_run(&run_id).into_iter().find_map(|s| {
@@ -1024,9 +1168,11 @@ fn finish_queued(work: &Work<'_, '_>, idea: &Idea) -> Option<Doc> {
 }
 
 /// The owner abandoned the idea (after the change was written). Its finish card stops: when GitHub's auto-merge of
-/// the pull request is on, the finish run's merge step is queued once more only to turn it off (the idea shows
-/// `turning_off`) and the run stops on its result; otherwise a finish run that has not ended stops now. Every card of
-/// the idea whose merge into the idea branch no worker took yet stops too.
+/// the pull request may be on (`enabled`, or still `turning_off`), the finish run's merge step only turns it off: one
+/// queued becomes that follow-up, one that ended is queued again as it (the idea shows `turning_off`), and the run
+/// stops on its result; one a worker holds ends with a receipt that is taken for the closed idea and turns it off
+/// from there ([`finish_result`]). Otherwise a finish run that has not ended stops now. Every card of the idea whose
+/// merge into the idea branch no worker took yet stops too.
 pub(crate) fn abandoned(seams: &dyn Seams, work: &mut Work<'_, '_>, draft_id: &str) -> Result<(), Rejection> {
     let Some(found) = fresh(work, draft_id) else {
         return Ok(());
@@ -1047,34 +1193,21 @@ pub(crate) fn abandoned(seams: &dyn Seams, work: &mut Work<'_, '_>, draft_id: &s
             block(seams, work, &run_id, reason, None);
         }
     }
-    let open = found.pr().get("state").and_then(Value::as_str) == Some("open");
-    let enabled = open && found.pr_auto_merge() == AUTO_MERGE_ENABLED;
-    if let Some((run, step)) = finish_merge(&work.view(), &found) {
-        if enabled && !step_active(&step) {
-            let mut pr = found.pr();
-            pr["auto_merge"] = json!(AUTO_MERGE_TURNING_OFF);
-            let mut changes = Map::new();
-            changes.insert("pr".to_string(), pr);
-            update(work, draft_id, changes);
-            requeue(
+    let stopped = "The idea was abandoned, so its finish card publishes nothing more";
+    if let Some((run, step)) = finish_step(&work.view(), &found) {
+        if text(&step, "status") == Some("running") {
+            return Ok(());
+        }
+        if auto_merge_may_be_on(&found) {
+            turn_off_auto_merge(
                 work,
-                &step,
-                false,
-                FOLLOWUP_DISABLE,
+                draft_id,
                 "The owner abandoned the idea; GitHub's auto-merge is turned off",
             );
             return Ok(());
         }
-        if !step_active(&step) {
-            let run_id = text(&run, "id").unwrap_or_default().to_string();
-            block(
-                seams,
-                work,
-                &run_id,
-                "The idea was abandoned, so its finish card publishes nothing more",
-                None,
-            );
-        }
+        let run_id = text(&run, "id").unwrap_or_default().to_string();
+        block(seams, work, &run_id, stopped, None);
         return Ok(());
     }
     let run_id = found
@@ -1087,16 +1220,71 @@ pub(crate) fn abandoned(seams: &dyn Seams, work: &mut Work<'_, '_>, draft_id: &s
             .iter()
             .any(|s| text(s, "stage") == Some("merge") && text(s, "status") == Some("running"));
         if !running {
-            block(
-                seams,
-                work,
-                &run_id,
-                "The idea was abandoned, so its finish card publishes nothing more",
-                None,
-            );
+            block(seams, work, &run_id, stopped, None);
         }
     }
     Ok(())
+}
+
+/// Turns GitHub's auto-merge of the idea's open pull request off through the finish card's merge step: one queued
+/// becomes the follow-up that only turns it off, one that ended is queued again as that follow-up, and the idea shows
+/// `turning_off`. `false` when no merge step can carry it (the finish card has none, or a worker holds it).
+fn turn_off_auto_merge(work: &mut Work<'_, '_>, draft_id: &str, reason: &str) -> bool {
+    let Some(found) = fresh(work, draft_id) else {
+        return false;
+    };
+    let Some((_, step)) = finish_step(&work.view(), &found) else {
+        return false;
+    };
+    match text(&step, "status") {
+        Some("running") => return false,
+        Some("queued") => {
+            let mut job = step.clone();
+            job.insert(AUTO_MERGE_KEY.to_string(), json!(false));
+            job.insert(FOLLOWUP_KEY.to_string(), json!(FOLLOWUP_DISABLE));
+            work.put_step(&job);
+        }
+        _ => requeue(work, &step, false, FOLLOWUP_DISABLE, reason),
+    }
+    if found.pr_auto_merge() == AUTO_MERGE_ENABLED {
+        let mut pr = found.pr();
+        pr["auto_merge"] = json!(AUTO_MERGE_TURNING_OFF);
+        let mut changes = Map::new();
+        changes.insert("pr".to_string(), pr);
+        update(work, draft_id, changes);
+    }
+    true
+}
+
+/// Why the owner cannot let more cards land in the idea now (a dropped card brought back, a stopped card retried, a
+/// re-plan): GitHub's auto-merge of its open pull request may be on and no merge step of the finish card can turn it
+/// off first. `None` when cards may land, or when the finish card's merge step turns it off first
+/// ([`hold_pull_request`]); landings wait for that in any case ([`landing_held`]).
+pub fn reopen_refusal(view: &dyn View, draft_id: &str) -> Option<&'static str> {
+    let found = idea(view, draft_id)?;
+    if !auto_merge_may_be_on(&found) {
+        return None;
+    }
+    match finish_step(view, &found) {
+        Some((_, step)) if text(&step, "status") != Some("running") => None,
+        _ => Some(
+            "GitHub's auto-merge is on for the idea's open pull request, and its finish card has no merge step that can turn it off now; turn auto-merge off on GitHub, then try again",
+        ),
+    }
+}
+
+/// More cards are about to land in the idea (after the owner's change was written): while GitHub's auto-merge of its
+/// open pull request may be on, the finish card's merge step turns it off first, and the cards' landings wait until
+/// the idea shows it off ([`landing_held`]).
+pub(crate) fn hold_pull_request(work: &mut Work<'_, '_>, draft_id: &str) {
+    let on = fresh(work, draft_id).is_some_and(|found| auto_merge_may_be_on(&found));
+    if on {
+        turn_off_auto_merge(
+            work,
+            draft_id,
+            "More cards land in the idea; GitHub's auto-merge of its pull request is turned off until the finish card runs again",
+        );
+    }
 }
 
 /// Whether a worker holds the idea's finish merge step now.
@@ -1118,9 +1306,11 @@ pub fn finish_publishing(view: &dyn View, draft_id: &str) -> bool {
     })
 }
 
-/// A dropped card was brought back while the idea was finishing: its finish run stops, and the finish card starts
-/// again once the card has landed ([`maybe_finish`]).
+/// A dropped card was brought back while the idea was finishing: its finish run stops, GitHub's auto-merge of its open
+/// pull request is turned off first ([`hold_pull_request`]), and the finish card starts again once the card has landed
+/// ([`maybe_finish`]).
 pub(crate) fn reopened(seams: &dyn Seams, work: &mut Work<'_, '_>, draft_id: &str) {
+    hold_pull_request(work, draft_id);
     let Some(found) = fresh(work, draft_id) else {
         return;
     };
@@ -1228,6 +1418,7 @@ pub(crate) fn destination_moved(seams: &dyn Seams, work: &mut Work<'_, '_>, run_
         .to_string();
     let mut changes = Map::new();
     changes.insert("restarts".to_string(), json!(restarts + 1));
+    changes.insert("followups".to_string(), json!(0));
     changes.insert("status".to_string(), json!("finishing"));
     update(work, &found.draft_id, changes);
     let card_id = found.finish_card_id().unwrap_or_default().to_string();
@@ -1370,20 +1561,26 @@ pub(crate) fn observe_with(
             None,
         ),
         ("open", "merging") => follow_up(seams, &mut work, &found, &run_id, &step, checks)?,
-        ("open", "completed") if found.auto_merge() && checks != "failed" => {
-            // The finish card finished with the pull request open (auto-merge was off); the owner turned it on.
+        ("open", "completed") if found.status() == "pr_open" && found.auto_merge() && checks != "failed" => {
+            // The finish card finished with the pull request open (auto-merge was off); the owner turned it on. Not
+            // while more cards land (the idea is active again): the finish card starts again after them.
             let restarts = found.count("restarts");
             if restarts < RESTART_LIMIT {
                 let mut changes = Map::new();
                 changes.insert("status".to_string(), json!("finishing"));
                 changes.insert("restarts".to_string(), json!(restarts + 1));
+                changes.insert("followups".to_string(), json!(0));
                 update(&mut work, draft_id, changes);
                 let card_id = found.finish_card_id().unwrap_or_default().to_string();
                 let head = found.head().unwrap_or_default().to_string();
                 restart_finish(seams, &mut work, &card_id, &head)?;
+            } else {
+                needs_owner(&mut work, &found, BECAUSE_NOT_MERGED);
             }
         }
-        ("open", "completed") if checks == "failed" => needs_owner(&mut work, &found, BECAUSE_CHECKS_FAILED),
+        ("open", "completed") if found.status() == "pr_open" && checks == "failed" => {
+            needs_owner(&mut work, &found, BECAUSE_CHECKS_FAILED)
+        }
         _ => {}
     }
     Ok(work.finish())
@@ -1551,6 +1748,14 @@ mod tests {
     /// One card landed, its idea's finish card tested and reviewed, and the finish merge step claimed; with
     /// `auto_merge` the idea asks for GitHub's auto-merge.
     fn finish_merge_step(w: &mut World, auto_merge: bool) -> (String, String, Doc) {
+        let (finish_id, run_id) = finish_merge_queued(w, auto_merge);
+        let merge = w.claim().expect("the finish merge step");
+        assert_eq!(merge["pr_auto_merge"], json!(auto_merge));
+        (finish_id, run_id, merge)
+    }
+
+    /// [`finish_merge_step`] before a worker claims the merge step.
+    fn finish_merge_queued(w: &mut World, auto_merge: bool) -> (String, String) {
         w.set_policy("github_repo", json!("owner/repo"));
         set_idea(w, json!({"pr_auto_merge": auto_merge}));
         let (_, merge) = reviewed_card(w, "Login form");
@@ -1575,9 +1780,7 @@ mod tests {
         );
         w.advance(60);
         w.tick();
-        let merge = w.claim().expect("the finish merge step");
-        assert_eq!(merge["pr_auto_merge"], json!(auto_merge));
-        (finish_id, run_id, merge)
+        (finish_id, run_id)
     }
 
     fn pr_receipt(auto_merge: bool, checks: &str) -> Value {
@@ -2238,5 +2441,389 @@ mod tests {
         assert!(plain["body"].as_str().unwrap().contains("kordlet/add-login"));
         let vars = fill("{{a}}-{{b}}", &[("a", "1"), ("b", "2")]);
         assert_eq!(vars, "1-2");
+    }
+
+    // --- IDEAS-FIX-02: the real claim and completion ------------------------------------------------------------
+
+    /// A claim through the real claim (`crate::claim::claim`) by `worker`, seen now: the job it is handed.
+    fn real_claim_by(w: &mut World, worker: &str) -> Option<Value> {
+        w.view.seen.insert(worker.to_string(), w.now);
+        let d = w
+            .run(|_, ctx| crate::claim::claim(ctx, worker, false, None))
+            .expect("claim");
+        match d.reply {
+            crate::reply::Reply::Claim { job } => job,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn real_claim(w: &mut World) -> Option<Value> {
+        real_claim_by(w, "worker")
+    }
+
+    /// The worker's answer through the real completion (`crate::complete::complete`): the enrolled merge command and
+    /// the tested source as its evidence, and `merge` as its receipt.
+    fn real_complete(w: &mut World, job: &Value, merge: Value) -> Result<Decision, Rejection> {
+        let body = json!({"job_id": job["id"], "lease_token": job["lease_token"], "result": {"ok": true,
+            "summary": "Published", "data": {"commands": [{"argv": ["/trusted/merge-helper"], "returncode": 0}],
+            "git": {"base_commit": TESTED, "head": TESTED}, "merge": merge}}});
+        let body = body.as_object().cloned().expect("body");
+        let worker = job["worker_id"].as_str().unwrap_or("worker").to_string();
+        w.run(|_, ctx| crate::complete::complete(ctx, &worker, &body))
+    }
+
+    fn pr_merge(auto_merge: bool) -> Value {
+        pr_receipt(auto_merge, "pending")["merge"].clone()
+    }
+
+    // IDEAS-FIX-02 (1): abandoned while GitHub auto-merges its pull request, the idea's follow-up that only turns that
+    // off is claimed through the real claim (the closed idea's branch is its checkout source and is in its project
+    // configuration), its receipt is taken by the real completion, the idea records GitHub's auto-merge off and the
+    // finish run stops.
+    #[test]
+    fn an_abandoned_ideas_auto_merge_is_turned_off_through_the_real_claim_and_completion() {
+        let mut w = idea_world();
+        let (_, run_id, step_id) = pending_finish(&mut w, true);
+        // The finish run's source is the idea branch, as a project that syncs its sources freezes it.
+        w.set_policy("source_sync", json!({"branches": ["main"], "default_branch": "main"}));
+        let source = json!({"github_repo": "owner/repo", "branch": BRANCH});
+        w.patch(crate::entities::run::KIND, &run_id, json!({"source_context": source}));
+        w.patch(crate::entities::step::KIND, &step_id, json!({"source_context": source}));
+        owner(&mut w, json!({"action": "abandon"})).unwrap();
+        assert_eq!(idea_doc(&w)["status"], "closed");
+        let job = real_claim(&mut w).expect("the follow-up is claimed");
+        assert_eq!(
+            (&job["id"], &job[FOLLOWUP_KEY], &job["pr_auto_merge"]),
+            (&json!(step_id), &json!(FOLLOWUP_DISABLE), &json!(false))
+        );
+        assert_eq!(job["project_config"]["idea_branches"][BRANCH]["status"], "closed");
+        assert_eq!(job["workspace"]["source_context"], source);
+        real_complete(&mut w, &job, pr_merge(false)).expect("the receipt is taken");
+        let step = step_doc(&w, &step_id);
+        assert_eq!(step["status"], "succeeded", "{}", step["result"]);
+        assert_eq!(idea_doc(&w)["pr"]["auto_merge"], AUTO_MERGE_DISABLED);
+        let run = w.run_doc(&run_id);
+        assert_eq!(run["status"], "blocked");
+        assert!(
+            run["summary"].as_str().unwrap().contains("abandoned"),
+            "{}",
+            run["summary"]
+        );
+        assert!(real_claim(&mut w).is_none());
+    }
+
+    // IDEAS-FIX-02 (1): a finish publication a worker holds when the owner abandons the idea ends with a receipt the
+    // real completion takes for the closed idea; it showed GitHub's auto-merge on, so the step is queued again only
+    // to turn it off, which the real claim and completion carry out.
+    #[test]
+    fn a_finish_publication_running_at_abandon_reports_and_its_auto_merge_is_turned_off() {
+        let mut w = idea_world();
+        let (_, run_id) = finish_merge_queued(&mut w, true);
+        let job = real_claim(&mut w).expect("the finish merge step");
+        let step_id = job["id"].as_str().unwrap().to_string();
+        owner(&mut w, json!({"action": "abandon"})).unwrap();
+        assert_eq!(step_doc(&w, &step_id)["status"], "running");
+        real_complete(&mut w, &job, pr_merge(true)).expect("the receipt is taken");
+        let idea = idea_doc(&w);
+        assert_eq!(
+            (&idea["status"], &idea["pr"]["number"], &idea["pr"]["auto_merge"]),
+            (&json!("closed"), &json!(7), &json!(AUTO_MERGE_TURNING_OFF))
+        );
+        let step = step_doc(&w, &step_id);
+        assert_eq!(
+            (&step["status"], &step[FOLLOWUP_KEY], &step["pr_auto_merge"]),
+            (&json!("queued"), &json!(FOLLOWUP_DISABLE), &json!(false))
+        );
+        let again = real_claim(&mut w).expect("the follow-up");
+        real_complete(&mut w, &again, pr_merge(false)).expect("the receipt is taken");
+        assert_eq!(idea_doc(&w)["pr"]["auto_merge"], AUTO_MERGE_DISABLED);
+        assert_eq!(w.run_doc(&run_id)["status"], "blocked");
+    }
+
+    // IDEAS-FIX-02 (1): a merge step queued when the owner abandons the idea (a follow-up of the open pull request, or
+    // one turning auto-merge off that GitHub has not confirmed yet) becomes the follow-up that only turns GitHub's
+    // auto-merge off, which the real claim hands out on the stopped run.
+    #[test]
+    fn a_queued_merge_step_of_an_abandoned_idea_only_turns_auto_merge_off() {
+        for turned_off_first in [false, true] {
+            let mut w = idea_world();
+            let (_, _, step_id) = pending_finish(&mut w, true);
+            if turned_off_first {
+                owner(&mut w, json!({"pr_auto_merge": false})).unwrap();
+                assert_eq!(idea_doc(&w)["pr"]["auto_merge"], AUTO_MERGE_TURNING_OFF);
+            } else {
+                observe_pr(
+                    &mut w,
+                    json!({"number": 7, "state": "open", "checks": "passed", "auto_merge": true}),
+                );
+            }
+            assert_eq!(step_doc(&w, &step_id)["status"], "queued", "{turned_off_first}");
+            owner(&mut w, json!({"action": "abandon"})).unwrap();
+            let step = step_doc(&w, &step_id);
+            assert_eq!(
+                (&step["status"], &step[FOLLOWUP_KEY], &step["pr_auto_merge"]),
+                (&json!("queued"), &json!(FOLLOWUP_DISABLE), &json!(false)),
+                "{turned_off_first}"
+            );
+            let job = real_claim(&mut w).expect("the follow-up");
+            real_complete(&mut w, &job, pr_merge(false)).expect("the receipt is taken");
+            assert_eq!(idea_doc(&w)["pr"]["auto_merge"], AUTO_MERGE_DISABLED);
+        }
+    }
+
+    // IDEAS-FIX-02 (2): two cards queued to land before either landed: each landing names the idea head recorded when
+    // a worker claims it, so the second names the head the first left; while one landing is with a worker, the other
+    // waits.
+    #[test]
+    fn a_landing_claimed_after_another_landed_names_the_head_it_left() {
+        let mut w = idea_world();
+        let first = reviewed_only(&mut w, "Login form");
+        let second = reviewed_only(&mut w, "Login API");
+        w.mv(&first, "done").unwrap();
+        w.mv(&second, "done").unwrap();
+        let queued: Vec<Value> = w.view.queued_steps().iter().map(|s| s.to_v1()).collect();
+        assert_eq!(queued.len(), 2);
+        assert!(queued.iter().all(|s| s[IDEA_HEAD_KEY].is_null()));
+        let worker = json!({"id": "worker-2", "machine": "other", "harnesses": ["codex", "claude"],
+            "projects": ["demo"], "capacity": 1});
+        w.view
+            .put(&crate::entities::worker::Worker::from_v1(&worker).expect("worker"));
+        let one = real_claim(&mut w).expect("the first landing");
+        assert_eq!(one[IDEA_HEAD_KEY], Value::Null);
+        assert!(real_claim_by(&mut w, "worker-2").is_none(), "one landing at a time");
+        real_complete(&mut w, &one, landed_receipt()["merge"].clone()).expect("landed");
+        assert_eq!(idea_doc(&w)["head"], json!(TESTED));
+        let two = real_claim(&mut w).expect("the second landing");
+        assert_ne!(two["id"], one["id"]);
+        assert_eq!(two[IDEA_HEAD_KEY], json!(TESTED));
+    }
+
+    // IDEAS-FIX-02 (3): a dropped card brought back while GitHub auto-merges the idea's open pull request: the finish
+    // merge step turns GitHub's auto-merge off first and the card's landing waits for that; then the card lands, naming
+    // the idea head, and the finish card runs again.
+    #[test]
+    fn a_card_brought_back_lands_only_after_githubs_auto_merge_is_off() {
+        let mut w = idea_world();
+        let dropped = reviewed_only(&mut w, "Login API");
+        set_idea(&mut w, json!({"dropped_card_ids": [dropped]}));
+        let (finish_id, run_id, step_id) = pending_finish(&mut w, true);
+        owner(&mut w, json!({"action": "retry", "card_id": dropped})).unwrap();
+        let idea = idea_doc(&w);
+        assert_eq!(
+            (&idea["status"], &idea["pr"]["auto_merge"]),
+            (&json!("active"), &json!(AUTO_MERGE_TURNING_OFF))
+        );
+        assert_eq!(w.run_doc(&run_id)["status"], "blocked");
+        let step = step_doc(&w, &step_id);
+        assert_eq!(
+            (&step["status"], &step[FOLLOWUP_KEY]),
+            (&json!("queued"), &json!(FOLLOWUP_DISABLE))
+        );
+        // The card runs again up to its landing.
+        w.plan("claude");
+        w.mv(&dropped, "implement").unwrap();
+        let job = w.claim().unwrap();
+        w.finish(&job, true, "Finished", json!({}));
+        w.mv(&dropped, "test").unwrap();
+        let job = w.claim().unwrap();
+        w.finish(
+            &job,
+            true,
+            "Finished",
+            json!({"commands": [{"argv": ["python3", "-m", "unittest"], "returncode": 0}]}),
+        );
+        w.mv(&dropped, "review").unwrap();
+        let job = w.claim().unwrap();
+        w.finish(&job, true, "{\"approved\":true,\"summary\":\"Reviewed\"}", json!({}));
+        w.mv(&dropped, "done").unwrap();
+        let landing = w
+            .view
+            .queued_steps()
+            .into_iter()
+            .find(|s| s.id() != step_id)
+            .expect("the landing");
+        assert!(landing_held(&w.view, &landing));
+        let off = real_claim(&mut w).expect("the follow-up goes first");
+        assert_eq!(off["id"], json!(step_id));
+        real_complete(&mut w, &off, pr_merge(false)).expect("the receipt is taken");
+        let idea = idea_doc(&w);
+        assert_eq!(
+            (&idea["status"], &idea["pr"]["auto_merge"]),
+            (&json!("active"), &json!(AUTO_MERGE_DISABLED))
+        );
+        assert!(!landing_held(&w.view, &landing));
+        let job = real_claim(&mut w).expect("the landing");
+        assert_eq!(
+            (&job["id"], &job[IDEA_HEAD_KEY]),
+            (&json!(landing.id()), &json!(TESTED))
+        );
+        w.finish(&doc_of(job), true, "Finished", landed_receipt());
+        assert_eq!(idea_doc(&w)["status"], "finishing");
+        assert_ne!(
+            text(&w.card(&finish_id), "run_id"),
+            Some(run_id.as_str()),
+            "the finish card runs again"
+        );
+    }
+
+    // IDEAS-FIX-02 (3): a re-plan while GitHub auto-merges the idea's open pull request turns it off first; with no
+    // merge step that could, the owner is told to turn it off on GitHub.
+    #[test]
+    fn a_replan_turns_githubs_auto_merge_off_first() {
+        let mut w = idea_world();
+        let (finish_id, run_id, step_id) = pending_finish(&mut w, true);
+        w.patch(crate::entities::run::KIND, &run_id, json!({"status": "blocked"}));
+        w.tick();
+        assert_eq!(idea_doc(&w)["stopped"]["card_id"], json!(finish_id));
+        // A worker holds the merge step: nothing can turn GitHub's auto-merge off now.
+        w.patch(crate::entities::step::KIND, &step_id, json!({"status": "running"}));
+        let refused = owner(&mut w, json!({"action": "replan"}));
+        assert!(
+            matches!(&refused, Err(Rejection::Conflict(m)) if m.contains("turn auto-merge off on GitHub")),
+            "{refused:?}"
+        );
+        w.patch(crate::entities::step::KIND, &step_id, json!({"status": "succeeded"}));
+        // The brainstorm's own run, which the re-plan asks again.
+        w.patch(
+            crate::entities::run::KIND,
+            "run-brain",
+            json!({"id": "run-brain", "project": "demo", "kind": "brainstorm", "execution_mode": "brainstorm",
+                "brainstorm_id": "draft-1", "status": "brainstorm_ready", "brain_harness": "codex", "cycle": 0,
+                "completion_action": "verify", "terminal_permissions": {"merge": false, "deploy": false}}),
+        );
+        w.patch(
+            DRAFT,
+            "draft-1",
+            json!({"brain_run_id": "run-brain", "brain_harness": "codex",
+                "messages": [{"id": "m1", "role": "user", "text": "Add login", "created_at": "t"}]}),
+        );
+        owner(&mut w, json!({"action": "replan"})).unwrap();
+        let step = step_doc(&w, &step_id);
+        assert_eq!(
+            (&step["status"], &step[FOLLOWUP_KEY]),
+            (&json!("queued"), &json!(FOLLOWUP_DISABLE))
+        );
+        assert_eq!(idea_doc(&w)["pr"]["auto_merge"], AUTO_MERGE_TURNING_OFF);
+    }
+
+    // IDEAS-FIX-02 (5): turning the idea's auto-merge off after its finish run stopped with GitHub's auto-merge on
+    // queues the merge step only to turn it off; the real claim hands it out on the stopped run and the real
+    // completion records it off, so the idea no longer shows it turning off.
+    #[test]
+    fn turning_auto_merge_off_after_the_finish_run_stopped_turns_githubs_off() {
+        let mut w = idea_world();
+        let (_, run_id, step_id) = pending_finish(&mut w, true);
+        w.patch(crate::entities::run::KIND, &run_id, json!({"status": "blocked"}));
+        owner(&mut w, json!({"pr_auto_merge": false})).unwrap();
+        assert_eq!(idea_doc(&w)["pr"]["auto_merge"], AUTO_MERGE_TURNING_OFF);
+        let step = step_doc(&w, &step_id);
+        assert_eq!(
+            (&step["status"], &step[FOLLOWUP_KEY], &step["pr_auto_merge"]),
+            (&json!("queued"), &json!(FOLLOWUP_DISABLE), &json!(false))
+        );
+        let job = real_claim(&mut w).expect("claimed on the stopped run");
+        real_complete(&mut w, &job, pr_merge(false)).expect("the receipt is taken");
+        assert_eq!(idea_doc(&w)["pr"]["auto_merge"], AUTO_MERGE_DISABLED);
+        assert_eq!(w.run_doc(&run_id)["status"], "blocked");
+
+        // GitHub merged the pull request before its auto-merge was turned off: the idea is merged.
+        let mut w = idea_world();
+        let (_, run_id, _) = pending_finish(&mut w, true);
+        w.patch(crate::entities::run::KIND, &run_id, json!({"status": "blocked"}));
+        owner(&mut w, json!({"pr_auto_merge": false})).unwrap();
+        let job = real_claim(&mut w).expect("claimed on the stopped run");
+        let merged = json!({"merged": true, "method": "pull_request", "target_branch": "main", "head": TESTED,
+            "pr_number": 7, "pr_url": "https://github.com/owner/repo/pull/7", "merge_commit": "c".repeat(40),
+            "verified_via": "github_api"});
+        real_complete(&mut w, &job, merged).expect("the receipt is taken");
+        let idea = idea_doc(&w);
+        assert_eq!(
+            (&idea["status"], &idea["pr"]["state"]),
+            (&json!("merged"), &json!("merged"))
+        );
+    }
+
+    // IDEAS-FIX-02 (6): a stopped finish card is retried, re-planned or the idea abandoned, never finished without:
+    // the attention item offers exactly that (no re-plan for the idea of one card made on its own), and the
+    // controller's refusals name only what is possible.
+    #[test]
+    fn a_stopped_finish_card_offers_retry_replan_and_abandon() {
+        let mut w = idea_world();
+        let (finish_id, run_id, _) = pending_finish(&mut w, false);
+        w.patch(crate::entities::run::KIND, &run_id, json!({"status": "blocked"}));
+        w.tick();
+        let actions = |w: &World| -> Vec<String> {
+            let draft = w.doc(&DRAFT, "draft-1");
+            let shown = crate::brainstorm::public(&crate::evidence_q::Live, &w.view, &w.config, w.now, &draft)
+                .expect("public draft");
+            assert_eq!(shown["attention"]["card_id"], json!(finish_id));
+            shown["attention"]["actions"]
+                .as_array()
+                .expect("actions")
+                .iter()
+                .filter_map(|a| a["id"].as_str().map(str::to_string))
+                .collect()
+        };
+        assert_eq!(actions(&w), ["retry", "replan", "abandon"]);
+        let refused = owner(&mut w, json!({"action": "finish_without"}));
+        assert_eq!(
+            refused.err(),
+            Some(Rejection::Conflict(crate::brainstorm::FINISH_STOPPED.into()))
+        );
+        w.patch(
+            DRAFT,
+            "draft-1",
+            json!({"origin": {"source": "card", "card_id": "card-x"}}),
+        );
+        assert_eq!(actions(&w), ["retry", "abandon"]);
+        for action in ["finish_without", "replan"] {
+            let refused = owner(&mut w, json!({"action": action}));
+            assert_eq!(
+                refused.err(),
+                Some(Rejection::Conflict(crate::brainstorm::FINISH_STOPPED_ONE_CARD.into())),
+                "{action}"
+            );
+        }
+    }
+
+    // IDEAS-FIX-02 (nits): every restart of the finish card counts its follow-ups from zero, and a finish card whose
+    // pull request waits for auto-merge but keeps finishing without merging asks the owner after its last restart.
+    #[test]
+    fn restarts_count_follow_ups_again_and_the_last_one_asks_the_owner() {
+        let mut w = idea_world();
+        let (_, run_id, _) = pending_finish(&mut w, false);
+        set_idea(&mut w, json!({"followups": 3}));
+        w.run(|fake, ctx| {
+            let mut work = Work::new(ctx);
+            destination_moved(fake, &mut work, &run_id)?;
+            Ok(work.finish())
+        })
+        .unwrap();
+        assert_eq!(idea_doc(&w)["followups"], json!(0));
+
+        let mut w = idea_world();
+        let (_, run_id, _) = pending_finish(&mut w, false);
+        observe_pr(
+            &mut w,
+            json!({"number": 7, "state": "open", "checks": "passed", "auto_merge": false}),
+        );
+        assert_eq!(w.run_doc(&run_id)["status"], "completed");
+        set_idea(&mut w, json!({"pr_auto_merge": true, "restarts": RESTART_LIMIT}));
+        observe_pr(
+            &mut w,
+            json!({"number": 7, "state": "open", "checks": "passed", "auto_merge": false}),
+        );
+        let idea = idea_doc(&w);
+        assert_eq!(
+            (&idea["status"], &idea["stopped"]["because"]),
+            (&json!("needs_owner"), &json!(BECAUSE_NOT_MERGED))
+        );
+        // While more cards land, a completed finish card is not started again.
+        set_idea(&mut w, json!({"status": "active", "restarts": 0, "stopped": null}));
+        observe_pr(
+            &mut w,
+            json!({"number": 7, "state": "open", "checks": "failed", "auto_merge": false}),
+        );
+        assert_eq!(idea_doc(&w)["status"], "active");
     }
 }

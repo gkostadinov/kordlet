@@ -595,13 +595,35 @@ export const ideaWaiting = (idea) => !!idea && idea.status === 'needs_owner' && 
   && typeof idea.stopped?.card_id === 'string' && !!idea.stopped.card_id;
 
 /**
- * The card the idea waits on (`stopped`: `{card_id, title, because, at}`) as `{id, title, because}`, or null when it
- * waits on none. Only this card can be retried or finished without; other failed cards of the idea cannot.
+ * The card the idea waits on (`stopped`: `{card_id, title, because, finish, at}`) as `{id, title, because, finish}`,
+ * or null when it waits on none. Only this card can be retried or finished without; other failed cards of the idea
+ * cannot. A stopped finish card (`finish`) is the idea's pull request: it is retried, or the idea re-planned or
+ * abandoned, never finished without.
  */
 export function ideaStoppedCard(idea, cards) {
   if (!ideaWaiting(idea)) return null;
   const { card_id: id, title, because } = idea.stopped;
-  return { id, title: title || lookup(cards, id)?.title || id, because: because || '' };
+  return { id, title: title || lookup(cards, id)?.title || id, because: because || '', finish: idea.stopped.finish === true };
+}
+
+/**
+ * What the owner can do about the card an idea waits on: `retry`, `finish_without`, `replan` and `abandon` as the
+ * controller takes them. An idea of one task made on its own (`oneCard`) has no plan to re-plan; its task's
+ * "finish without" closes the idea. A stopped finish card offers no "finish without".
+ */
+export function ideaStoppedActions(stopped, oneCard) {
+  if (!stopped) return [];
+  if (stopped.finish) return oneCard ? ['retry', 'abandon'] : ['retry', 'replan', 'abandon'];
+  return oneCard ? ['retry', 'finish_without'] : ['retry', 'finish_without', 'replan'];
+}
+
+/** The line under the idea that says what the owner can do about its stopped card. */
+export function ideaStoppedHint(stopped, oneCard) {
+  if (!stopped) return '';
+  if (stopped.finish) {
+    return ideaStoppedText(stopped) + (oneCard ? ' Retry it or abandon the idea.' : ' Retry it, re-plan the rest or abandon the idea.');
+  }
+  return ideaStoppedText(stopped) + (oneCard ? ' Retry it with its finished work kept, or close the idea.' : ' Retry it with its finished work kept, finish the idea without it, or re-plan the rest.');
 }
 
 /** Why the idea's card stopped, in words. */

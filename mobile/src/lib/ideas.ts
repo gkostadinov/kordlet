@@ -74,12 +74,38 @@ export function ideaWaiting(idea?: Pick<Idea, "status" | "stopped" | "replanning
 
 /**
  * The card the idea waits on (its `stopped` record), or null when it waits on none. Only this card can be retried or
- * finished without; other failed cards of the idea cannot.
+ * finished without; other failed cards of the idea cannot. A stopped finish card (`finish`) is the idea's pull request.
  */
-export function stoppedIdeaCard(idea: Pick<Idea, "status" | "stopped" | "replanning"> | null | undefined, cards: CardLike[]): { id: string; title: string; because: string } | null {
+export function stoppedIdeaCard(idea: Pick<Idea, "status" | "stopped" | "replanning"> | null | undefined, cards: CardLike[]): { id: string; title: string; because: string; finish: boolean } | null {
   if (!ideaWaiting(idea)) return null;
-  const { card_id: id, title, because } = idea!.stopped!;
-  return { id, title: title || cards.find(card => card.id === id)?.title || id, because: because ?? "" };
+  const { card_id: id, title, because, finish } = idea!.stopped!;
+  return { id, title: title || cards.find(card => card.id === id)?.title || id, because: because ?? "", finish: finish === true };
+}
+
+export type StoppedAction = "retry" | "finish_without" | "replan" | "abandon";
+
+/**
+ * What the owner can do about the card an idea waits on, as the controller takes it. An idea of one task made on its
+ * own (`oneCard`) has no plan to re-plan, and its task's "finish without" closes the idea. A stopped finish card is
+ * retried, re-planned or the idea abandoned, never finished without.
+ */
+export function stoppedActions(stopped: { finish: boolean } | null, oneCard: boolean): StoppedAction[] {
+  if (!stopped) return [];
+  if (stopped.finish) return oneCard ? ["retry", "abandon"] : ["retry", "replan", "abandon"];
+  return oneCard ? ["retry", "finish_without"] : ["retry", "finish_without", "replan"];
+}
+
+/** The note over the stopped card that says what the owner can do. */
+export function stoppedNote(stopped: { finish: boolean } | null, oneCard: boolean): string {
+  if (!stopped) return "";
+  if (stopped.finish) {
+    return oneCard
+      ? "This idea's finish card stopped. Retry it, or abandon the idea."
+      : "This idea's finish card stopped. Retry it, re-plan the rest, or abandon the idea.";
+  }
+  return oneCard
+    ? "This idea's task stopped. Retry it with its finished work kept, or close the idea."
+    : "A card of this idea stopped. Retry it with its finished work kept, finish the idea without it, or re-plan the rest.";
 }
 
 /** Why the idea's card stopped, in words. */

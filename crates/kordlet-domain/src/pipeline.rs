@@ -2398,6 +2398,9 @@ pub fn check_evidence(
     if stage == "merge" && (idea_landing || crate::publication::state::idea_pull_request(&job_value)) {
         // IDEAS-01: a card of an idea lands in the branch of its own live idea (pushed as is, also creating it, or
         // merged onto it); the finish run's pull request is merged, or open from the idea branch at the tested head.
+        // A finish receipt is taken also once its idea closed or merged (a publication that was running when the
+        // owner abandoned the idea, the follow-up that only turns GitHub's auto-merge off): `finish_result` records
+        // what GitHub showed and publishes nothing more.
         let merge = data.get("merge").cloned().unwrap_or(json!({}));
         let enabled = py::truthy(gv(&p, "merge_enabled")) || py::truthy(gv(&p, "auto_merge"));
         let head = if leased_on {
@@ -2413,7 +2416,7 @@ pub fn check_evidence(
                 i.branch() == target && crate::idea_finish::idea_branch_proof_ok(&i, &merge, text(&head))
             })
         } else {
-            crate::idea_finish::finish_of_run(view, &run).is_some_and(|i| {
+            crate::idea_finish::finish_lineage(view, &run).is_some_and(|i| {
                 let merged = gv(&merge, "merged") == &Value::Bool(true)
                     && gv(&merge, "target_branch") == g(&job, "target_branch")
                     && gv(&merge, "head") == &head
@@ -3789,7 +3792,8 @@ mod tests {
             check_evidence(&world.view, &world.config, &finish, &ok(pr_merged), world.now),
             Ok(())
         );
-        // A landing receipt never stands in for the pull request, and a closed idea takes nothing.
+        // A landing receipt never stands in for the pull request; a closed idea takes no landing, and only the finish
+        // receipt of its own pull request (IDEAS-FIX-02).
         assert_eq!(
             check_evidence(&world.view, &world.config, &finish, &ok(pushed.clone()), world.now),
             refused
@@ -3801,11 +3805,21 @@ mod tests {
             Vec::new(),
         )]);
         assert_eq!(
-            check_evidence(&world.view, &world.config, &landing, &ok(pushed), world.now),
+            check_evidence(&world.view, &world.config, &landing, &ok(pushed.clone()), world.now),
             refused
         );
         assert_eq!(
-            check_evidence(&world.view, &world.config, &finish, &ok(opened), world.now),
+            check_evidence(&world.view, &world.config, &finish, &ok(opened.clone()), world.now),
+            Ok(())
+        );
+        assert_eq!(
+            check_evidence(&world.view, &world.config, &finish, &ok(pushed), world.now),
+            refused
+        );
+        let mut elsewhere = opened;
+        elsewhere["source_branch"] = json!("kordlet/other");
+        assert_eq!(
+            check_evidence(&world.view, &world.config, &finish, &ok(elsewhere), world.now),
             refused
         );
     }

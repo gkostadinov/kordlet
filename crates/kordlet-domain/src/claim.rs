@@ -352,6 +352,11 @@ fn scan(
         if work.with(|c| crate::command::landing::holds(c.view, c.flags, &step)) {
             continue;
         }
+        // IDEAS-01: a landing in an idea branch waits while GitHub may merge the idea's open pull request, and while
+        // another landing of the idea is with a worker.
+        if work.with(|c| crate::idea_finish::landing_held(c.view, &step)) {
+            continue;
+        }
         if number(&job, "recovery_not_before", 0.0).max(number(&job, "publication_not_before", 0.0)) > now {
             continue;
         }
@@ -621,6 +626,9 @@ fn grant(
     if work.with(|c| crate::command::landing::holds(c.view, c.flags, &step)) {
         return Ok(no_job(std::mem::take(&mut work.events)));
     }
+    if work.with(|c| crate::idea_finish::landing_held(c.view, &step)) {
+        return Ok(no_job(std::mem::take(&mut work.events)));
+    }
     let pending_id = object(&job, "routing_pending").get("id").cloned();
     if let Some(ticket) = ticket
         && pending_id.as_ref().and_then(Value::as_str) != Some(ticket)
@@ -756,6 +764,12 @@ fn grant(
         let granted: Step = crate::lease::typed(&granted);
         let reserved = work.with(|c| Ledger::new(c.view, c.config, c.flags).reserve(&granted, account));
         work.events.extend(reserved.into_iter().map(reserved_event));
+    }
+    // IDEAS-01: a landing names the idea branch head recorded now, not when it was queued: another card of the idea
+    // may have landed since.
+    if let Some(head) = work.with(|c| crate::idea_finish::claim_head(c.view, &run.to_v1(), &Value::Object(job.clone())))
+    {
+        job.insert(crate::idea_finish::IDEA_HEAD_KEY.into(), head);
     }
     let machine = valid.machine.as_deref().unwrap_or_default().to_string();
     job.insert("status".into(), Value::from("running"));
@@ -991,6 +1005,16 @@ fn grant(
             .entry("auto_install_dependencies")
             .or_insert(Value::Bool(true));
     }
+    // IDEAS-01: the follow-up that only turns GitHub's auto-merge off reaches the branch of its own idea when that idea
+    // is no longer live; no other step is sent a branch that is no live idea's.
+    work.with(|c| {
+        crate::idea_finish::with_followup_branch(
+            c.view,
+            &mut project_config,
+            &run.to_v1(),
+            &Value::Object(claimed.clone()),
+        )
+    });
     if let Some(environment) = claimed.get("environment").filter(|e| truthy(e)).cloned() {
         let project = work.with(|c| crate::config::effective_project(c.view, c.config, run.project()))?;
         let name = environment.as_str().unwrap_or_default();

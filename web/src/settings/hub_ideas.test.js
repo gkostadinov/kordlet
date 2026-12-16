@@ -15,7 +15,9 @@ import {
   ideaOpen,
   ideaProgress,
   ideaState,
+  ideaStoppedActions,
   ideaStoppedCard,
+  ideaStoppedHint,
   ideaStoppedText,
   ideaWaiting,
   projectPublishMode,
@@ -108,7 +110,7 @@ test("an idea counts the cards that landed, leaves dropped ones out and names wh
   assert.deepEqual(ideaProgress(idea, cards), { landed: 1, total: 3, dropped: 1 });
   assert.deepEqual(ideaProgress(idea, { a: { lane: "done" } }), { landed: 1, total: 3, dropped: 1 });
   assert.deepEqual(ideaProgress(null, cards), { landed: 0, total: 0, dropped: 0 });
-  assert.deepEqual(ideaStoppedCard(idea, cards), { id: "b", title: "Export button", because: "failed" });
+  assert.deepEqual(ideaStoppedCard(idea, cards), { id: "b", title: "Export button", because: "failed", finish: false });
   assert.equal(ideaStoppedText(ideaStoppedCard(idea, cards)), "“Export button” failed.");
   assert.equal(ideaState("needs_owner").label, "Needs you");
   assert.equal(ideaState("pr_open").label, "Pull request open");
@@ -144,7 +146,7 @@ test("Retry, Finish without it and Re-plan go only to the card the idea's stoppe
   ]);
   const idea = { status: "needs_owner", card_ids: ["a", "b"], dropped_card_ids: [], stopped };
   assert.ok(ideaWaiting(idea));
-  assert.deepEqual(ideaStoppedCard(idea, cards), { id: "b", title: "Export button", because: "cancelled" });
+  assert.deepEqual(ideaStoppedCard(idea, cards), { id: "b", title: "Export button", because: "cancelled", finish: false });
   assert.equal(ideaStoppedText(ideaStoppedCard(idea, cards)), "“Export button” was cancelled.");
   // The record's title wins; a record without one takes the card's, then the id.
   assert.equal(ideaStoppedCard({ ...idea, stopped: { card_id: "b" } }, cards).title, "Export button (renamed)");
@@ -159,6 +161,24 @@ test("Retry, Finish without it and Re-plan go only to the card the idea's stoppe
   // Abandon and the settings last until the idea merged or closed, a re-plan included.
   assert.ok(ideaOpen({ ...idea, replanning: true }));
   for (const status of ["active", "finishing", "pr_open", "needs_owner"]) assert.ok(ideaOpen({ status }), status);
+});
+
+test("a stopped finish card is retried, re-planned or the idea abandoned, never finished without (IDEAS-FIX-02)", () => {
+  const idea = { status: "needs_owner", card_ids: ["a"], dropped_card_ids: [],
+    stopped: { card_id: "f", title: "Finish: CSV export", because: "failed", finish: true } };
+  const finish = ideaStoppedCard(idea, new Map());
+  assert.deepEqual(finish, { id: "f", title: "Finish: CSV export", because: "failed", finish: true });
+  assert.deepEqual(ideaStoppedActions(finish, false), ["retry", "replan", "abandon"]);
+  assert.deepEqual(ideaStoppedActions(finish, true), ["retry", "abandon"]);
+  assert.equal(ideaStoppedHint(finish, false), "“Finish: CSV export” failed. Retry it, re-plan the rest or abandon the idea.");
+  assert.equal(ideaStoppedHint(finish, true), "“Finish: CSV export” failed. Retry it or abandon the idea.");
+  // Any other stopped card keeps Finish without it (Close the idea for an idea of one task), and Re-plan for a plan.
+  const card = ideaStoppedCard({ ...idea, stopped: { card_id: "a", title: "Export", because: "failed" } }, new Map());
+  assert.deepEqual(ideaStoppedActions(card, false), ["retry", "finish_without", "replan"]);
+  assert.deepEqual(ideaStoppedActions(card, true), ["retry", "finish_without"]);
+  assert.ok(ideaStoppedHint(card, false).includes("finish the idea without it"));
+  assert.deepEqual(ideaStoppedActions(null, false), []);
+  assert.equal(ideaStoppedHint(null, false), "");
 });
 
 test("a project's idea settings start from its publication and save only what changed", () => {

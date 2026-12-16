@@ -329,15 +329,24 @@ pub fn enforce(job: &Value, local: &Value) -> Result<Plan, Refusal> {
             .is_some_and(|b| b.iter().any(|x| x.as_str() == Some(target)))
     };
     // An idea branch is a working branch: never a default, merge or source branch of either enrollment, and one of
-    // the project's live idea branches the controller sent with the step.
+    // the project's live idea branches the controller sent with the step. Only the follow-up of a finish step that
+    // turns GitHub's auto-merge off (it pushes and merges nothing) is sent its idea's branch once the idea closed.
+    let turning_off = idea_mode == Some(PUBLISH_IDEA_PULL_REQUEST)
+        && !auto_merge
+        && text(job, "idea_followup") == Some("disable_auto_merge");
     let live_ideas = remote.get("idea_branches").and_then(Value::as_object);
+    let listed = |name: &str| {
+        live_ideas
+            .and_then(|ideas| ideas.get(name))
+            .is_some_and(|entry| turning_off || !matches!(text(entry, "status"), Some("closed" | "merged")))
+    };
     let idea_branch = |name: &str| {
         idea_branch_ok(name)
             && !merge_branch(name)
             && !source_branches().contains(&name)
             && text(remote, "default_branch") != Some(name)
             && text(remote, "base_ref") != Some(name)
-            && live_ideas.is_some_and(|ideas| ideas.contains_key(name))
+            && listed(name)
     };
     let enrolled_branch = |target: &str| match idea_mode {
         Some(PUBLISH_IDEA_BRANCH) => idea_branch(target),
@@ -1480,6 +1489,52 @@ mod tests {
         let plan = enforce(&off, &local()).expect("turning off");
         let env = helper_env(&off, &local(), &plan, Path::new("/evidence"));
         assert_eq!(env.get(IDEA_FOLLOWUP_ENV).map(String::as_str), Some("disable"));
+    }
+
+    // IDEAS-FIX-02 (1): a closed or merged idea's branch, which the controller sends only with the follow-up that
+    // turns GitHub's auto-merge off, takes that follow-up and nothing else: no landing, no finish publication.
+    #[test]
+    fn a_closed_ideas_branch_takes_only_the_follow_up_that_turns_auto_merge_off() {
+        let (head, base) = ("a".repeat(40), "b".repeat(40));
+        let entry = |status: &str| {
+            json!({"kordlet/add-login": {"draft_id": "draft-1", "target_branch": "main", "head": base,
+                "status": status}})
+        };
+        let finish = |status: &str, extra: Value| {
+            let mut job = job(
+                &head,
+                &base,
+                "main",
+                json!({"publish_mode": "idea_pull_request", "publication_branch": "kordlet/add-login",
+                       "pull_request": {"title": "Add login", "body": "Adds the login page."},
+                       "idea_lease": base, "pr_auto_merge": false}),
+            );
+            job["project_config"]["idea_branches"] = entry(status);
+            job.as_object_mut()
+                .expect("object")
+                .extend(extra.as_object().cloned().unwrap_or_default());
+            job
+        };
+        let refused = |job: &Value| enforce(job, &local()).expect_err("refused").text;
+        for status in ["closed", "merged"] {
+            let off = finish(status, json!({"idea_followup": "disable_auto_merge"}));
+            let plan = enforce(&off, &local()).expect("the follow-up");
+            assert!(plan.idea.as_ref().is_some_and(|i| i.disable_only), "{status}");
+            assert!(
+                refused(&finish(status, json!({}))).contains("source branch"),
+                "{status}"
+            );
+            let mut landing = job(
+                &head,
+                &base,
+                "kordlet/add-login",
+                json!({"publish_mode": "idea_branch", "idea_head": base}),
+            );
+            landing["project_config"]["idea_branches"] = entry(status);
+            assert!(refused(&landing).contains("not authorized"), "{status}");
+        }
+        // A live idea's branch takes every publication, as before.
+        assert!(enforce(&finish("pr_open", json!({})), &local()).is_ok());
     }
 
     // IDEAS-01: through the fake forge, a card creates its idea branch, a later one is merged onto the moved branch

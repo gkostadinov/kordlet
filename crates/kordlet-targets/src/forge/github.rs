@@ -1365,9 +1365,14 @@ impl GitHubForge {
             if checks == "passed" && !*auto_merge {
                 return finished(checks, auto);
             }
+            // The idea merges: a destination that moved past the tested head is reported, so the finish run brings
+            // the branch up to date and tests it again. GitHub's own auto-merge never merges a pull request that
+            // strict protection holds behind its destination, so this is checked for it too.
+            if checks == "passed" || text_at(&row, &["mergeable_state"]) == Some("behind") {
+                self.checked_idea_target()?;
+            }
             if checks == "passed" && !auto {
                 // The repository does not allow auto-merge: the worker merges (squash) as the normal merge path does.
-                self.checked_idea_target()?;
                 if is_true(at(&row, &["mergeable"])) && text_at(&row, &["mergeable_state"]) == Some("clean") {
                     self.gh.api(
                         &spec.repo,
@@ -2558,6 +2563,54 @@ mod tests {
             panic!("expected a merge");
         };
         assert!(receipt.tree_equal());
+    }
+
+    // IDEAS-FIX-02 (4): with GitHub's auto-merge on, a destination that moved past the tested head is reported as a
+    // moved destination (nothing merged), whether the checks passed or GitHub shows the pull request behind, so the
+    // finish run starts again instead of waiting for a merge strict protection never allows.
+    #[test]
+    fn githubs_auto_merge_reports_a_moved_destination() {
+        for behind in [false, true] {
+            let rig = rig(move |model, head, _| {
+                model["auto_merge_holds"] = json!(true);
+                if behind {
+                    // Checks still running, and GitHub shows the pull request behind its destination.
+                    model["pull_defaults"] = json!({"mergeable": false, "mergeable_state": "behind"});
+                    model["checks"] = json!({head: [{"id": 1, "name": "ci", "head_sha": head,
+                        "status": "in_progress", "conclusion": null}]});
+                }
+            });
+            let at = rig.checkout();
+            vcs(
+                &at,
+                &["push", "-q", "origin", &format!("{}:refs/heads/{IDEA}", rig.base)],
+            );
+            vcs(&at, &["checkout", "-q", "--detach", &rig.base]);
+            std::fs::write(at.join("d.txt"), "four").expect("write");
+            vcs(&at, &["add", "-A"]);
+            vcs(&at, &["commit", "-q", "-m", "main moved"]);
+            let main = vcs(&at, &["rev-parse", "HEAD"]);
+            vcs(&at, &["push", "-q", "origin", &format!("{main}:refs/heads/main")]);
+            vcs(&at, &["checkout", "-q", "--detach", &rig.head]);
+            let error = publish_finish(&rig, &finish_env("1", &rig.base)).unwrap_err();
+            assert!(error.0.contains("Destination changed"), "{}", error.0);
+            assert_eq!(rig.receipt(MOVED_RECEIPT).unwrap()["target_head"], json!(main));
+            assert!(
+                !rig.forge.state()["repos"][REPO]["pulls"][0]["merged"]
+                    .as_bool()
+                    .unwrap_or(false)
+            );
+        }
+        // Unmoved, GitHub's auto-merge waits on its own and the open pull request is reported with it on.
+        let held = rig(|model, _, _| model["auto_merge_holds"] = json!(true));
+        vcs(
+            &held.checkout(),
+            &["push", "-q", "origin", &format!("{}:refs/heads/{IDEA}", held.base)],
+        );
+        let Publication::Idea(open) = publish_finish(&held, &finish_env("1", &held.base)).expect("reports") else {
+            panic!("expected an open pull request");
+        };
+        assert_eq!((&open["merged"], &open["auto_merge"]), (&json!(false), &json!(true)));
     }
 
     // IDEAS-01: the finish publication pushes the tested head to the idea branch, opens its pull request with the

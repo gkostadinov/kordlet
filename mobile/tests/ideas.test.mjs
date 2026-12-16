@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { ApiClient } from "../src/lib/api.ts";
-import { advancedChanges, advancedDefaults, branchPrefixProblem, cardIdeaLabel, ideaChecksLabel, ideaOpen, ideaProgress, ideaSettings, ideaStatusLabel, ideaWaiting, projectPublishMode, publishModes, stoppedIdeaCard, stoppedLabel } from "../src/lib/ideas.ts";
+import { advancedChanges, advancedDefaults, branchPrefixProblem, cardIdeaLabel, ideaChecksLabel, ideaOpen, ideaProgress, ideaSettings, ideaStatusLabel, ideaWaiting, projectPublishMode, publishModes, stoppedActions, stoppedIdeaCard, stoppedLabel, stoppedNote } from "../src/lib/ideas.ts";
 import { projectDraft, publicationChange } from "../src/lib/projects.ts";
 import { validateEditablePlan } from "../src/lib/brainstorm.ts";
 
@@ -26,7 +26,7 @@ test("an idea counts landed cards, leaves dropped ones out and names the stopped
     { id: "c", title: "Docs", lane: "done", status: "completed" },
   ];
   assert.deepEqual(ideaProgress(idea, tasks), { landed: 1, total: 2, dropped: 1 });
-  assert.deepEqual(stoppedIdeaCard(idea, tasks), { id: "b", title: "Button", because: "failed" });
+  assert.deepEqual(stoppedIdeaCard(idea, tasks), { id: "b", title: "Button", because: "failed", finish: false });
   assert.equal(ideaStatusLabel("needs_owner"), "Needs you");
   assert.equal(ideaStatusLabel("finishing"), "Testing the whole branch");
   assert.equal(ideaChecksLabel({ checks: "pending" }), "Checks running");
@@ -46,7 +46,7 @@ test("Retry, Finish without it and Re-plan go only to the card the idea's stoppe
   // Another failed card is not the one the idea waits on; a parked card it waits on is.
   const idea = { status: "needs_owner", branch: "kordlet/csv", card_ids: ["a", "b"], stopped: { card_id: "b", title: "Button", because: "cancelled" } };
   assert.ok(ideaWaiting(idea));
-  assert.deepEqual(stoppedIdeaCard(idea, tasks), { id: "b", title: "Button", because: "cancelled" });
+  assert.deepEqual(stoppedIdeaCard(idea, tasks), { id: "b", title: "Button", because: "cancelled", finish: false });
   assert.equal(stoppedIdeaCard({ ...idea, stopped: { card_id: "b" } }, tasks).title, "Button (renamed)");
   assert.equal(stoppedIdeaCard({ ...idea, stopped: { card_id: "z", because: "trash" } }, tasks).title, "z");
   assert.equal(stoppedLabel("trash"), "In Trash");
@@ -59,6 +59,22 @@ test("Retry, Finish without it and Re-plan go only to the card the idea's stoppe
   // Abandon and the settings last until the idea merged or closed, a re-plan included.
   assert.ok(ideaOpen({ ...idea, replanning: true }));
   for (const status of ["merged", "closed"]) assert.ok(!ideaOpen({ status }), status);
+});
+
+test("a stopped finish card is retried, re-planned or the idea abandoned, never finished without (IDEAS-FIX-02)", () => {
+  const idea = { status: "needs_owner", branch: "kordlet/csv", card_ids: ["a"], stopped: { card_id: "f", title: "Finish: CSV", because: "failed", finish: true } };
+  const finish = stoppedIdeaCard(idea, []);
+  assert.deepEqual(finish, { id: "f", title: "Finish: CSV", because: "failed", finish: true });
+  assert.deepEqual(stoppedActions(finish, false), ["retry", "replan", "abandon"]);
+  assert.deepEqual(stoppedActions(finish, true), ["retry", "abandon"]);
+  assert.ok(!stoppedNote(finish, false).includes("without"));
+  assert.ok(!stoppedNote(finish, true).includes("close"));
+  // Any other stopped card keeps Finish without it (Close the idea for an idea of one task), and Re-plan for a plan.
+  const card = stoppedIdeaCard({ ...idea, stopped: { card_id: "a", title: "Model", because: "failed" } }, []);
+  assert.deepEqual(stoppedActions(card, false), ["retry", "finish_without", "replan"]);
+  assert.deepEqual(stoppedActions(card, true), ["retry", "finish_without"]);
+  assert.deepEqual(stoppedActions(null, false), []);
+  assert.equal(stoppedNote(null, false), "");
 });
 
 test("a project's idea settings change only when the owner changes them", () => {

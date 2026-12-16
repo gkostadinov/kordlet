@@ -6,7 +6,7 @@ import { h, icon, pill, chip, markdown, emptyState, loadingState, errorState, re
   harnessLabel, autoGrow, fmtClock, toggleSwitch, withMenu, openMenu, fill, confirmDialog } from './ui.js';
 import { get } from './api.js';
 import { state, on, loadDraft, watchDraft, projectName, workerMachine, putDraft } from './store.js';
-import { draftState, cardState, draftAttention, PUBLISH_MODES, ideaProgress, ideaState, ideaChecksText, ideaOpen, ideaStoppedCard, ideaStoppedText } from './model.js';
+import { draftState, cardState, draftAttention, PUBLISH_MODES, ideaProgress, ideaState, ideaChecksText, ideaOpen, ideaStoppedCard, ideaStoppedActions, ideaStoppedHint } from './model.js';
 import { brainstormMessage, brainstormUpdate, ideaUpdate } from './actions.js';
 import { openComposerDialog } from './composer.js';
 import { renderAttention } from './attention.js';
@@ -450,17 +450,20 @@ export function mount(root, route, { setTitle }) {
       idea.pr?.url ? ['Pull request', h('span', null, h('a', { href: idea.pr.url, target: '_blank', rel: 'noopener noreferrer', text: '#' + (idea.pr.number ?? '') }),
         checks ? h('span', { class: 'muted', text: ' · ' + checks }) : null)] : null,
     ].filter(Boolean);
-    // Retry, Finish without it and Re-plan answer the idea's `stopped` card, only while it waits for the owner.
+    // Retry, Finish without it and Re-plan answer the idea's `stopped` card, only while it waits for the owner; a
+    // stopped finish card is retried, re-planned or the idea abandoned, never finished without.
     const stopped = ideaStoppedCard(idea, state.cards);
     const actions = [];
     // An idea of one task made on its own has no plan to re-plan, and without its task it closes.
     const oneCard = draft.origin?.source === 'card';
-    if (stopped) {
-      actions.push(h('button', { class: 'btn sm primary', type: 'button', text: 'Retry ' + stopped.title, on: { click: act({ action: 'retry', card_id: stopped.id }, 'Retrying the card; its finished work is kept.') } }),
-        oneCard
+    for (const choice of ideaStoppedActions(stopped, oneCard)) {
+      if (choice === 'retry') actions.push(h('button', { class: 'btn sm primary', type: 'button', text: 'Retry ' + stopped.title, on: { click: act({ action: 'retry', card_id: stopped.id }, 'Retrying the card; its finished work is kept.') } }));
+      if (choice === 'finish_without') {
+        actions.push(oneCard
           ? h('button', { class: 'btn sm', type: 'button', text: 'Close the idea', on: { click: act({ action: 'finish_without', card_id: stopped.id }, 'The idea is closed.') } })
           : h('button', { class: 'btn sm', type: 'button', text: 'Finish without ' + stopped.title, on: { click: act({ action: 'finish_without', card_id: stopped.id }, 'The card is dropped from the idea.') } }));
-      if (!oneCard) actions.push(h('button', { class: 'btn sm', type: 'button', text: 'Re-plan', on: { click: act({ action: 'replan' }, 'The brainstorm reopens to plan the rest.') } }));
+      }
+      if (choice === 'replan') actions.push(h('button', { class: 'btn sm', type: 'button', text: 'Re-plan', on: { click: act({ action: 'replan' }, 'The brainstorm reopens to plan the rest.') } }));
     }
     if (open) {
       actions.push(h('button', { class: 'btn ghost sm danger', type: 'button', text: 'Abandon', on: { click: async () => {
@@ -476,7 +479,7 @@ export function mount(root, route, { setTitle }) {
         toggleSwitch('Auto-merge', idea.pr_auto_merge === true, (next) => act({ pr_auto_merge: next }, 'Auto-merge ' + (next ? 'on.' : 'off.'))(), { disabled: !open })),
       h('div', { class: 'setting' }, h('div', null, h('strong', { text: 'Auto-fix failing checks' }), h('p', { class: 'muted small', text: 'Repair failing checks of the pull request, at most twice in 72 hours.' })),
         toggleSwitch('Auto-fix', idea.ci_autofix !== false, (next) => act({ ci_autofix: next }, 'Auto-fix ' + (next ? 'on.' : 'off.'))(), { disabled: !open })),
-      stopped ? h('p', { class: 'muted small', text: ideaStoppedText(stopped) + ' Retry it with its finished work kept, finish the idea without it, or re-plan the rest.' }) : null,
+      stopped ? h('p', { class: 'muted small', text: ideaStoppedHint(stopped, oneCard) }) : null,
       idea.replanning ? h('p', { class: 'muted small', text: 'Re-planning: the brainstorm plans the rest; adding its plan to To do adds the cards to this idea.' }) : null,
       actions.length ? h('div', { class: 'idea-actions' }, actions) : null);
   }
