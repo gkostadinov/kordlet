@@ -180,26 +180,33 @@ pub fn merge_readiness_with(
             json!({"reason": "The destination branch is outside enrolled source synchronization"}),
         ));
     }
+    // The project's named publisher, or (PUBLISHER-ANY-01) any worker that can publish the target now.
     let publisher = get(&project, "merge_worker").cloned().unwrap_or(Value::Null);
     let publisher_id = publisher.as_str().filter(|_| truthy(&publisher)).unwrap_or_default();
-    let worker = view.worker(publisher_id);
-    let waiting = || with(json!({"reason": "Waiting for the enrolled GitHub publication worker"}));
-    let Some(worker) = worker else {
-        return Ok(waiting());
+    let candidates: Vec<crate::entities::worker::Worker> = if publisher_id.is_empty() {
+        let mut all = view.workers();
+        all.sort_by(|a, b| a.id().cmp(b.id()));
+        all
+    } else {
+        view.worker(publisher_id).into_iter().collect()
     };
-    let doc = worker.to_v1();
-    let scope = publication_scope(
-        &doc,
-        get(&project, "github_repo").unwrap_or(&Value::Null),
-        get(&project, "merge_policy"),
-    );
-    let stale = seconds(now) - last_seen_seconds(view, &worker) > config.fresh_seconds as f64;
-    let capable = py_in_key(&json!(MERGE_CAPABILITY), &doc, "capabilities").unwrap_or(false);
-    let in_scope = scope
-        .as_ref()
-        .is_some_and(|s| py_in_key(&target, s, "branches").unwrap_or(false));
-    let serves = py_in(&json!(parent.project()), get(&doc, "projects").unwrap_or(&json!([]))).unwrap_or(false);
-    if stale || !capable || !in_scope || !serves || !node_allows(view, config, publisher_id, Some(parent.project())) {
+    let waiting = || with(json!({"reason": "Waiting for the enrolled GitHub publication worker"}));
+    let qualifies = |worker: &crate::entities::worker::Worker| {
+        let doc = worker.to_v1();
+        let scope = publication_scope(
+            &doc,
+            get(&project, "github_repo").unwrap_or(&Value::Null),
+            get(&project, "merge_policy"),
+        );
+        let stale = seconds(now) - last_seen_seconds(view, worker) > config.fresh_seconds as f64;
+        let capable = py_in_key(&json!(MERGE_CAPABILITY), &doc, "capabilities").unwrap_or(false);
+        let in_scope = scope
+            .as_ref()
+            .is_some_and(|s| py_in_key(&target, s, "branches").unwrap_or(false));
+        let serves = py_in(&json!(parent.project()), get(&doc, "projects").unwrap_or(&json!([]))).unwrap_or(false);
+        !stale && capable && in_scope && serves && node_allows(view, config, worker.id(), Some(parent.project()))
+    };
+    if !candidates.iter().any(qualifies) {
         return Ok(waiting());
     }
     let mut ready = with(json!({"available": true}));

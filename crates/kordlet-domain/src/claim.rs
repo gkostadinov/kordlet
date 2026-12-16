@@ -106,6 +106,15 @@ pub fn after_completion(job: &Map<String, Value>) -> bool {
     text(job, "stage") == "answer" || is_set(job, "environment")
 }
 
+/// The step as the publication authority must judge it at a grant: held by the claiming worker. PUBLISHER-ANY-01:
+/// a project that publishes from any available machine pins no publisher, so the authority checks the exact worker
+/// about to publish; a pinned step is unchanged, as its pin must name that worker to get here.
+fn claimant_view(job: &Map<String, Value>, worker_id: &str) -> Step {
+    let mut held = job.clone();
+    held.insert("worker_id".into(), Value::from(worker_id));
+    crate::lease::typed(&held)
+}
+
 /// v1 `claim` (`controller.py:685-886`). Answers `Reply::Claim`, or `Reply::ClaimPending` with an
 /// `Outbound::RouteChoice` while the external router chooses; the claim then comes back with the ticket.
 pub fn claim(
@@ -666,7 +675,7 @@ fn grant(
             let summary = "The bounded publication verification window expired; no further publication was dispatched";
             return Ok(stop(work, &run, id, &job, summary, seams));
         }
-        let typed: Step = crate::lease::typed(&job);
+        let typed = claimant_view(&job, worker_id);
         let authority = work.with(|c| seams.publication_authority(c.view, c.config, &run, &typed, false, c.now));
         match authority {
             Ok(_) => {}
@@ -704,7 +713,7 @@ fn grant(
     };
     let policy = text(&project_settings, "merge_policy").to_string();
     if step.stage() == "merge" && ["pull_request", "protected_pr"].contains(&policy.as_str()) {
-        let typed: Step = crate::lease::typed(&job);
+        let typed = claimant_view(&job, worker_id);
         let authority = work.with(|c| seams.publication_authority(c.view, c.config, &run, &typed, true, c.now));
         let authority = match authority {
             Ok(authority) => authority,
@@ -1588,6 +1597,30 @@ mod tests {
         )];
         let after = claim_on(&mut w.ctx(), &events, "worker-2", None, &fake).unwrap();
         assert_eq!(job_of(&after), None);
+    }
+
+    // PUBLISHER-ANY-01: the authority judges a grant as held by the claiming worker, so a merge step that names no
+    // publisher is admitted for the exact worker about to run it, and a pinned or held step keeps nothing else.
+    #[test]
+    fn the_authority_sees_the_step_held_by_the_claimant() {
+        let job = json!({"id": "job-m", "run_id": "run-1", "project": "demo", "stage": "merge", "status": "queued",
+            "attempt": 1, "depends_on": [], "worker_id": null, "requirements": {"worker_id": "worker-2"}});
+        let held = claimant_view(job.as_object().unwrap(), "worker-2");
+        assert_eq!(held.worker_id.as_deref(), Some("worker-2"));
+        let doc = held.to_v1();
+        assert_eq!(doc["requirements"], json!({"worker_id": "worker-2"}));
+        assert_eq!(
+            (doc["id"].clone(), doc["stage"].clone()),
+            (json!("job-m"), json!("merge"))
+        );
+        let unpinned = json!({"id": "job-m", "run_id": "run-1", "project": "demo", "stage": "merge",
+            "status": "queued", "attempt": 1, "depends_on": []});
+        assert_eq!(
+            claimant_view(unpinned.as_object().unwrap(), "worker-1")
+                .worker_id
+                .as_deref(),
+            Some("worker-1")
+        );
     }
 
     #[test]

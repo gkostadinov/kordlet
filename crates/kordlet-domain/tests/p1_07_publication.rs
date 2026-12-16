@@ -794,7 +794,54 @@ mod publication {
         p.as_object_mut().unwrap().remove("merge_worker");
         w.config = Config::from_v1(&json!({"projects": {"demo": p}}));
         assert!(w.authority(&Fake::default(), true, false).is_ok());
+        // PUBLISHER-ANY-01: with neither, any qualifying worker publishes; without one, none does.
         w.patch_step("job-merge", json!({"worker_id": null}));
+        assert!(w.authority(&Fake::default(), true, false).is_ok());
+        w.patch(
+            kordlet_domain::entities::worker::KIND,
+            "worker-1",
+            json!({"publication_scopes": []}),
+        );
+        assert_eq!(w.authority(&Fake::default(), true, false), Err(unhealthy));
+    }
+
+    // PUBLISHER-ANY-01: a project that lets any available machine publish admits the qualifying worker that holds the
+    // merge step, whichever it is, and still refuses one outside the publication scope; a pinned project admits only
+    // its publisher.
+    #[test]
+    fn any_qualifying_worker_publishes_for_a_project_without_a_pinned_publisher() {
+        let any = || {
+            let mut w = World::new();
+            let mut p = project();
+            p.as_object_mut().unwrap().remove("merge_worker");
+            w.config = Config::from_v1(&json!({"projects": {"demo": p}}));
+            put_v1(
+                &mut w.view,
+                kordlet_domain::entities::worker::KIND,
+                json!({"id": "worker-2", "machine": "host-b",
+                "harnesses": ["codex"], "projects": ["demo"], "capacity": 1,
+                "capabilities": ["github-pr-merge-v1"],
+                "publication_scopes": [{"repo": "acme/demo", "branches": ["main"], "policy": "pull_request"}]}),
+            );
+            w.view.seen.insert("worker-2".into(), TsUs(NOW.0 - 5_000_000));
+            w.patch_step("job-merge", json!({"worker_id": "worker-2", "machine": "host-b"}));
+            w
+        };
+        let w = any();
+        assert!(w.authority(&Fake::default(), true, false).is_ok());
+        let unhealthy =
+            Rejection::BadRequest("The exact publication worker is not currently authorized and healthy".into());
+        // The holder must itself qualify: another worker that could publish does not stand in for it.
+        let mut w = any();
+        w.patch(
+            kordlet_domain::entities::worker::KIND,
+            "worker-2",
+            json!({"publication_scopes": [{"repo": "acme/demo", "branches": ["release"], "policy": "pull_request"}]}),
+        );
+        assert_eq!(w.authority(&Fake::default(), true, false), Err(unhealthy.clone()));
+        // A pinned publisher admits only itself.
+        let mut w = any();
+        w.config = Config::from_v1(&json!({"projects": {"demo": project()}}));
         assert_eq!(w.authority(&Fake::default(), true, false), Err(unhealthy));
     }
 
@@ -1761,6 +1808,46 @@ mod publication {
                 "The parent task must finish trusted tests and independent review first"
             ))
         );
+    }
+
+    // PUBLISHER-ANY-01: without a pinned publisher, a verified run can publish when any fresh worker that serves the
+    // project, may publish its repository into the destination and has the merge capability is online.
+    #[test]
+    fn merge_readiness_takes_any_qualifying_publisher_when_none_is_pinned() {
+        let fake = Fake::default();
+        let unpinned = || {
+            let mut w = verified_world();
+            let mut p = project();
+            p.as_object_mut().unwrap().remove("merge_worker");
+            w.config = Config::from_v1(&json!({"projects": {"demo": p}}));
+            w
+        };
+        let w = unpinned();
+        assert_eq!(readiness(&w, &fake, false).unwrap()["available"], true);
+        let waiting = "Waiting for the enrolled GitHub publication worker";
+        let refusals = [
+            json!({"publication_scopes": [{"repo": "acme/demo", "branches": ["release"], "policy": "pull_request"}]}),
+            json!({"capabilities": []}),
+            json!({"projects": []}),
+        ];
+        for patch in refusals {
+            let mut w = unpinned();
+            w.patch(kordlet_domain::entities::worker::KIND, "worker-1", patch.clone());
+            assert_eq!(readiness(&w, &fake, false).unwrap()["reason"], waiting, "{patch}");
+        }
+        let mut w = unpinned();
+        w.view.seen.insert("worker-1".into(), TsUs(NOW.0 - 46_000_000));
+        assert_eq!(readiness(&w, &fake, false).unwrap()["reason"], waiting);
+        // Another fresh worker that qualifies stands in for a stale one.
+        put_v1(
+            &mut w.view,
+            kordlet_domain::entities::worker::KIND,
+            json!({"id": "worker-2", "machine": "host-b", "harnesses": ["codex"], "projects": ["demo"],
+            "capacity": 1, "capabilities": ["github-pr-merge-v1"],
+            "publication_scopes": [{"repo": "acme/demo", "branches": ["main"], "policy": "pull_request"}]}),
+        );
+        w.view.seen.insert("worker-2".into(), TsUs(NOW.0 - 5_000_000));
+        assert_eq!(readiness(&w, &fake, false).unwrap()["available"], true);
     }
 
     fn child_run(id: &str, status: &str, kind: Option<&str>, digest: Option<&str>) -> Value {

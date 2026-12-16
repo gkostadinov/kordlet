@@ -42,6 +42,8 @@ pub const PROJECT_CATALOG_SOURCES: &str = "project_catalog_sources";
 pub const ARCHIVED_PROJECTS: &str = "archived_projects";
 /// The key under which the shell hands `create` and `preview` the GitHub read (see the module documentation).
 pub const GITHUB_PREVIEW_KEY: &str = "github_preview";
+/// PUBLISHER-ANY-01: the publication `worker_id` that lets any available machine publish (as do null and absent).
+pub const ANY_PUBLISHER: &str = "any";
 
 use crate::sched::fallback::agent_label;
 use crate::worker_reg::HARNESSES;
@@ -1871,45 +1873,46 @@ pub fn public(view: &dyn View, config: &Config, now: TsUs, project_id: &str, pro
         publication.insert("direct_push".to_string(), json!(true));
     }
     if matches!(mode.as_str(), Some("manual_merge" | "auto_merge")) {
-        let publisher = project.get("merge_worker").and_then(Value::as_str).unwrap_or_default();
+        // PUBLISHER-ANY-01: a project publishes from the one machine the owner named (`merge_worker`), or, when none
+        // is named, from any selected machine that can publish it now.
+        let pinned = project
+            .get("merge_worker")
+            .and_then(Value::as_str)
+            .filter(|w| !w.is_empty());
         // The machine whose private publication scope granted the merge branches, so the owner can tell where the
         // project's default merge branch comes from.
-        if !publisher.is_empty() {
+        if let Some(publisher) = pinned {
             publication.insert("worker_id".to_string(), json!(publisher));
         }
-        let worker = view.worker(publisher).map(|w| w.to_v1()).unwrap_or(Value::Null);
-        let worker_map = worker.as_object().cloned().unwrap_or_default();
-        let repo = project.get("github_repo").and_then(Value::as_str);
-        let scope =
-            crate::nodes::publication_scope(&worker_map, repo, project.get("merge_policy").and_then(Value::as_str));
+        publication.insert(
+            "publisher".to_string(),
+            json!(if pinned.is_some() { "pinned" } else { "any" }),
+        );
         let branches = project.get("merge_branches").map(support::strings).unwrap_or_default();
-        let scope_branches = scope
-            .as_ref()
-            .and_then(|s| s.get("branches"))
-            .map(support::strings)
-            .unwrap_or_default();
         let enrolled = project
             .get("source_sync")
             .and_then(|s| s.get("branches"))
             .map(support::strings)
             .unwrap_or_default();
-        let subset = |small: &[String], big: &[String]| small.iter().all(|b| big.contains(b));
-        let waiting = !selected.iter().any(|w| w == publisher)
-            || !node_allows(view, config, publisher, Some(project_id))
-            || !is_fresh(view, config, now, publisher)
-            || !worker
-                .get("projects")
-                .is_some_and(|p| support::strings(p).iter().any(|x| x == project_id))
-            || scope.is_none()
-            || branches.is_empty()
-            || !subset(&branches, &scope_branches)
-            || !subset(&branches, &enrolled);
+        let candidates: Vec<String> = match pinned {
+            Some(publisher) => vec![publisher.to_string()],
+            None => selected.clone(),
+        };
+        let available: Vec<String> = candidates
+            .iter()
+            .filter(|w| publisher_check(view, config, now, project_id, project, &selected, w, &branches).is_ok())
+            .cloned()
+            .collect();
+        publication.insert("available_workers".to_string(), json!(available));
+        let waiting = available.is_empty() || branches.is_empty() || !branches.iter().all(|b| enrolled.contains(b));
         if waiting {
             publication.insert("status".to_string(), json!("needs_worker"));
-            publication.insert(
-                "reason".to_string(),
-                json!("Waiting for a fresh selected publisher authorized for this repository, destination branches and protection policy"),
-            );
+            let reason = if pinned.is_some() {
+                "Waiting for a fresh selected publisher authorized for this repository, destination branches and protection policy".to_string()
+            } else {
+                any_publisher_reason(view, config, now, project_id, project, &selected, &branches)
+            };
+            publication.insert("reason".to_string(), json!(reason));
         }
     }
     let kind = if catalog {
@@ -1985,6 +1988,99 @@ pub fn public(view: &dyn View, config: &Config, now: TsUs, project_id: &str, pro
         json!({"status": status, "message": message, "workers": details}),
     );
     Value::Object(out)
+}
+
+/// Why a machine cannot publish a project now, the first thing missing in the order an owner can fix it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PublisherGap {
+    /// The machine is not selected for the project, or is disabled or revoked.
+    NotSelected,
+    /// The machine has no private publication scope for the repository, merge policy and every merge branch.
+    NoScope,
+    /// The machine is authorized but offline, or does not serve the project yet.
+    Unavailable,
+}
+
+/// PUBLISHER-ANY-01: whether `worker_id` can publish `project` now: selected and allowed for it, fresh, advertising
+/// it, and privately authorized (its publication scope) for the repository, the merge policy and every branch of
+/// `branches`. The same checks the readiness of a pinned publisher made before.
+#[allow(clippy::too_many_arguments)]
+fn publisher_check(
+    view: &dyn View,
+    config: &Config,
+    now: TsUs,
+    project_id: &str,
+    project: &Value,
+    selected: &[String],
+    worker_id: &str,
+    branches: &[String],
+) -> Result<(), PublisherGap> {
+    if !selected.iter().any(|w| w == worker_id) || !node_allows(view, config, worker_id, Some(project_id)) {
+        return Err(PublisherGap::NotSelected);
+    }
+    let worker = view.worker(worker_id).map(|w| w.to_v1()).unwrap_or(Value::Null);
+    let worker_map = worker.as_object().cloned().unwrap_or_default();
+    let scope = crate::nodes::publication_scope(
+        &worker_map,
+        project.get("github_repo").and_then(Value::as_str),
+        project.get("merge_policy").and_then(Value::as_str),
+    );
+    let scope_branches = scope
+        .as_ref()
+        .and_then(|s| s.get("branches"))
+        .map(support::strings)
+        .unwrap_or_default();
+    if scope.is_none() || !branches.iter().all(|b| scope_branches.contains(b)) {
+        return Err(PublisherGap::NoScope);
+    }
+    let advertised = worker
+        .get("projects")
+        .is_some_and(|p| support::strings(p).iter().any(|x| x == project_id));
+    if !is_fresh(view, config, now, worker_id) || !advertised {
+        return Err(PublisherGap::Unavailable);
+    }
+    Ok(())
+}
+
+/// What a project that publishes from any available machine waits for when none can publish now.
+fn any_publisher_reason(
+    view: &dyn View,
+    config: &Config,
+    now: TsUs,
+    project_id: &str,
+    project: &Value,
+    selected: &[String],
+    branches: &[String],
+) -> String {
+    if branches.is_empty() {
+        return "Choose at least one merge branch in the project's publication settings".to_string();
+    }
+    let gaps: Vec<(String, PublisherGap)> = selected
+        .iter()
+        .filter_map(|w| {
+            publisher_check(view, config, now, project_id, project, selected, w, branches)
+                .err()
+                .map(|gap| (w.clone(), gap))
+        })
+        .collect();
+    let authorized: Vec<&str> = gaps
+        .iter()
+        .filter(|(_, gap)| *gap == PublisherGap::Unavailable)
+        .map(|(w, _)| w.as_str())
+        .collect();
+    if !authorized.is_empty() {
+        return format!(
+            "Waiting for a machine that may publish this project to come online and serve it ({})",
+            authorized.join(", ")
+        );
+    }
+    if gaps.iter().all(|(_, gap)| *gap == PublisherGap::NotSelected) {
+        return "Waiting for a selected, enabled machine authorized to publish this repository".to_string();
+    }
+    format!(
+        "No selected machine is privately authorized to publish this repository into {} with this protection policy",
+        branches.join(", ")
+    )
 }
 
 /// `projects.list_projects(c, archived)`: every project, or every archived one, as the owner sees it.
@@ -2204,8 +2300,11 @@ fn apply_publication(draft: &Draft<'_>, project: &mut Map<String, Value>, value:
         None => project.get("merge_policy").and_then(Value::as_str),
     }
     .filter(|p| matches!(*p, "protected_pr" | "pull_request"));
+    // PUBLISHER-ANY-01: a named worker pins the publisher; none (absent, null or "any") lets any selected machine that
+    // can publish now take a merge.
     let explicit_worker = match policy.get("worker_id") {
         None | Some(Value::Null) => None,
+        Some(Value::String(w)) if w == ANY_PUBLISHER => None,
         Some(Value::String(w)) if selected.contains(w) => Some(w.clone()),
         Some(_) => return Err(invalid("Choose an enrolled publication worker")),
     }
@@ -2288,7 +2387,13 @@ fn apply_publication(draft: &Draft<'_>, project: &mut Map<String, Value>, value:
     project.insert("merge_policy".to_string(), json!(policy_name));
     project.insert("merge_enabled".to_string(), json!(true));
     project.insert("auto_merge".to_string(), json!(mode == "auto_merge"));
-    project.insert("merge_worker".to_string(), json!(worker_id));
+    // Only a named publisher is stored: without one, the merge step is not pinned and any machine that can publish
+    // the card's target takes it (`board::lanes::merge`, `sched::eligible`).
+    let pinned = explicit_worker.map(|_| worker_id);
+    match &pinned {
+        Some(worker_id) => project.insert("merge_worker".to_string(), json!(worker_id)),
+        None => project.remove("merge_worker"),
+    };
     project.insert("merge_commands".to_string(), json!([["@adapter:github-merge"]]));
     project.insert(
         "merge_branches".to_string(),
@@ -2297,13 +2402,48 @@ fn apply_publication(draft: &Draft<'_>, project: &mut Map<String, Value>, value:
     project.insert("default_target_branch".to_string(), json!(default_target));
     project.insert(
         "publication".to_string(),
-        json!({"mode": mode, "worker_id": worker_id, "branches": branches, "protection": protection}),
+        json!({"mode": mode, "worker_id": pinned, "branches": branches, "protection": protection}),
     );
     project.insert(
         "authorization".to_string(),
         json!("Owner authorized implementation, trusted verification and normal GitHub PR merging into the explicitly enrolled destination branches. Never bypass repository rules or deploy without separate enrollment."),
     );
     Ok(())
+}
+
+/// PUBLISHER-ANY-01: a merge step is pinned to the project's publisher when it is queued (`board::lanes::merge`).
+/// When the owner names another publisher, or lets any available machine publish, the project's queued merge steps
+/// (a pending pull request's next poll among them) that were pinned to the old publisher follow the new choice, so a
+/// merge waiting on a machine that went missing is not left behind. A pin from anything else is left alone.
+fn repin_queued_merges(d: &mut Draft<'_>, project_id: &str, before: Option<&Value>, after: Option<&Value>) {
+    let Some(old) = before.and_then(Value::as_str).filter(|w| !w.is_empty()) else {
+        return;
+    };
+    let new = after.and_then(Value::as_str).filter(|w| !w.is_empty());
+    if new == Some(old) {
+        return;
+    }
+    let steps: Vec<(String, Map<String, Value>)> = d
+        .view()
+        .queued_steps()
+        .into_iter()
+        .filter(|s| s.project.as_deref() == Some(project_id) && s.stage() == "merge")
+        .filter_map(|s| {
+            let doc = s.to_v1();
+            let requirements = doc.get("requirements")?.as_object()?.clone();
+            (requirements.get("worker_id").and_then(Value::as_str) == Some(old))
+                .then(|| (s.id().to_string(), requirements))
+        })
+        .collect();
+    for (id, mut requirements) in steps {
+        match new {
+            Some(worker) => requirements.insert("worker_id".to_string(), json!(worker)),
+            None => requirements.remove("worker_id"),
+        };
+        let mut set = Map::new();
+        set.insert("requirements".to_string(), Value::Object(requirements));
+        d.field_change(crate::entities::step::KIND, &id, set, Vec::new());
+    }
 }
 
 /// `projects._busy`: whether a job of the project is running.
@@ -2837,7 +2977,10 @@ pub fn update(ctx: &mut Ctx<'_>, project_id: &str, body: &Map<String, Value>) ->
         project.insert("selected_workers".to_string(), json!(selected));
     }
     if let Some(publication) = body.get("publication") {
+        let before = project.get("merge_worker").cloned();
         apply_publication(&d, &mut project, publication)?;
+        let after = project.get("merge_worker").cloned();
+        repin_queued_merges(&mut d, project_id, before.as_ref(), after.as_ref());
     }
     for key in ["timeout_s", "implement_timeout_s"] {
         if let Some(value) = body.get(key) {
@@ -4996,13 +5139,17 @@ mod publication_tests {
         assert_eq!(policy["merge_policy"], json!("pull_request"));
         assert_eq!(policy["merge_enabled"], json!(true));
         assert_eq!(policy["auto_merge"], json!(true));
-        assert_eq!(policy["merge_worker"], json!("one"));
+        // PUBLISHER-ANY-01: no worker named, so none is pinned: any machine that can publish takes the merge.
+        assert!(policy.get("merge_worker").is_none());
+        assert_eq!(policy["publication"]["worker_id"], Value::Null);
         assert_eq!(policy["merge_branches"], json!(["preview"]));
         assert_eq!(policy["default_target_branch"], json!("preview"));
         assert_eq!(policy["merge_commands"], json!([["@adapter:github-merge"]]));
         assert_eq!(policy["publication"]["protection"], json!("repository"));
         // The publisher does not advertise the project yet.
         assert_eq!(created["project"]["publication"]["status"], json!("needs_worker"));
+        assert_eq!(created["project"]["publication"]["publisher"], json!("any"));
+        assert_eq!(created["project"]["publication"]["available_workers"], json!([]));
         let advertised = crate::entities::worker::Worker::from_v1(&json!({"id": "one", "machine": "host-a",
             "projects": [id], "harnesses": ["codex"], "capabilities": ["github-pr-merge-v1"],
             "publication_scopes": [{"repo": "owner/repo", "branches": ["main", "preview"], "policy": "pull_request"}]}))
@@ -5011,6 +5158,174 @@ mod publication_tests {
         let listed = list(&world.view, &world.config, world.now, false);
         assert_eq!(listed["projects"][0]["publication"]["status"], json!("ready"));
         assert_eq!(listed["projects"][0]["publication"]["mode"], json!("auto_merge"));
+        assert_eq!(
+            listed["projects"][0]["publication"]["available_workers"],
+            json!(["one"])
+        );
+    }
+
+    fn advertise(world: &mut World, id: &str, project: &str) {
+        let worker = crate::entities::worker::Worker::from_v1(&json!({"id": id, "machine": "host-a",
+            "projects": [project], "harnesses": ["codex"], "capabilities": ["github-pr-merge-v1"],
+            "publication_scopes": [{"repo": "owner/repo", "branches": ["main", "preview"], "policy": "pull_request"}]}))
+        .expect("a worker");
+        world.view.put(&worker);
+        world.view.seen.insert(id.to_string(), world.now);
+    }
+
+    fn policy_of(world: &World, id: &str) -> Value {
+        config::effective_project(&world.view, &world.config, id)
+            .expect("enrolled")
+            .to_v1()
+    }
+
+    fn update_publication(world: &mut World, id: &str, publication: Value) -> Result<Value, Rejection> {
+        world.answer(Command::Project(Cmd::Update {
+            project_id: id.to_string(),
+            body: obj(json!({"publication": publication})),
+        }))
+    }
+
+    // PUBLISHER-ANY-01: the owner names one publishing machine, or lets any available machine publish ("any", null or
+    // no worker at all); a named machine must be selected and able to publish, and a refused change changes nothing.
+    #[test]
+    fn the_owner_pins_a_publisher_or_lets_any_available_machine_publish() {
+        let mut world = world();
+        world.worker("two", &[], &["codex"]);
+        let scope = json!([{"repo": "owner/repo", "branches": ["main", "preview"], "policy": "pull_request"}]);
+        capable(&mut world, "one", scope.clone());
+        capable(&mut world, "two", scope);
+        let created = create(
+            &mut world,
+            json!({"mode": "auto_merge", "branches": ["main"], "worker_id": "two"}),
+        )
+        .expect("created");
+        let id = created["project"]["id"].as_str().expect("an id").to_string();
+        assert_eq!(policy_of(&world, &id)["merge_worker"], json!("two"));
+        assert_eq!(policy_of(&world, &id)["publication"]["worker_id"], json!("two"));
+        assert_eq!(created["project"]["publication"]["publisher"], json!("pinned"));
+        assert_eq!(created["project"]["publication"]["worker_id"], json!("two"));
+        let shown =
+            update_publication(&mut world, &id, json!({"mode": "auto_merge", "worker_id": "any"})).expect("any");
+        assert!(policy_of(&world, &id).get("merge_worker").is_none());
+        assert_eq!(policy_of(&world, &id)["publication"]["worker_id"], Value::Null);
+        assert_eq!(shown["project"]["publication"]["publisher"], json!("any"));
+        assert!(shown["project"]["publication"].get("worker_id").is_none());
+        update_publication(&mut world, &id, json!({"mode": "auto_merge", "worker_id": "one"})).expect("pinned");
+        assert_eq!(policy_of(&world, &id)["merge_worker"], json!("one"));
+        // A pin stays until the publication is applied again without a worker.
+        world
+            .answer(Command::Project(Cmd::Update {
+                project_id: id.clone(),
+                body: obj(json!({"test_command": "make test"})),
+            }))
+            .expect("edited");
+        assert_eq!(policy_of(&world, &id)["merge_worker"], json!("one"));
+        update_publication(&mut world, &id, json!({"mode": "manual_merge"})).expect("no worker");
+        assert!(policy_of(&world, &id).get("merge_worker").is_none());
+        update_publication(&mut world, &id, json!({"mode": "auto_merge", "worker_id": "one"})).expect("pinned");
+        update_publication(&mut world, &id, json!({"mode": "auto_merge", "worker_id": null})).expect("null");
+        assert!(policy_of(&world, &id).get("merge_worker").is_none());
+        // A machine the project does not select, or one that cannot publish, is refused.
+        assert_eq!(
+            update_publication(&mut world, &id, json!({"mode": "auto_merge", "worker_id": "three"})),
+            Err(Rejection::BadRequest("Choose an enrolled publication worker".into()))
+        );
+        capable(
+            &mut world,
+            "two",
+            json!([{"repo": "owner/other", "branches": ["main"], "policy": "pull_request"}]),
+        );
+        assert!(update_publication(&mut world, &id, json!({"mode": "auto_merge", "worker_id": "two"})).is_err());
+        assert!(policy_of(&world, &id).get("merge_worker").is_none());
+        // "any" still needs one machine that can publish now.
+        capable(
+            &mut world,
+            "one",
+            json!([{"repo": "owner/other", "branches": ["main"], "policy": "pull_request"}]),
+        );
+        assert!(update_publication(&mut world, &id, json!({"mode": "auto_merge", "worker_id": "any"})).is_err());
+    }
+
+    // PUBLISHER-ANY-01: a project without a pinned publisher is ready when one selected machine that may publish its
+    // repository, branches and policy is online and serves it, and otherwise says what it waits for; a pinned one waits
+    // for its own machine even when another could publish.
+    #[test]
+    fn readiness_names_the_machines_that_can_publish_now() {
+        let mut world = world();
+        world.worker("two", &[], &["codex"]);
+        let scope = json!([{"repo": "owner/repo", "branches": ["main", "preview"], "policy": "pull_request"}]);
+        capable(&mut world, "one", scope.clone());
+        capable(&mut world, "two", scope);
+        let created = create(&mut world, json!({"mode": "auto_merge", "branches": ["main"]})).expect("created");
+        let id = created["project"]["id"].as_str().expect("an id").to_string();
+        let publication =
+            |world: &World| list(&world.view, &world.config, world.now, false)["projects"][0]["publication"].clone();
+        let waiting = publication(&world);
+        assert_eq!(waiting["status"], json!("needs_worker"));
+        assert_eq!(
+            waiting["reason"],
+            json!("Waiting for a machine that may publish this project to come online and serve it (one, two)")
+        );
+        advertise(&mut world, "two", &id);
+        let ready = publication(&world);
+        assert_eq!(ready["status"], json!("ready"));
+        assert_eq!(ready["publisher"], json!("any"));
+        assert_eq!(ready["available_workers"], json!(["two"]));
+        advertise(&mut world, "one", &id);
+        assert_eq!(publication(&world)["available_workers"], json!(["one", "two"]));
+        // A stale machine is not available.
+        world.advance(3600);
+        world.view.seen.insert("two".to_string(), world.now);
+        assert_eq!(publication(&world)["available_workers"], json!(["two"]));
+        // Pinned to the stale machine, the project waits although another could publish.
+        world.view.seen.insert("one".to_string(), world.now);
+        update_publication(&mut world, &id, json!({"mode": "auto_merge", "worker_id": "one"})).expect("pinned");
+        world.advance(3600);
+        world.view.seen.insert("two".to_string(), world.now);
+        let pinned = publication(&world);
+        assert_eq!(pinned["status"], json!("needs_worker"));
+        assert_eq!(pinned["publisher"], json!("pinned"));
+        assert_eq!(pinned["available_workers"], json!([]));
+    }
+
+    // PUBLISHER-ANY-01: a merge step queued for the old publisher follows a change of publisher (a project's merges waited
+    // on a machine that could no longer publish); one pinned to another worker is left alone until "any" unpins it
+    // too. (A project's setup cannot change while one of its steps runs.)
+    #[test]
+    fn queued_merges_follow_a_change_of_publisher() {
+        let mut world = world();
+        world.worker("two", &[], &["codex"]);
+        let scope = json!([{"repo": "owner/repo", "branches": ["main", "preview"], "policy": "pull_request"}]);
+        capable(&mut world, "one", scope.clone());
+        capable(&mut world, "two", scope);
+        let created = create(
+            &mut world,
+            json!({"mode": "auto_merge", "branches": ["main"], "worker_id": "one"}),
+        )
+        .expect("created");
+        let id = created["project"]["id"].as_str().expect("an id").to_string();
+        let step = |step_id: &str, status: &str, pin: &str| {
+            crate::entities::step::Step::from_v1(&json!({"id": step_id, "run_id": "run-1", "project": id,
+                "stage": "merge", "status": status, "requirements": {"worker_id": pin, "harness": "codex"}}))
+            .expect("a step")
+        };
+        world.view.put(&step("merge-queued", "queued", "one"));
+        world.view.put(&step("merge-other", "queued", "two"));
+        let requirements =
+            |world: &World, step_id: &str| world.view.step(step_id).expect("a step").to_v1()["requirements"].clone();
+        update_publication(&mut world, &id, json!({"mode": "auto_merge", "worker_id": "two"})).expect("repinned");
+        assert_eq!(
+            requirements(&world, "merge-queued"),
+            json!({"worker_id": "two", "harness": "codex"})
+        );
+        assert_eq!(
+            requirements(&world, "merge-other"),
+            json!({"worker_id": "two", "harness": "codex"})
+        );
+        update_publication(&mut world, &id, json!({"mode": "auto_merge", "worker_id": "any"})).expect("any");
+        assert_eq!(requirements(&world, "merge-queued"), json!({"harness": "codex"}));
+        assert_eq!(requirements(&world, "merge-other"), json!({"harness": "codex"}));
     }
 
     // BRANCH-HONESTY-01: the owner sees where a card with an empty target merges, the merge branches the publishing
@@ -5025,7 +5340,7 @@ mod publication_tests {
         );
         let created = create(
             &mut merging,
-            json!({"mode": "auto_merge", "branches": ["preview", "main"]}),
+            json!({"mode": "auto_merge", "branches": ["preview", "main"], "worker_id": "one"}),
         )
         .expect("created");
         let shown = &created["project"];
@@ -5033,6 +5348,7 @@ mod publication_tests {
         assert_eq!(shown["default_target_branch"], json!("preview"));
         assert_eq!(shown["merge_branches"], json!(["preview", "main"]));
         assert_eq!(shown["publication"]["worker_id"], json!("one"));
+        assert_eq!(shown["publication"]["publisher"], json!("pinned"));
         // A verify-only project merges nowhere and names no publisher.
         let mut verifying = world();
         let created = create(&mut verifying, json!({"mode": "verify"})).expect("created");

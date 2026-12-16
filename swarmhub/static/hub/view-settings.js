@@ -16,17 +16,31 @@ const PUBLICATION = {
   manual_merge: ['Manual merge (current policy)', 'Keeps the existing manual merge policy.'],
 };
 
-/** Where tasks merge: the default merge branch and the branches the publishing machine is granted (read-only). */
+/** The value of the Publisher choice that lets any available machine publish (PUBLISHER-ANY-01). */
+export const ANY_PUBLISHER = 'any';
+
+const machineName = (id) => state.nodes.list.find((node) => node.id === id)?.machine || id;
+
+/** Who publishes a project's merges: one pinned machine, or any available machine that may (PUBLISHER-ANY-01). */
+export function publisherText(project) {
+  const pinned = project.publication?.worker_id;
+  if (pinned) return machineName(pinned);
+  const available = project.publication?.available_workers || [];
+  return 'Any available machine' + (available.length ? ' (now: ' + available.map(machineName).join(', ') + ')' : '');
+}
+
+/** Where tasks merge: the default merge branch, the branches the publishing machines are granted and who publishes (read-only). */
 function mergeRows(project) {
   const branches = project.merge_branches || [];
   if (!project.default_target_branch && !branches.length) return [];
   const publisher = project.publication?.worker_id;
-  const machine = publisher ? state.nodes.list.find((node) => node.id === publisher)?.machine || publisher : null;
+  const machine = publisher ? machineName(publisher) : null;
   return [
     project.default_target_branch ? [h('dt', { text: 'Merges into' }), h('dd', null, h('span', { class: 'mono', text: project.default_target_branch }),
       h('span', { class: 'muted small', text: 'when a task leaves its target branch empty' }))] : null,
     branches.length ? [h('dt', { text: 'Merge branches' }), h('dd', null, ...branches.map((name) => chip(name, 'mono')),
-      h('span', { class: 'muted small', text: machine ? 'granted by ' + machine + '’s publishing access' : 'granted by the publishing machine' }))] : null,
+      h('span', { class: 'muted small', text: machine ? 'granted by ' + machine + '’s publishing access' : 'granted by the publishing machines’ access' }))] : null,
+    project.publication?.mode && project.publication.mode !== 'verify' ? [h('dt', { text: 'Publisher' }), h('dd', { text: publisherText(project) })] : null,
   ].filter(Boolean);
 }
 
@@ -127,6 +141,30 @@ export function mount(root, route, { setTitle }) {
     const publicationNote = h('p', { class: 'muted small' });
     const syncNote = () => { publicationNote.textContent = existing?.publication?.mode === publication.value && existing.publication.reason ? existing.publication.reason : PUBLICATION[publication.value][1]; };
     publication.addEventListener('change', syncNote); syncNote();
+    // PUBLISHER-ANY-01: any available machine that may publish the repository (the default), or one named machine.
+    const initialPublisher = existing?.publication?.worker_id || ANY_PUBLISHER;
+    const publisher = h('select', { class: 'select' });
+    const publisherNote = h('p', { class: 'muted small' });
+    const publisherField = h('label', { class: 'field' }, h('span', { class: 'field-label', text: 'Publisher' }), publisher, publisherNote);
+    const renderPublisher = () => {
+      const chosen = publisher.value || initialPublisher;
+      const machines = state.nodes.list.filter((node) => node.status !== 'revoked');
+      const ids = new Set(machines.map((node) => node.id));
+      publisher.replaceChildren(h('option', { value: ANY_PUBLISHER, text: 'Any available machine' }),
+        ...machines.map((node) => h('option', { value: node.id, text: (node.machine || node.id) + (node.online ? '' : ' · offline') })),
+        ...(chosen !== ANY_PUBLISHER && !ids.has(chosen) ? [h('option', { value: chosen, text: chosen })] : []));
+      publisher.value = chosen;
+    };
+    const syncPublisher = () => {
+      publisherField.hidden = publication.value === 'verify';
+      publisherNote.textContent = publisher.value === ANY_PUBLISHER
+        ? 'Any selected machine with GitHub access to publish this repository into the task’s branch takes the merge.'
+        : 'Only this machine publishes. It must be selected below and have GitHub access to publish this repository.';
+    };
+    renderPublisher();
+    publication.addEventListener('change', syncPublisher);
+    publisher.addEventListener('change', syncPublisher);
+    syncPublisher();
     const workers = h('div', { class: 'choices' });
     const renderWorkers = () => {
       const selected = new Set(existing?.selected_workers || state.nodes.list.filter((node) => node.online && node.enabled !== false).map((node) => node.id));
@@ -135,7 +173,7 @@ export function mount(root, route, { setTitle }) {
         h('span', { text: (node.machine || node.id) + (node.online ? '' : ' · offline') }))) : [h('p', { class: 'muted small', text: 'Add a machine under Machines first.' })]));
     };
     renderWorkers();
-    cleanups.push(on('nodes', renderWorkers));
+    cleanups.push(on('nodes', renderWorkers), on('nodes', () => { renderPublisher(); syncPublisher(); }));
     loadNodes();
     let previewEpoch = 0;
     repo.addEventListener('blur', async () => {
@@ -162,9 +200,10 @@ export function mount(root, route, { setTitle }) {
       field('Verification commands', checks, h('p', { class: 'muted small', text: 'One command per line. These trusted checks run after implementation.' })),
       h('label', { class: 'check' }, install, h('span', { text: 'Install dependencies automatically before checks' })),
       field('When a task is done', publication, publicationNote),
+      publisherField,
       existing && mergeRows(existing).length ? h('div', { class: 'field' }, h('span', { class: 'field-label', text: 'Where tasks merge' }),
         h('dl', { class: 'kv compact' }, mergeRows(existing)),
-        h('p', { class: 'muted small', text: 'Read-only: these come from the publishing machine’s own GitHub access. A task’s target branch must be one of them to merge.' })) : null,
+        h('p', { class: 'muted small', text: 'Read-only: these come from the publishing machines’ own GitHub access. A task’s target branch must be one of them to merge.' })) : null,
       h('div', { class: 'field' }, h('span', { class: 'field-label', text: 'Machines that may work on it' }), workers),
       error,
       h('div', { class: 'form-actions' },
@@ -176,7 +215,10 @@ export function mount(root, route, { setTitle }) {
         worker_ids: [...workers.querySelectorAll('input:checked')].map((input) => input.value) };
       if (name.value.trim()) payload.name = name.value.trim();
       if (!existing) payload.github_repo = repo.value.trim();
-      if (!existing || publication.value !== initialMode) payload.publication = { mode: publication.value };
+      if (!existing || publication.value !== initialMode || (publication.value !== 'verify' && publisher.value !== initialPublisher)) {
+        payload.publication = publication.value === 'verify' ? { mode: publication.value }
+          : { mode: publication.value, worker_id: publisher.value === ANY_PUBLISHER ? null : publisher.value };
+      }
       const allowed = allowedNow();
       if (allowed.length !== initialAllowed.length || allowed.some((id) => !initialAllowed.includes(id))) payload.allowed_harnesses = allowed;
       save.disabled = true; error.textContent = '';

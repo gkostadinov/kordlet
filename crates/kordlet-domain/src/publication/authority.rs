@@ -401,6 +401,9 @@ pub fn authority_with(
     if !py_eq(&head, &base) {
         seams.verify_bundle(view, run, &test_step, bundle)?;
     }
+    // The publisher: the project's named publisher, the worker the step is pinned to, or the worker that holds or
+    // ran it. PUBLISHER-ANY-01: a project without a named publisher pins nothing, so before a worker holds the step
+    // any worker that passes every check below may publish it.
     let publisher = [
         get(&p, "merge_worker"),
         get(get_or_empty(&job, "requirements"), "worker_id"),
@@ -411,10 +414,12 @@ pub fn authority_with(
     .find(|v| truthy(v))
     .cloned()
     .unwrap_or(Value::Null);
-    let worker = if truthy(&publisher) {
-        publisher.as_str().and_then(|id| view.worker(id))
+    let candidates: Vec<Worker> = if truthy(&publisher) {
+        publisher.as_str().and_then(|id| view.worker(id)).into_iter().collect()
     } else {
-        None
+        let mut all = view.workers();
+        all.sort_by(|a, b| a.id().cmp(b.id()));
+        all
     };
     match seams.workspace(view, config, step) {
         WorkspaceDecision::Ready(workspace) => {
@@ -425,44 +430,47 @@ pub fn authority_with(
         WorkspaceDecision::Refused(reason) => return Err(Rejection::BadRequest(reason)),
     }
     let unhealthy = || bad("The exact publication worker is not currently authorized and healthy");
-    let Some(worker) = worker else {
+    if candidates.is_empty() {
         return Err(unhealthy());
-    };
-    let worker_doc = worker.to_v1();
-    let scope = publication_scope(
-        &worker_doc,
-        get(&p, "github_repo").unwrap_or(&Value::Null),
-        get(&p, "merge_policy"),
-    );
-    let mut admission_worker = worker.clone();
-    let fresh_at = if require_available { None } else { Some(now) };
-    if let Some(at) = fresh_at {
-        match serde_json::Number::from_f64(seconds(at)) {
-            Some(n) => admission_worker.last_seen.set(n),
-            None => admission_worker.last_seen.remove(),
-        }
     }
     let mut admission_run = run.clone();
     if completed_receipt && truthy_opt(get(&r, "ci_recovery_root_run_id")) {
         admission_run.unset("ci_recovery_root_run_id");
         admission_run.unset("ci_recovery_root_card_id");
     }
-    let in_scope = scope
-        .as_ref()
-        .is_some_and(|s| py_in_key(&target, s, "branches").unwrap_or(false));
-    let capable = py_in_key(&json!(MERGE_CAPABILITY), &worker_doc, "capabilities").unwrap_or(false);
-    if !in_scope || !capable {
-        return Err(unhealthy());
-    }
-    let admission = AdmissionView {
-        base: view,
-        run: &admission_run,
-        worker: &admission_worker,
-        seen: fresh_at,
-    };
-    let eligible = seams.eligible(&admission, step, &admission_worker, config, now);
+    let fresh_at = if require_available { None } else { Some(now) };
     let assigned = get(&job, "worker_id").unwrap_or(&Value::Null);
-    if !eligible || !(assigned.is_null() || py_eq(assigned, &publisher)) {
+    let admits = |worker: &Worker| {
+        let worker_doc = worker.to_v1();
+        let scope = publication_scope(
+            &worker_doc,
+            get(&p, "github_repo").unwrap_or(&Value::Null),
+            get(&p, "merge_policy"),
+        );
+        let mut admission_worker = worker.clone();
+        if let Some(at) = fresh_at {
+            match serde_json::Number::from_f64(seconds(at)) {
+                Some(n) => admission_worker.last_seen.set(n),
+                None => admission_worker.last_seen.remove(),
+            }
+        }
+        let in_scope = scope
+            .as_ref()
+            .is_some_and(|s| py_in_key(&target, s, "branches").unwrap_or(false));
+        let capable = py_in_key(&json!(MERGE_CAPABILITY), &worker_doc, "capabilities").unwrap_or(false);
+        if !in_scope || !capable {
+            return false;
+        }
+        let admission = AdmissionView {
+            base: view,
+            run: &admission_run,
+            worker: &admission_worker,
+            seen: fresh_at,
+        };
+        let eligible = seams.eligible(&admission, step, &admission_worker, config, now);
+        eligible && (assigned.is_null() || py_eq(assigned, &json!(worker.id())))
+    };
+    if !candidates.iter().any(admits) {
         return Err(unhealthy());
     }
     let repo = get(&p, "github_repo").cloned().ok_or_else(|| bad("github_repo"))?;

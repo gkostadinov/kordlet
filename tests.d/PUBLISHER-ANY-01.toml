@@ -1,0 +1,8 @@
+# Rust tests added by work package PUBLISHER-ANY-01 (a project's publisher is one named machine or any available machine
+# that may publish it: pinning, unpinning and refusals, readiness that names the machines that can publish now, queued
+# merges that follow a change of publisher, the claimant the authority judges, the authority and the merge readiness
+# admitting any qualifying worker), per crate.
+package = "PUBLISHER-ANY-01"
+
+[added]
+kordlet-domain = 6
