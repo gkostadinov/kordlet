@@ -1011,6 +1011,13 @@ pub fn validate_response(draft: &Doc, result: &Doc) -> Result<Reading, ResponseE
     }
     let wrap = |e: String| ResponseError::Invalid(e);
     let questions = validate_questions(value.get("questions").unwrap_or(&json!([]))).map_err(wrap)?;
+    // A question the owner already answered, sent again even with other wording, keeps the wording the owner
+    // answered: the reply's copy is dropped, so a brain that repeats its questions does not fail every round.
+    let answers = draft.get("answers").and_then(Value::as_object);
+    let questions: Vec<Value> = questions
+        .into_iter()
+        .filter(|q| !answers.is_some_and(|a| a.get(s_value(q, "id")).is_some_and(truthy)))
+        .collect();
     let old: Vec<Value> = array(draft, "questions").to_vec();
     let known = |id: &str| old.iter().find(|q| s_value(q, "id") == id);
     if questions.iter().filter(|q| known(s_value(q, "id")).is_none()).count() > 3 {

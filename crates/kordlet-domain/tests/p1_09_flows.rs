@@ -788,7 +788,8 @@ mod brainstorm {
         assert_eq!(done["questions"][0]["id"], "audience");
         assert_eq!(done["answers"], json!({"audience": "team"}));
         assert_eq!(text(&done, "status"), "ready");
-        // A changed question under the same id, and more than three new questions, are refused.
+        // An answered question sent again with other wording keeps the wording the owner answered, so the round
+        // goes on. A changed question that is not answered yet, and more than three new questions, are refused.
         let draft_now = world.draft(&id);
         let changed =
             json!({"id": "audience", "prompt": "Different?", "type": "text", "required": true, "options": []});
@@ -798,10 +799,19 @@ mod brainstorm {
                 &map(json!({"ok": true, "summary": "s", "data": {"brainstorm": value}})),
             )
         };
+        let kept = reading(json!({"summary": "s", "questions": [changed.clone()], "plan": null}))
+            .expect("an answered question sent again is dropped");
+        assert_eq!(kept.questions.len(), 1);
+        assert_eq!(kept.questions[0]["prompt"], draft_now["questions"][0]["prompt"]);
+        let mut unanswered = draft_now.clone();
+        unanswered.insert("answers".into(), json!({}));
         assert_eq!(
-            reading(json!({"summary": "s", "questions": [changed], "plan": null}))
-                .unwrap_err()
-                .message(),
+            bs::validate_response(
+                &unanswered,
+                &map(json!({"ok": true, "summary": "s", "data": {"brainstorm": {"summary": "s", "questions": [changed], "plan": null}}})),
+            )
+            .unwrap_err()
+            .message(),
             "A changed clarification must use a new question id"
         );
         let many: Vec<Value> = (0..4)
