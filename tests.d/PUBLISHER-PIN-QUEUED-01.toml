@@ -1,0 +1,7 @@
+# Rust tests added by work package PUBLISHER-PIN-QUEUED-01 (naming a publisher for a project that let any available
+# machine publish pins its queued merges, unpinned ones too, and a project's named publisher alone is offered its merge
+# steps, so no other machine claims one the publication authority would refuse), per crate.
+package = "PUBLISHER-PIN-QUEUED-01"
+
+[added]
+kordlet-domain = 2

@@ -491,6 +491,13 @@ impl<'a> Pool<'a> {
             if opens_only && !strs(field(w, "capabilities")).contains(&PR_OPEN_CAPABILITY) {
                 return Err("the worker cannot open a pull request without merging".to_string());
             }
+            // PUBLISHER-PIN-QUEUED-01: a project that names its publisher sends its merges to that machine only, also
+            // one queued without a pin, so another machine is never offered a merge the publication authority would
+            // refuse at the claim (and end with an error).
+            let publisher = field(&policy, "merge_worker");
+            if truthy(publisher) && publisher.as_str() != Some(id) {
+                return Err("the project names another publisher".to_string());
+            }
         }
         let target = field(map_of(field(job, "recovery_target")), "worker_id");
         if !target.is_null() && target.as_str() != Some(id) {
@@ -1851,6 +1858,43 @@ mod tests {
         // The step alone does not make it a pull request.
         let view = fixture::view(&state(vec![merge.clone()], workers));
         assert!(ids(&view, &config, &merge).is_empty());
+    }
+
+    // PUBLISHER-PIN-QUEUED-01: a project that names its publisher offers its merge steps to that machine only, also
+    // a step queued without a pin while any available machine could publish; without a named publisher every machine
+    // in scope may take it.
+    #[test]
+    fn a_named_publisher_alone_is_offered_the_projects_merges_even_unpinned_ones() {
+        let publisher = |id: &str| {
+            let mut w = worker(id, &["codex"]);
+            w["capabilities"] = json!([PR_MERGE_CAPABILITY]);
+            w["publication_scopes"] = json!([{"repo": "acme/demo", "branches": ["main"], "policy": "pull_request"}]);
+            w
+        };
+        let workers = vec![publisher("worker-1"), publisher("worker-2")];
+        let mut merge = job("job-1", "merge", None);
+        merge["target_branch"] = json!("main");
+        let view = fixture::view(&state(vec![merge.clone()], workers));
+        let any = fixture::config(json!({"demo": {"managed": true, "github_repo": "acme/demo",
+            "merge_policy": "pull_request"}}));
+        assert_eq!(ids(&view, &any, &merge), ["worker-1", "worker-2"]);
+        let named = fixture::config(json!({"demo": {"managed": true, "github_repo": "acme/demo",
+            "merge_policy": "pull_request", "merge_worker": "worker-2"}}));
+        assert_eq!(ids(&view, &named, &merge), ["worker-2"]);
+        let other = view.worker("worker-1").unwrap();
+        assert_eq!(
+            eligible(&view, &fixture::step(&merge), &other, &named, fixture::now()),
+            Eligibility::Ineligible {
+                reason: "the project names another publisher".to_string()
+            }
+        );
+        // Other stages are not the publisher's.
+        let test = job("job-2", "test", Some("codex"));
+        let view = fixture::view(&state(
+            vec![test.clone()],
+            vec![publisher("worker-1"), publisher("worker-2")],
+        ));
+        assert_eq!(ids(&view, &named, &test), ["worker-1", "worker-2"]);
     }
 
     // PR-OPEN-CAPABILITY-01: a worker that advertises only the merge capability (built before pull-request-only

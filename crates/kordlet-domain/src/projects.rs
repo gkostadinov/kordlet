@@ -2412,15 +2412,17 @@ fn apply_publication(draft: &Draft<'_>, project: &mut Map<String, Value>, value:
 }
 
 /// PUBLISHER-ANY-01: a merge step is pinned to the project's publisher when it is queued (`board::lanes::merge`).
-/// When the owner names another publisher, or lets any available machine publish, the project's queued merge steps
-/// (a pending pull request's next poll among them) that were pinned to the old publisher follow the new choice, so a
-/// merge waiting on a machine that went missing is not left behind. A pin from anything else is left alone.
+/// When the owner changes who publishes, the project's queued merge steps (a pending pull request's next poll among
+/// them) follow the new choice, so a merge waiting on a machine that went missing is not left behind.
+///
+/// PUBLISHER-PIN-QUEUED-01: a named publisher takes every queued merge of the project, also those queued while any
+/// available machine could publish (they carry no pin): the scheduler then offers them to that machine only, and no
+/// other machine claims one the publication authority would refuse. "Any available machine" unpins the steps pinned
+/// to the publisher named before.
 fn repin_queued_merges(d: &mut Draft<'_>, project_id: &str, before: Option<&Value>, after: Option<&Value>) {
-    let Some(old) = before.and_then(Value::as_str).filter(|w| !w.is_empty()) else {
-        return;
-    };
+    let old = before.and_then(Value::as_str).filter(|w| !w.is_empty());
     let new = after.and_then(Value::as_str).filter(|w| !w.is_empty());
-    if new == Some(old) {
+    if old.is_none() && new.is_none() {
         return;
     }
     let steps: Vec<(String, Map<String, Value>)> = d
@@ -2430,9 +2432,17 @@ fn repin_queued_merges(d: &mut Draft<'_>, project_id: &str, before: Option<&Valu
         .filter(|s| s.project.as_deref() == Some(project_id) && s.stage() == "merge")
         .filter_map(|s| {
             let doc = s.to_v1();
-            let requirements = doc.get("requirements")?.as_object()?.clone();
-            (requirements.get("worker_id").and_then(Value::as_str) == Some(old))
-                .then(|| (s.id().to_string(), requirements))
+            let requirements = doc
+                .get("requirements")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let pin = requirements.get("worker_id").and_then(Value::as_str);
+            let changes = match new {
+                Some(worker) => pin != Some(worker),
+                None => pin.is_some() && pin == old,
+            };
+            changes.then(|| (s.id().to_string(), requirements))
         })
         .collect();
     for (id, mut requirements) in steps {
@@ -5289,9 +5299,9 @@ mod publication_tests {
         assert_eq!(pinned["available_workers"], json!([]));
     }
 
-    // PUBLISHER-ANY-01: a merge step queued for the old publisher follows a change of publisher (a project's merges waited
-    // on a machine that could no longer publish); one pinned to another worker is left alone until "any" unpins it
-    // too. (A project's setup cannot change while one of its steps runs.)
+    // PUBLISHER-ANY-01: a merge step queued for the old publisher follows a change of publisher (a project's merges
+    // waited on a machine that could no longer publish), and "any" unpins it again. (A project's setup cannot change
+    // while one of its steps runs.)
     #[test]
     fn queued_merges_follow_a_change_of_publisher() {
         let mut world = world();
@@ -5326,6 +5336,58 @@ mod publication_tests {
         update_publication(&mut world, &id, json!({"mode": "auto_merge", "worker_id": "any"})).expect("any");
         assert_eq!(requirements(&world, "merge-queued"), json!({"harness": "codex"}));
         assert_eq!(requirements(&world, "merge-other"), json!({"harness": "codex"}));
+    }
+
+    // PUBLISHER-PIN-QUEUED-01: naming a publisher for a project that let any available machine publish pins its queued
+    // merges, including those that carry no pin at all, so no other machine is offered one; a step of another
+    // project, a running one and a non-merge step are left alone.
+    #[test]
+    fn naming_a_publisher_pins_the_merges_queued_while_any_machine_could_publish() {
+        let mut world = world();
+        world.worker("two", &[], &["codex"]);
+        let scope = json!([{"repo": "owner/repo", "branches": ["main", "preview"], "policy": "pull_request"}]);
+        capable(&mut world, "one", scope.clone());
+        capable(&mut world, "two", scope);
+        let created = create(&mut world, json!({"mode": "auto_merge", "branches": ["main"]})).expect("created");
+        let id = created["project"]["id"].as_str().expect("an id").to_string();
+        assert_eq!(created["project"]["publication"]["publisher"], json!("any"));
+        let put = |world: &mut World, step: Value| {
+            world
+                .view
+                .put(&crate::entities::step::Step::from_v1(&step).expect("a step"));
+        };
+        put(
+            &mut world,
+            json!({"id": "merge-bare", "run_id": "run-1", "project": id, "stage": "merge", "status": "queued"}),
+        );
+        put(
+            &mut world,
+            json!({"id": "merge-harness", "run_id": "run-2", "project": id, "stage": "merge", "status": "queued",
+                "requirements": {"harness": "codex"}}),
+        );
+        put(
+            &mut world,
+            json!({"id": "test-step", "run_id": "run-3", "project": id, "stage": "test", "status": "queued"}),
+        );
+        put(
+            &mut world,
+            json!({"id": "merge-elsewhere", "run_id": "run-4", "project": "other", "stage": "merge",
+                "status": "queued"}),
+        );
+        let requirements =
+            |world: &World, step_id: &str| world.view.step(step_id).expect("a step").to_v1()["requirements"].clone();
+        update_publication(&mut world, &id, json!({"mode": "auto_merge", "worker_id": "two"})).expect("pinned");
+        assert_eq!(requirements(&world, "merge-bare"), json!({"worker_id": "two"}));
+        assert_eq!(
+            requirements(&world, "merge-harness"),
+            json!({"worker_id": "two", "harness": "codex"})
+        );
+        assert!(requirements(&world, "test-step").get("worker_id").is_none());
+        assert!(requirements(&world, "merge-elsewhere").get("worker_id").is_none());
+        // Back to any available machine: the pins of the publisher named before go.
+        update_publication(&mut world, &id, json!({"mode": "auto_merge", "worker_id": null})).expect("any");
+        assert_eq!(requirements(&world, "merge-bare"), json!({}));
+        assert_eq!(requirements(&world, "merge-harness"), json!({"harness": "codex"}));
     }
 
     // BRANCH-HONESTY-01: the owner sees where a card with an empty target merges, the merge branches the publishing
