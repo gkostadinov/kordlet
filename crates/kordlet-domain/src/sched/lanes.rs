@@ -447,6 +447,18 @@ pub fn schedule(
             ));
             continue;
         }
+        // IDEAS-01: nor does a landing in an idea branch that waits (GitHub's auto-merge of the idea's pull request
+        // may be on, or another landing of the idea is with a worker): the claim never offers it, and the slot it
+        // held would keep the finish card's merge step that turns that auto-merge off from ever being placed.
+        if let Some(why) = crate::idea_finish::landing_hold(view, &step) {
+            explains.push(Explain::new(
+                &step_id,
+                "queued.idea_landing",
+                why,
+                "GitHub shows the idea's auto-merge off, or the other landing ends",
+            ));
+            continue;
+        }
         let candidates = match crate::sched::eligible::eligible_workers(view, &step, config, now) {
             Ok(c) => c,
             Err(raised) => {

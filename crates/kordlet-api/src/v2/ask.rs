@@ -206,6 +206,13 @@ fn waiting_reason(
     if paused {
         return (true, "paused", "Dispatch is paused".to_string());
     }
+    // IDEAS-01: a card's landing in its idea branch that waits says why, naming the idea branch.
+    if let Some(why) = view
+        .step(text(step, "id"))
+        .and_then(|s| kordlet_domain::idea_finish::landing_hold(view, &s))
+    {
+        return (false, "idea_landing", format!("This card {why}"));
+    }
     // IDEAS-01: the scheduler found no machine that may publish this merge step; its record names the repository.
     if let Some(explain) = step.get(kordlet_domain::sched::lanes::EXPLAIN_FIELD)
         && explain.get("code").and_then(Value::as_str) == Some("queued.publisher_unavailable")

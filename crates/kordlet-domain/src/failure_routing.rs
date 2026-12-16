@@ -811,6 +811,22 @@ pub fn try_on_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<N
     {
         return Ok(events);
     }
+    // IDEAS-01: a failed merge step of an idea's finish run: turning GitHub's auto-merge off is tried again, and a
+    // live idea records what the worker showed of its pull request before the failure is routed as usual.
+    if stage == "merge" {
+        if let Some(events) = crate::idea_finish::publication_failed(ctx, run, step) {
+            return Ok(events);
+        }
+        let noted = crate::idea_finish::finish_lineage(ctx.view, &run.to_v1())
+            .map(|idea| crate::idea_finish::noted_pull_request(ctx, &idea.draft_id, step))
+            .unwrap_or_default();
+        if !noted.is_empty() {
+            let routed = crate::engine::on_top(ctx, &noted, |c| try_on_failure(c, run, step))?;
+            let mut out = noted;
+            out.extend(routed);
+            return Ok(out);
+        }
+    }
     if stage == "merge"
         && g(&result, "error") == &json!("cancelled")
         && g(&result, "summary") == &json!("Job cancelled before execution.")

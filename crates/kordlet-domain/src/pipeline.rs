@@ -2421,15 +2421,14 @@ pub fn check_evidence(
                     && gv(&merge, "target_branch") == g(&job, "target_branch")
                     && gv(&merge, "head") == &head
                     && merge_proof_verified(&p, &merge);
+                let idea = Value::Object(i.doc.clone());
+                // The follow-up that only turns GitHub's auto-merge off reports the pull request in any state.
+                let turned_off = crate::idea_finish::is_disable_followup(&job_value)
+                    && crate::idea_finish::disable_proof(&p, &idea, &merge, target, text(&head)).is_some();
                 i.target() == target
                     && (merged
-                        || crate::idea_finish::idea_pull_request_proof_ok(
-                            &p,
-                            &Value::Object(i.doc.clone()),
-                            &merge,
-                            target,
-                            text(&head),
-                        ))
+                        || turned_off
+                        || crate::idea_finish::idea_pull_request_proof_ok(&p, &idea, &merge, target, text(&head)))
             })
         };
         if gv(&p, "merge_policy") == &json!("never") || !enabled || !mode_ok || !py::truthy(&head) || !proven {

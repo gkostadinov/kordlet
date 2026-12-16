@@ -10,7 +10,7 @@ pub struct Explain {
     pub step_id: String,
     /// `queued.no_slot`, `queued.provider_unavailable`, `queued.quota`, `queued.resource`, `queued.workspace_busy`,
     /// `queued.landing_train`, `capacity.memory_pressure`, `capacity.disk_low`, `queued.ineligible`,
-    /// `queued.publisher_unavailable`.
+    /// `queued.publisher_unavailable`, `queued.idea_landing`.
     pub code: String,
     /// The numbers: `4 of 4 agent slots busy`, the reset time, the binding reason.
     pub detail: String,

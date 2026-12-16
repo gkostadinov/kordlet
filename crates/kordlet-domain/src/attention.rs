@@ -1344,26 +1344,51 @@ pub fn for_card(
 /// IDEAS-01: the one attention item of an idea whose card stopped (`needs_owner`): retry the card, finish the idea
 /// without it, or re-plan the rest, each through `POST /api/v1/brainstorms/<id>/idea`; for its stopped finish card
 /// (`stopped.finish`), retry it, re-plan the rest or abandon the idea. An idea of one card made on its own has no
-/// re-plan. `None` for any other idea, and while the brainstorm re-plans.
+/// re-plan. An idea whose notice (`notice`) says what happened after it ended shows that, to dismiss. `None` for any
+/// other idea, and while the brainstorm re-plans.
 pub fn for_idea(public: &Value) -> Option<Value> {
     let idea = public.get("idea").filter(|i| i.is_object())?;
+    let path = format!("/api/v1/brainstorms/{}/idea", text(public, "id"));
+    if text(idea, "status") != "needs_owner"
+        && let Some(notice) = idea.get(crate::idea_finish::NOTICE_KEY).filter(|n| n.is_object())
+    {
+        let merged = text(notice, "because") == crate::idea_finish::NOTICE_MERGED;
+        let title = if merged {
+            "GitHub merged the pull request of this abandoned idea"
+        } else {
+            "GitHub's auto-merge of this abandoned idea's pull request may still be on"
+        };
+        let dismiss = call(action("dismiss", "Dismiss"), &path, json!({"action": "dismiss"}));
+        return Some(
+            json!({"level": if merged { "warning" } else { "error" }, "title": title,
+            "explanation": clip(text(notice, "text"), 600), "actions": [Value::Object(dismiss)]}),
+        );
+    }
     if text(idea, "status") != "needs_owner" || truthy(idea.get("replanning").unwrap_or(&Value::Null)) {
         return None;
     }
     let stopped = idea.get("stopped").filter(|s| s.is_object())?;
-    let path = format!("/api/v1/brainstorms/{}/idea", text(public, "id"));
     let title = clip(text(stopped, "title"), 120);
+    let detail = clip(text(stopped, "detail"), 400);
     let why = match text(stopped, "because") {
         "trash" => "was moved to Trash",
         "cancelled" => "was cancelled",
+        crate::idea_finish::BECAUSE_AUTO_MERGE_ON if !detail.is_empty() => &format!(
+            "could not turn GitHub's auto-merge of the idea's pull request off ({detail}), so no card lands in the idea; turn it off on GitHub (Kordlet sees that) or retry"
+        ),
+        crate::idea_finish::BECAUSE_AUTO_MERGE_ON => {
+            "could not turn GitHub's auto-merge of the idea's pull request off, so no card lands in the idea; turn it off on GitHub (Kordlet sees that) or retry"
+        }
         _ => "stopped and has no automatic recovery left",
     };
     // The idea of one card made on its own has no plan to re-plan, and without its card it closes.
     let one_card = text(object_value(public, "origin"), "source") == crate::brainstorm::ORIGIN_CARD;
-    let retry = primary(
-        call(action("retry", "Retry the card"), &path, json!({"action": "retry"})),
-        true,
-    );
+    let label = if text(stopped, "because") == crate::idea_finish::BECAUSE_AUTO_MERGE_ON {
+        "Turn auto-merge off again"
+    } else {
+        "Retry the card"
+    };
+    let retry = primary(call(action("retry", label), &path, json!({"action": "retry"})), true);
     let without = |label: &str| {
         call(
             action("finish_without", label),

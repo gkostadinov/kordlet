@@ -42,9 +42,9 @@ use kordlet_targets::forge::github::{
     Forge, Gh, GitHubForge, GitHubReader, MergeBlocked, ReadError, branch_name, quote,
 };
 use kordlet_targets::forge::merge::{
-    Evidence, IDEA_FOLLOWUP_ENV, IDEA_HEAD_ENV, IDEA_LEASE_ENV, MOVED_RECEIPT, MergeSpec, OCCUPIED_RECEIPT,
-    PR_AUTO_MERGE_ENV, PR_BODY_ENV, PR_TITLE_ENV, PUBLISH_MODE_ENV, PULL_REQUEST_ONLY, Publication, PublishOptions,
-    RESULT_RECEIPT, RUN_SOURCE_PREFIX, SOURCE_BRANCH_ENV, idea_branch_ok, source_branch_ok,
+    DISABLE_FOLLOWUP, Evidence, IDEA_FOLLOWUP_ENV, IDEA_HEAD_ENV, IDEA_LEASE_ENV, MOVED_RECEIPT, MergeSpec,
+    OCCUPIED_RECEIPT, PR_AUTO_MERGE_ENV, PR_BODY_ENV, PR_TITLE_ENV, PUBLISH_MODE_ENV, PULL_REQUEST_ONLY, Publication,
+    PublishOptions, RESULT_RECEIPT, RUN_SOURCE_PREFIX, SOURCE_BRANCH_ENV, idea_branch_ok, source_branch_ok,
 };
 use kordlet_types::link::{IDEA_MERGE_METHOD, PUBLISH_IDEA_BRANCH, PUBLISH_IDEA_PULL_REQUEST};
 use serde_json::{Map, Value, json};
@@ -676,6 +676,14 @@ fn run_checked(host: &dyn StageHost, job: &Job, emit: &dyn Fn(&str, Value)) -> R
                 // Re-read the destination with the worker's own read credential: it must contain the tested head.
                 let verified = reader.pushed_branch(&plan.target, &plan.head).map_err(read_error)?;
                 merge_into(&mut merged, verified);
+            } else if plan.idea.as_ref().is_some_and(|i| i.mode == PUBLISH_IDEA_PULL_REQUEST) {
+                // IDEAS-01: the idea's pull request, merged from its idea branch: re-read it.
+                let number = receipt.pr_number.unwrap_or(0);
+                let source = plan.source_branch(&job.spec);
+                let verified = reader
+                    .merged_idea_pull_request(number, &plan.target, &plan.head, &source)
+                    .map_err(read_error)?;
+                merge_into(&mut merged, verified);
             } else if plan.protected_policy {
                 // A helper receipt alone cannot prove a remote merge: re-read the pull request.
                 let number = receipt.pr_number.unwrap_or(0);
@@ -771,6 +779,38 @@ fn idea_receipt(plan: &Plan, job: &Value, reader: &GitHubReader, receipt: Value)
                 plan.target
             )
         }
+        // The follow-up that only turns GitHub's auto-merge off: GitHub shows the idea branch's pull request in that
+        // state, with its auto-merge off, or no pull request from the branch at all.
+        (PUBLISH_IDEA_PULL_REQUEST, PUBLISH_IDEA_PULL_REQUEST) if text(&receipt, "followup").is_some() => {
+            if !idea.disable_only || text(&receipt, "followup") != Some(DISABLE_FOLLOWUP) {
+                return Err(invalid());
+            }
+            let source = plan.source_branch(job);
+            let state = text(&receipt, "state").unwrap_or_default().to_string();
+            let verified = match state.as_str() {
+                "none" => reader.no_idea_pull_request(&plan.target, &source),
+                _ => {
+                    let number = receipt.get("pr_number").and_then(Value::as_u64).unwrap_or(0);
+                    reader.idea_pull_request_state(number, &plan.target, &source)
+                }
+            }
+            .map_err(read_error)?;
+            if verified.get("state") != receipt.get("state") || verified.get("auto_merge") != Some(&json!(false)) {
+                return Err(Refusal::integrity(
+                    "GitHub does not show the idea's pull request as the receipt says; inspect publication",
+                    "reference_mismatch",
+                ));
+            }
+            merge_into(&mut checked, verified);
+            match state.as_str() {
+                "none" => format!("The idea branch {source} has no pull request into {}.", plan.target),
+                "open" => format!(
+                    "GitHub's auto-merge of pull request #{} from {source} is off.",
+                    py_number(&receipt)
+                ),
+                other => format!("Pull request #{} from {source} is {other}.", py_number(&receipt)),
+            }
+        }
         (PUBLISH_IDEA_PULL_REQUEST, PUBLISH_IDEA_PULL_REQUEST) => {
             let number = receipt.get("pr_number").and_then(Value::as_u64).unwrap_or(0);
             let source = plan.source_branch(job);
@@ -793,6 +833,10 @@ fn idea_receipt(plan: &Plan, job: &Value, reader: &GitHubReader, receipt: Value)
         None,
         json!({"commands": [merge_command_record(plan, 0, None)], "merge": checked}),
     ))
+}
+
+fn py_number(receipt: &Value) -> u64 {
+    receipt.get("pr_number").and_then(Value::as_u64).unwrap_or(0)
 }
 
 fn merge_into(merged: &mut Value, verified: Value) {
@@ -834,7 +878,45 @@ fn blocked_result(
     );
     destination_moved(plan, job, reader, evidence_dir, repo, &mut out);
     branch_occupied(plan, job, reader, evidence_dir, &mut out);
+    idea_pull_request(plan, job, reader, repo, &mut out);
     out
+}
+
+/// IDEAS-01: a finish publication that stopped reports the idea branch's open pull request into the destination as
+/// GitHub shows it to the worker's own read credential (`data.idea_pull_request`), so the controller knows whether
+/// GitHub's auto-merge may still be on although nothing was confirmed.
+fn idea_pull_request(plan: &Plan, job: &Value, reader: &GitHubReader, repo: &str, out: &mut JobResult) {
+    if !plan.idea.as_ref().is_some_and(|i| i.mode == PUBLISH_IDEA_PULL_REQUEST) {
+        return;
+    }
+    let source = plan.source_branch(job);
+    let owner = repo.split('/').next().unwrap_or_default();
+    let query = format!(
+        "state=open&head={}&base={}",
+        quote(&format!("{owner}:{source}"), ""),
+        quote(&plan.target, "")
+    );
+    let Ok(rows) = reader.read(&format!("/pulls?{query}")) else {
+        return;
+    };
+    let [row] = rows.as_array().map(Vec::as_slice).unwrap_or_default() else {
+        return;
+    };
+    let number = row.get("number").and_then(Value::as_u64).unwrap_or(0);
+    let Ok(shown) = reader.idea_pull_request_state(number, &plan.target, &source) else {
+        return;
+    };
+    if shown.get("state").and_then(Value::as_str) != Some("open") {
+        return;
+    }
+    if let Some(Value::Object(data)) = out.extra.get_mut("data") {
+        data.insert(
+            "idea_pull_request".into(),
+            json!({"pr_number": number, "pr_url": shown.get("pr_url"), "state": "open",
+                   "auto_merge": shown.get("auto_merge").cloned().unwrap_or(json!(true)), "source_branch": source,
+                   "target_branch": plan.target, "verified_via": "github_api"}),
+        );
+    }
 }
 
 /// PR-BRANCH-OCCUPIED-01: the failure code of a publication whose source branch already holds other work.
@@ -1673,13 +1755,65 @@ mod tests {
         let mut auto = finish_spec;
         auto["pr_auto_merge"] = json!(true);
         auto["project_config"]["merge_branches"] = json!(["main", "release"]);
-        let moved = execute(&host, &Job::from_claim(auto).expect("a claimed job"), &|_, _| {});
+        let moved = execute(
+            &host,
+            &Job::from_claim(auto.clone()).expect("a claimed job"),
+            &|_, _| {},
+        );
         assert!(!moved.ok);
         assert_eq!(moved.extra["error"], "destination_changed", "{}", moved.summary);
         assert_eq!(moved.extra["data"]["destination"]["target_head"], json!(main));
         assert!(
             !forge.mutations().iter().any(|m| m.path.ends_with("/merge")),
             "nothing merged"
+        );
+        // IDEAS-FIX-03 (2): the stopped publication reports the idea's open pull request as GitHub shows it.
+        let shown = &moved.extra["data"]["idea_pull_request"];
+        assert_eq!(
+            (
+                &shown["pr_number"],
+                &shown["state"],
+                &shown["auto_merge"],
+                &shown["verified_via"]
+            ),
+            (&json!(1), &json!("open"), &json!(false), &json!("github_api"))
+        );
+        // IDEAS-FIX-03 (3a): the follow-up that only turns GitHub's auto-merge off reports the pull request open with
+        // it off, and once GitHub merged it, merged; the worker confirms each with its own read.
+        let mut off = auto.clone();
+        off["pr_auto_merge"] = json!(false);
+        off["idea_followup"] = json!("disable_auto_merge");
+        let turned = execute(&host, &Job::from_claim(off.clone()).expect("a claimed job"), &|_, _| {});
+        assert!(turned.ok, "{}", turned.summary);
+        let proof = &turned.extra["data"]["merge"];
+        assert_eq!(
+            (
+                &proof["state"],
+                &proof["auto_merge"],
+                &proof["followup"],
+                &proof["verified_via"]
+            ),
+            (
+                &json!("open"),
+                &json!(false),
+                &json!("disable_auto_merge"),
+                &json!("github_api")
+            )
+        );
+        let mut pulls = forge.state()["repos"][REPO]["pulls"].clone();
+        pulls[0]["merged"] = json!(true);
+        pulls[0]["state"] = json!("closed");
+        forge
+            .patch(&json!({"repos": {REPO: {"pulls": pulls}}}))
+            .expect("patched");
+        let merged = execute(&host, &Job::from_claim(off).expect("a claimed job"), &|_, _| {});
+        assert!(merged.ok, "{}", merged.summary);
+        assert_eq!(
+            (
+                &merged.extra["data"]["merge"]["state"],
+                &merged.extra["data"]["merge"]["merged"]
+            ),
+            (&json!("merged"), &json!(true))
         );
     }
 }

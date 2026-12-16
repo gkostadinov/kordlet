@@ -28,9 +28,9 @@ use super::ci_diag::{
     log_windows, safe_excerpt, take_chars,
 };
 use super::merge::{
-    CI_FAILED_RECEIPT, Evidence, IdeaPublication, MOVED_RECEIPT, MergeReceipt, MergeSpec, OCCUPIED_RECEIPT,
-    PROGRESS_RECEIPT, PULL_REQUEST_ONLY, PendingPublication, Publication, PublishOptions, PullRequestReceipt,
-    RESULT_RECEIPT, repo_ok,
+    CI_FAILED_RECEIPT, DISABLE_FOLLOWUP, Evidence, IdeaPublication, MOVED_RECEIPT, MergeReceipt, MergeSpec,
+    OCCUPIED_RECEIPT, PROGRESS_RECEIPT, PULL_REQUEST_ONLY, PendingPublication, Publication, PublishOptions,
+    PullRequestReceipt, RESULT_RECEIPT, repo_ok,
 };
 use crate::worktree::checkout::is_revision;
 
@@ -1213,40 +1213,91 @@ impl GitHubForge {
         Ok(after)
     }
 
-    /// IDEAS-01: an abandoned idea's follow-up: GitHub's auto-merge of its open pull request is turned off. Nothing is
-    /// pushed, and the pull request is otherwise left as it is.
+    /// IDEAS-01: a pull request row is the idea branch's into the destination, in this repository, at any head (a finish
+    /// run that started again may not have published its own yet).
+    fn checked_idea_pr(&self, number: u64, row: &Value) -> Result<(), MergeBlocked> {
+        if row.get("number").and_then(Value::as_u64) != Some(number)
+            || text_at(row, &["head", "ref"]) != Some(self.spec.source.as_str())
+            || text_at(row, &["base", "ref"]) != Some(self.spec.target.as_str())
+            || !self.same_repository(row)
+        {
+            return Err(blocked("Pull request repository, source or destination changed"));
+        }
+        Ok(())
+    }
+
+    /// IDEAS-01: the follow-up that only turns GitHub's auto-merge of the idea's pull request off. Nothing is pushed,
+    /// and the pull request is otherwise left as it is. The receipt (`followup` [`DISABLE_FOLLOWUP`]) says what GitHub
+    /// shows of the idea branch's pull request into the destination: `open` (its auto-merge now off), `merged`,
+    /// `closed`, or `none` when the branch has none; one already merged or closed has nothing to turn off.
     fn disable_only(&self) -> Result<Publication, MergeBlocked> {
         let spec = &self.spec;
         let existing = self.existing_pull_request()?;
-        let open: Vec<&Value> = existing
-            .as_array()
-            .map(|rows| rows.iter().filter(|r| text_at(r, &["state"]) == Some("open")).collect())
-            .unwrap_or_default();
-        let [row] = open.as_slice() else {
-            return Err(blocked("The idea's pull request is not open; nothing to turn off"));
+        let Some(rows) = existing.as_array() else {
+            return Err(blocked("Pull request metadata is unavailable"));
         };
-        let number = match row.get("number").and_then(Value::as_u64) {
-            Some(n) if n > 0 => n,
-            _ => return Err(blocked("Missing pull request identity")),
+        let open: Vec<&Value> = rows.iter().filter(|r| text_at(r, &["state"]) == Some("open")).collect();
+        let row = match open.as_slice() {
+            [row] => Some(*row),
+            [] => rows
+                .iter()
+                .max_by_key(|r| r.get("number").and_then(Value::as_u64).unwrap_or(0)),
+            _ => return Err(blocked("Ambiguous prior PR; inspect before retrying")),
         };
-        let row = self.api(&format!("/pulls/{number}"))?;
-        self.checked_pr(number, &row)?;
-        let row = if Self::auto_merge_on(&row) {
-            self.disable_auto_merge(number, &row)?
-        } else {
-            row
+        let mut receipt = json!({"method": kordlet_types::link::PUBLISH_IDEA_PULL_REQUEST,
+            "followup": DISABLE_FOLLOWUP, "head": spec.head, "target_branch": spec.target, "source_branch": spec.source,
+            "auto_merge": false});
+        let state = match row {
+            None => "none",
+            Some(row) => {
+                let number = match row.get("number").and_then(Value::as_u64) {
+                    Some(n) if n > 0 => n,
+                    _ => return Err(blocked("Missing pull request identity")),
+                };
+                let mut row = self.api(&format!("/pulls/{number}"))?;
+                self.checked_idea_pr(number, &row)?;
+                let state = if is_true(at(&row, &["merged"])) {
+                    "merged"
+                } else if text_at(&row, &["state"]) == Some("open") {
+                    "open"
+                } else {
+                    "closed"
+                };
+                if state == "open" && Self::auto_merge_on(&row) {
+                    row = self.disable_auto_merge(number, &row)?;
+                }
+                receipt["pr_number"] = json!(number);
+                receipt["pr_url"] = json!(spec.pr_url(number));
+                receipt["pr_head"] = at(&row, &["head", "sha"]).clone();
+                receipt["auto_merge"] = json!(state == "open" && Self::auto_merge_on(&row));
+                state
+            }
         };
-        let checks = match self.checks_waiting(&row) {
-            Ok(true) => "pending",
-            Ok(false) => "passed",
-            Err(_) => "failed",
-        };
-        let receipt = json!({"method": kordlet_types::link::PUBLISH_IDEA_PULL_REQUEST, "pull_request_opened": true,
-            "merged": false, "auto_merge": false, "checks": checks, "pr_number": number,
-            "pr_url": spec.pr_url(number), "head": spec.head, "target_branch": spec.target,
-            "source_branch": spec.source});
+        receipt["state"] = json!(state);
+        receipt["pull_request_opened"] = json!(state == "open");
+        receipt["merged"] = json!(state == "merged");
         self.evidence.write(RESULT_RECEIPT, &receipt)?;
         Ok(Publication::Idea(receipt))
+    }
+
+    /// IDEAS-01: a finish publication that stops at its destination (moved past the tested head, or not protected as
+    /// enrolled) turns GitHub's auto-merge of its pull request off first, so GitHub never merges what the controller
+    /// is about to bring up to date and test again; the error says so when that fails.
+    fn refused_target(&self, number: u64, error: MergeBlocked) -> MergeBlocked {
+        let off = self.api(&format!("/pulls/{number}")).and_then(|row| {
+            if Self::auto_merge_on(&row) {
+                self.disable_auto_merge(number, &row).map(|_| ())
+            } else {
+                Ok(())
+            }
+        });
+        match off {
+            Ok(()) => error,
+            Err(_) => MergeBlocked(format!(
+                "{}; GitHub's auto-merge of the pull request could not be turned off",
+                error.0
+            )),
+        }
     }
 
     /// IDEAS-01: the finish publication. The tested head goes to the idea branch (a fast-forward, or a lease on the
@@ -1321,6 +1372,12 @@ impl GitHubForge {
             _ => return Err(blocked("Missing pull request identity")),
         };
         self.progress(json!({"head": spec.head, "pr_number": number, "phase": "pr_created"}))?;
+        // A destination that moved past the tested head, or is not protected as enrolled, is reported before GitHub's
+        // auto-merge is turned on (and with it turned off, when an earlier publication turned it on).
+        if *auto_merge {
+            self.checked_idea_target()
+                .map_err(|error| self.refused_target(number, error))?;
+        }
         let mut enabled = false;
         if *auto_merge && let Some(node) = text_at(&pr, &["node_id"]) {
             let request = json!({"query": "mutation($id: ID!, $title: String!, $body: String!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH, commitHeadline: $title, commitBody: $body}) { pullRequest { number } } }",
@@ -1369,7 +1426,8 @@ impl GitHubForge {
             // the branch up to date and tests it again. GitHub's own auto-merge never merges a pull request that
             // strict protection holds behind its destination, so this is checked for it too.
             if checks == "passed" || text_at(&row, &["mergeable_state"]) == Some("behind") {
-                self.checked_idea_target()?;
+                self.checked_idea_target()
+                    .map_err(|error| self.refused_target(number, error))?;
             }
             if checks == "passed" && !auto {
                 // The repository does not allow auto-merge: the worker merges (squash) as the normal merge path does.
@@ -1774,6 +1832,78 @@ impl GitHubReader {
             ));
         }
         Ok(json!({"merged": true, "target_branch": target, "head": tested, "merge_commit": merge}))
+    }
+
+    /// IDEAS-01: what GitHub shows of the idea branch's pull request `number` into `target` of this repository, at any
+    /// head: `{state ("open", "merged", "closed"), auto_merge, pr_number, pr_url, pr_head, source_branch,
+    /// target_branch}`.
+    pub fn idea_pull_request_state(&self, number: u64, target: &str, source: &str) -> Result<Value, ReadError> {
+        if number == 0 {
+            return Err(unavailable("Invalid pull request number"));
+        }
+        let row = self.read(&format!("/pulls/{number}"))?;
+        let same_repo = ["head", "base"]
+            .iter()
+            .all(|side| text_at(&row, &[side, "repo", "full_name"]).is_some_and(|n| eq_ci(n, &self.repo)));
+        if row.get("number").and_then(Value::as_u64) != Some(number)
+            || text_at(&row, &["base", "ref"]) != Some(target)
+            || text_at(&row, &["head", "ref"]) != Some(source)
+            || !same_repo
+        {
+            return Err(unavailable(
+                "The pull request is not the idea branch's into the requested branch",
+            ));
+        }
+        let state = if is_true(at(&row, &["merged"])) {
+            "merged"
+        } else if text_at(&row, &["state"]) == Some("open") {
+            "open"
+        } else {
+            "closed"
+        };
+        Ok(
+            json!({"state": state, "auto_merge": state == "open" && row.get("auto_merge").is_some_and(|a| !a.is_null()),
+                  "pull_request_opened": state == "open", "merged": state == "merged", "pr_number": number,
+                  "pr_url": format!("https://github.com/{}/pull/{number}", self.repo),
+                  "pr_head": at(&row, &["head", "sha"]).clone(), "source_branch": source, "target_branch": target}),
+        )
+    }
+
+    /// IDEAS-01: GitHub shows no pull request, in any state, from `source` into `target` of this repository.
+    pub fn no_idea_pull_request(&self, target: &str, source: &str) -> Result<Value, ReadError> {
+        let owner = self.repo.split('/').next().unwrap_or_default();
+        let query = format!(
+            "state=all&head={}&base={}",
+            quote_plus(&format!("{owner}:{source}")),
+            quote_plus(target)
+        );
+        let rows = self.read(&format!("/pulls?{query}"))?;
+        if rows.as_array().is_none_or(|rows| !rows.is_empty()) {
+            return Err(unavailable(
+                "The idea branch has a pull request into the requested branch",
+            ));
+        }
+        Ok(
+            json!({"state": "none", "auto_merge": false, "pull_request_opened": false, "merged": false,
+                  "source_branch": source, "target_branch": target}),
+        )
+    }
+
+    /// IDEAS-01: [`Self::merged_pull_request`] for the idea's pull request, which comes from `source`.
+    pub fn merged_idea_pull_request(
+        &self,
+        number: u64,
+        target: &str,
+        tested: &str,
+        source: &str,
+    ) -> Result<Value, ReadError> {
+        let mut merged = self.merged_pull_request(number, target, tested)?;
+        let state = self.idea_pull_request_state(number, target, source)?;
+        if state.get("state").and_then(Value::as_str) != Some("merged") {
+            return Err(unavailable("The idea's pull request is not merged"));
+        }
+        merged["source_branch"] = json!(source);
+        Ok(merged)
     }
 
     /// The pull request is merged from the exact tested head into the requested branch.
@@ -2697,5 +2827,135 @@ mod tests {
         let error = finish("0", "Add login", moved.base.clone())(&moved).unwrap_err();
         assert!(error.0.contains("moved"), "{}", error.0);
         assert_eq!(moved.bare_branch(IDEA), side);
+    }
+
+    /// The idea branch at the base, and the finish publication's pull request opened with GitHub's auto-merge on
+    /// (held: it waits instead of merging).
+    fn auto_merging(rig: &Rig) {
+        vcs(
+            &rig.checkout(),
+            &["push", "-q", "origin", &format!("{}:refs/heads/{IDEA}", rig.base)],
+        );
+        let Publication::Idea(on) = publish_finish(rig, &finish_env("1", &rig.base)).expect("opens") else {
+            panic!("expected an open pull request");
+        };
+        assert_eq!(on["auto_merge"], json!(true));
+    }
+
+    fn turn_off(rig: &Rig) -> Result<Publication, MergeBlocked> {
+        let mut only = finish_env("0", &rig.base);
+        only.push(("KORDLET_IDEA_FOLLOWUP", "disable".to_string()));
+        publish_finish(rig, &only)
+    }
+
+    fn set_pull(rig: &Rig, change: Value) {
+        let mut pulls = rig.forge.state()["repos"][REPO]["pulls"].clone();
+        for (k, v) in change.as_object().unwrap() {
+            pulls[0][k] = v.clone();
+        }
+        rig.forge
+            .patch(&json!({"repos": {REPO: {"pulls": pulls}}}))
+            .expect("patch");
+    }
+
+    // IDEAS-FIX-03 (3a): the follow-up that only turns GitHub's auto-merge off reports the idea branch's pull request
+    // in whatever state GitHub shows it: open (turned off), merged or closed (nothing to turn off), or none; the
+    // reader confirms each.
+    #[test]
+    fn the_turn_off_reports_the_ideas_pull_request_in_any_state() {
+        let rig = rig(|model, _, _| model["auto_merge_holds"] = json!(true));
+        auto_merging(&rig);
+        let Publication::Idea(open) = turn_off(&rig).expect("turned off") else {
+            panic!("expected a turn-off receipt");
+        };
+        assert_eq!(
+            (
+                &open["state"],
+                &open["auto_merge"],
+                &open["followup"],
+                &open["pr_number"]
+            ),
+            (&json!("open"), &json!(false), &json!(DISABLE_FOLLOWUP), &json!(1))
+        );
+        assert!(rig.forge.state()["repos"][REPO]["pulls"][0]["auto_merge"].is_null());
+        let shown = rig.reader().idea_pull_request_state(1, "main", IDEA).expect("read");
+        assert_eq!((&shown["state"], &shown["auto_merge"]), (&json!("open"), &json!(false)));
+        for (change, state) in [
+            (json!({"merged": true, "state": "closed"}), "merged"),
+            (json!({"merged": false, "state": "closed"}), "closed"),
+        ] {
+            set_pull(&rig, change);
+            let before = rig.mutations().len();
+            let Publication::Idea(receipt) = turn_off(&rig).expect("reported") else {
+                panic!("expected a turn-off receipt");
+            };
+            assert_eq!(
+                (&receipt["state"], &receipt["merged"], &receipt["auto_merge"]),
+                (&json!(state), &json!(state == "merged"), &json!(false))
+            );
+            assert_eq!(rig.mutations().len(), before, "nothing to turn off");
+            let shown = rig.reader().idea_pull_request_state(1, "main", IDEA).expect("read");
+            assert_eq!(shown["state"], json!(state));
+        }
+        assert!(rig.reader().idea_pull_request_state(1, "main", "other").is_err());
+        // No pull request from the idea branch at all.
+        let none = self::rig(|_, _, _| {});
+        let Publication::Idea(receipt) = turn_off(&none).expect("reported") else {
+            panic!("expected a turn-off receipt");
+        };
+        assert_eq!(
+            (&receipt["state"], &receipt["pr_number"]),
+            (&json!("none"), &Value::Null)
+        );
+        assert!(none.reader().no_idea_pull_request("main", IDEA).is_ok());
+        assert!(rig.reader().no_idea_pull_request("main", IDEA).is_err());
+    }
+
+    // IDEAS-FIX-03 (2): a destination that moved is reported before GitHub's auto-merge is turned on, and with it
+    // turned off when an earlier publication turned it on; when that fails, the error says so.
+    #[test]
+    fn a_moved_destination_turns_githubs_auto_merge_off_first() {
+        let move_main = |rig: &Rig| {
+            let at = rig.checkout();
+            vcs(&at, &["checkout", "-q", "--detach", &rig.base]);
+            std::fs::write(at.join("d.txt"), "four").expect("write");
+            vcs(&at, &["add", "-A"]);
+            vcs(&at, &["commit", "-q", "-m", "main moved"]);
+            let main = vcs(&at, &["rev-parse", "HEAD"]);
+            vcs(&at, &["push", "-q", "origin", &format!("{main}:refs/heads/main")]);
+            vcs(&at, &["checkout", "-q", "--detach", &rig.head]);
+            main
+        };
+        let rig = rig(|model, _, _| model["auto_merge_holds"] = json!(true));
+        auto_merging(&rig);
+        let main = move_main(&rig);
+        let before = rig.mutations().len();
+        let error = publish_finish(&rig, &finish_env("1", &rig.base)).unwrap_err();
+        assert!(error.0.contains("Destination changed"), "{}", error.0);
+        assert_eq!(rig.receipt(MOVED_RECEIPT).unwrap()["target_head"], json!(main));
+        assert!(rig.forge.state()["repos"][REPO]["pulls"][0]["auto_merge"].is_null());
+        assert_eq!(
+            rig.mutations()[before..]
+                .iter()
+                .filter(|m| m.as_str() == "POST /graphql")
+                .count(),
+            1,
+            "turned off once, never on again"
+        );
+        // GitHub refuses to turn it off: the error says so.
+        let stuck = self::rig(|model, _, _| model["auto_merge_holds"] = json!(true));
+        auto_merging(&stuck);
+        move_main(&stuck);
+        stuck
+            .forge
+            .patch(&json!({"script": [{"match": "POST /graphql",
+                "responses": [{"status": 200, "body": {"errors": [{"message": "refused"}]}}]}]}))
+            .expect("patch");
+        let error = publish_finish(&stuck, &finish_env("1", &stuck.base)).unwrap_err();
+        assert!(
+            error.0.contains("Destination changed") && error.0.contains("could not be turned off"),
+            "{}",
+            error.0
+        );
     }
 }

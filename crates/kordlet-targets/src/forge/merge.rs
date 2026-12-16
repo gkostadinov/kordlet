@@ -51,6 +51,8 @@ pub const IDEA_LEASE_ENV: &str = "KORDLET_IDEA_LEASE";
 pub const IDEA_HEAD_ENV: &str = "KORDLET_IDEA_HEAD";
 /// IDEAS-01: a finish publication that only turns GitHub's auto-merge of the open pull request off (`disable`).
 pub const IDEA_FOLLOWUP_ENV: &str = "KORDLET_IDEA_FOLLOWUP";
+/// IDEAS-01: the `followup` of that publication's receipt, which says the state of the idea branch's pull request.
+pub const DISABLE_FOLLOWUP: &str = "disable_auto_merge";
 /// PR-BRANCH-NAME-01: the variable that names the publication's source branch.
 pub const SOURCE_BRANCH_ENV: &str = "KORDLET_SOURCE_BRANCH";
 /// The source branch of a run that stores no readable name.

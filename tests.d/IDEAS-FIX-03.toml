@@ -1,0 +1,6 @@
+# Turning an idea pull request's GitHub auto-merge off: held landings, retried and reported turn-offs, the target checked before auto-merge, and abandoned ideas followed.
+package = "IDEAS-FIX-03"
+
+[added]
+kordlet-domain = 5
+kordlet-targets = 2
