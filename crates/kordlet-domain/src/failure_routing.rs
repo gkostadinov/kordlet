@@ -299,6 +299,13 @@ pub fn try_on_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<N
             None,
         ));
     }
+    // PR-BRANCH-OCCUPIED-01: a source branch GitHub showed to hold other work is given up for the next free name,
+    // and the merge is queued again from it; nothing was pushed, so retrying the same name could never succeed.
+    if stage == "merge"
+        && let Some(events) = crate::board::lanes::publish_from_next_branch(ctx, run, step)
+    {
+        return Ok(events);
+    }
     if stage == "merge"
         && g(&result, "error") == &json!("cancelled")
         && g(&result, "summary") == &json!("Job cancelled before execution.")

@@ -28,8 +28,8 @@ use super::ci_diag::{
     log_windows, safe_excerpt, take_chars,
 };
 use super::merge::{
-    CI_FAILED_RECEIPT, Evidence, MOVED_RECEIPT, MergeReceipt, MergeSpec, PROGRESS_RECEIPT, PULL_REQUEST_ONLY,
-    PendingPublication, Publication, PublishOptions, PullRequestReceipt, RESULT_RECEIPT, repo_ok,
+    CI_FAILED_RECEIPT, Evidence, MOVED_RECEIPT, MergeReceipt, MergeSpec, OCCUPIED_RECEIPT, PROGRESS_RECEIPT,
+    PULL_REQUEST_ONLY, PendingPublication, Publication, PublishOptions, PullRequestReceipt, RESULT_RECEIPT, repo_ok,
 };
 use crate::worktree::checkout::is_revision;
 
@@ -829,6 +829,14 @@ impl Forge for GitHubForge {
             return self.push_direct(&tree).map(Publication::Merged);
         }
         let existing = self.existing_pull_request()?;
+        if spec.expected_pr.is_none()
+            && let Some(number) = self.foreign_pull_request(&existing)
+        {
+            return Err(self.occupied(
+                json!({"pr_number": number}),
+                "Publication branch already has a pull request of different source",
+            ));
+        }
         if spec.pull_request_only {
             return self.open_only(existing).map(Publication::Opened);
         }
@@ -1017,8 +1025,36 @@ impl GitHubForge {
         Ok(())
     }
 
-    /// Pushes the tested head to the publication branch (create-only; an occupied branch is inspected, never
-    /// overwritten) and opens the pull request.
+    /// PR-BRANCH-OCCUPIED-01: a pull request of the source branch into the destination that holds another change and
+    /// is not this run's own (Kordlet writes `Kordlet run: <run id>` into the pull requests it opens): the name was
+    /// used before, by another run or by hand, so this publication must not take it over.
+    fn foreign_pull_request(&self, existing: &Value) -> Option<u64> {
+        if self.spec.source == format!("{}{}", super::merge::RUN_SOURCE_PREFIX, self.spec.run_id) {
+            // The run's own `codex/kordlet/<run id>` branch: no other run publishes from it.
+            return None;
+        }
+        let own = format!("Kordlet run: {}", self.spec.run_id);
+        existing.as_array()?.iter().find_map(|row| {
+            let other_head = text_at(row, &["head", "sha"]) != Some(self.spec.head.as_str());
+            let ours = text_at(row, &["body"]).is_some_and(|body| body.lines().any(|line| line.trim() == own));
+            (other_head && !ours)
+                .then(|| row.get("number").and_then(Value::as_u64))
+                .flatten()
+        })
+    }
+
+    /// PR-BRANCH-OCCUPIED-01: records that the source branch is taken (by `by`: its head, or a pull request) and
+    /// refuses; nothing was pushed, so the controller may publish from another name.
+    fn occupied(&self, by: Value, text: &str) -> MergeBlocked {
+        let spec = &self.spec;
+        let receipt = json!({"source_branch": spec.source, "head": spec.head, "target_branch": spec.target,
+                             "occupied_by": by});
+        match self.evidence.write(OCCUPIED_RECEIPT, &receipt) {
+            Ok(()) => blocked(text),
+            Err(error) => error,
+        }
+    }
+
     /// The pull request a publication already has: the recorded one, else every pull request of the source branch
     /// into the destination, in any state.
     fn existing_pull_request(&self) -> Result<Value, MergeBlocked> {
@@ -1087,10 +1123,15 @@ impl GitHubForge {
         self.checked_target(true, protection)?;
         let refspec = format!("{}:refs/heads/{}", spec.head, spec.source);
         let lease = format!("refs/heads/{}:", spec.source);
+        // Create-only: an occupied branch is inspected, never overwritten.
         if self.gh.push(&spec.repo, &refspec, Some(&lease)).is_err() {
             let remote = self.api(&format!("/git/ref/heads/{}", quote(&spec.source, "/")))?;
-            if text_at(&remote, &["object", "sha"]) != Some(spec.head.as_str()) {
-                return Err(blocked("Publication branch is occupied by different source"));
+            let current = text_at(&remote, &["object", "sha"]);
+            if current != Some(spec.head.as_str()) {
+                return Err(self.occupied(
+                    json!({"branch_head": current}),
+                    "Publication branch is occupied by different source",
+                ));
             }
         }
         self.progress(json!({"head": spec.head, "source_branch": spec.source, "phase": "pushed"}))?;
@@ -1535,6 +1576,94 @@ mod tests {
             "kordlet/add-b"
         );
         assert!(moved.mutations().is_empty() && !moved.bare_has("kordlet/add-b"));
+    }
+
+    // PR-BRANCH-OCCUPIED-01: a source branch that already holds another head, or that has a pull request of another
+    // run (open or closed), is never pushed over or taken over: the publication stops before any change and records
+    // what occupies the name, so the controller can publish from the next free one. A pull request this run opened
+    // itself is not a stranger.
+    #[test]
+    fn an_occupied_source_branch_is_recorded_and_never_pushed_over() {
+        let only = [
+            ("KORDLET_PUBLISH_MODE", "pull_request_only"),
+            ("KORDLET_SOURCE_BRANCH", "kordlet/add-b"),
+        ];
+        // Another head on the branch: the create-only push is refused and nothing changes.
+        let taken = rig(|_, _, _| {});
+        vcs(
+            taken.repo.path(),
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("{}:refs/heads/kordlet/add-b", taken.base),
+            ],
+        );
+        let error = taken
+            .forge_with(&only, Arc::default())
+            .publish(PublishOptions::default())
+            .expect_err("occupied");
+        assert_eq!(error.0, "Publication branch is occupied by different source");
+        let receipt = taken.receipt(OCCUPIED_RECEIPT).expect("recorded");
+        assert_eq!(
+            (receipt["source_branch"].clone(), receipt["head"].clone()),
+            (json!("kordlet/add-b"), json!(taken.head))
+        );
+        assert_eq!(receipt["occupied_by"]["branch_head"], json!(taken.base));
+        assert_eq!(taken.bare_branch("kordlet/add-b"), taken.base, "never pushed over");
+        assert!(taken.mutations().is_empty());
+        // A merge refuses the same way.
+        let merging = rig(|_, _, _| {});
+        vcs(
+            merging.repo.path(),
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("{}:refs/heads/kordlet/add-b", merging.base),
+            ],
+        );
+        let error = merging
+            .forge_with(&[("KORDLET_SOURCE_BRANCH", "kordlet/add-b")], Arc::default())
+            .publish(PublishOptions::default())
+            .expect_err("occupied");
+        assert_eq!(error.0, "Publication branch is occupied by different source");
+        assert!(merging.receipt(OCCUPIED_RECEIPT).is_some() && merging.mutations().is_empty());
+        // A closed pull request of another run under the same name: nothing is pushed or opened.
+        let pull = |body: &str, base: &str| {
+            json!({"number": 9, "state": "closed", "merged": false, "body": body,
+                   "head": {"ref": "kordlet/add-b", "sha": base, "repo": {"full_name": REPO}},
+                   "base": {"ref": "main", "repo": {"full_name": REPO}}})
+        };
+        let reused = rig(|model, _, base| {
+            model["pulls"] = json!([pull("Older work.\n\nKordlet run: run-0", base)]);
+        });
+        let error = reused
+            .forge_with(&only, Arc::default())
+            .publish(PublishOptions::default())
+            .expect_err("occupied");
+        assert_eq!(
+            error.0,
+            "Publication branch already has a pull request of different source"
+        );
+        assert_eq!(
+            reused.receipt(OCCUPIED_RECEIPT).expect("recorded")["occupied_by"],
+            json!({"pr_number": 9})
+        );
+        assert!(!reused.bare_has("kordlet/add-b") && reused.mutations().is_empty());
+        // This run's own earlier pull request is not a stranger: it is inspected as before, and no name is given up.
+        let own = rig(|model, _, base| {
+            model["pulls"] = json!([pull("Earlier attempt.\n\nKordlet run: run-1", base)]);
+        });
+        let error = own
+            .forge_with(&only, Arc::default())
+            .publish(PublishOptions::default())
+            .expect_err("changed");
+        assert_ne!(
+            error.0,
+            "Publication branch already has a pull request of different source"
+        );
+        assert!(own.receipt(OCCUPIED_RECEIPT).is_none() && own.mutations().is_empty());
     }
 
     #[test]

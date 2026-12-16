@@ -29,6 +29,9 @@ pub const CI_FAILED_RECEIPT: &str = "merge-ci-failed.json";
 pub const MOVED_RECEIPT: &str = "merge-destination-moved.json";
 /// How far a publication got.
 pub const PROGRESS_RECEIPT: &str = "merge-progress.json";
+/// PR-BRANCH-OCCUPIED-01: a source branch that already holds other work on GitHub (a different head, or a pull
+/// request of another run), so nothing was pushed; the controller publishes from the next free name instead.
+pub const OCCUPIED_RECEIPT: &str = "merge-branch-occupied.json";
 
 /// EMPTY-TARGET-PR-01: the variable that asks for a publication that only opens a pull request.
 pub const PUBLISH_MODE_ENV: &str = "KORDLET_PUBLISH_MODE";

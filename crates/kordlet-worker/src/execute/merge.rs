@@ -37,8 +37,8 @@ use kordlet_targets::forge::github::{
     Forge, Gh, GitHubForge, GitHubReader, MergeBlocked, ReadError, branch_name, quote,
 };
 use kordlet_targets::forge::merge::{
-    Evidence, MOVED_RECEIPT, MergeSpec, PUBLISH_MODE_ENV, PULL_REQUEST_ONLY, Publication, PublishOptions,
-    RESULT_RECEIPT, RUN_SOURCE_PREFIX, SOURCE_BRANCH_ENV, source_branch_ok,
+    Evidence, MOVED_RECEIPT, MergeSpec, OCCUPIED_RECEIPT, PUBLISH_MODE_ENV, PULL_REQUEST_ONLY, Publication,
+    PublishOptions, RESULT_RECEIPT, RUN_SOURCE_PREFIX, SOURCE_BRANCH_ENV, source_branch_ok,
 };
 use serde_json::{Map, Value, json};
 
@@ -630,7 +630,56 @@ fn blocked_result(
         json!({"commands": [merge_command_record(plan, 1, Some("command_failed"))]}),
     );
     destination_moved(plan, job, reader, evidence_dir, repo, &mut out);
+    branch_occupied(plan, job, reader, evidence_dir, &mut out);
     out
+}
+
+/// PR-BRANCH-OCCUPIED-01: the failure code of a publication whose source branch already holds other work.
+pub const BRANCH_OCCUPIED: &str = "publication_branch_occupied";
+
+/// PR-BRANCH-OCCUPIED-01: reports a source branch that already holds other work on GitHub (another head, or a pull
+/// request of another run), once GitHub confirms it with the worker's own read credential. Nothing was pushed, so the
+/// controller may publish from the next free name instead.
+fn branch_occupied(plan: &Plan, job: &Value, reader: &GitHubReader, evidence_dir: &Path, out: &mut JobResult) {
+    let source = plan.source_branch(job);
+    let Some(recorded) = Evidence::new(evidence_dir).read(OCCUPIED_RECEIPT, 4096) else {
+        return;
+    };
+    let exact = text(&recorded, "source_branch") == Some(source.as_str())
+        && text(&recorded, "head") == Some(plan.head.as_str())
+        && text(&recorded, "target_branch") == Some(plan.target.as_str());
+    if !exact || truthy(job.get("publication_pending")) {
+        return;
+    }
+    let by = recorded.get("occupied_by").cloned().unwrap_or(Value::Null);
+    let confirmed = match by.get("pr_number").and_then(Value::as_u64) {
+        Some(number) => reader.read(&format!("/pulls/{number}")).is_ok_and(|row| {
+            row.pointer("/head/ref").and_then(Value::as_str) == Some(source.as_str())
+                && row.pointer("/head/sha").and_then(Value::as_str) != Some(plan.head.as_str())
+        }),
+        None => reader
+            .read(&format!("/git/ref/heads/{}", quote(&source, "/")))
+            .is_ok_and(|row| {
+                row.pointer("/object/sha")
+                    .and_then(Value::as_str)
+                    .is_some_and(|sha| !sha.is_empty() && sha != plan.head)
+            }),
+    };
+    if !confirmed {
+        return;
+    }
+    out.extra.insert("error".into(), json!(BRANCH_OCCUPIED));
+    out.summary = format!(
+        "The branch {source} already holds other work on GitHub, so nothing was pushed; Kordlet publishes from a new branch instead."
+    );
+    if let Some(Value::Object(data)) = out.extra.get_mut("data") {
+        data.insert(
+            BRANCH_OCCUPIED.into(),
+            json!({"source_branch": source, "head": plan.head, "target_branch": plan.target, "occupied_by": by,
+                   "verified_via": "github_api"}),
+        );
+        data.insert("failure".into(), failure_extra("publication", BRANCH_OCCUPIED));
+    }
 }
 
 /// Reports a destination that moved before anything was published, once GitHub confirms it.
@@ -967,6 +1016,71 @@ mod tests {
             vcs(repo.origin(), &["rev-parse", "refs/heads/main"]),
             base,
             "nothing was merged"
+        );
+    }
+
+    // PR-BRANCH-OCCUPIED-01: a source branch that already holds another head is reported as occupied, confirmed by
+    // the worker's own read of GitHub, and is never pushed over.
+    #[cfg(unix)]
+    #[test]
+    fn an_occupied_source_branch_is_confirmed_and_reported_without_a_push() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let spec = RepoSpec {
+            name: "demo".into(),
+            branch: "main".into(),
+            files: [("a.txt".to_string(), "one".to_string())].into(),
+            commits: Vec::new(),
+        };
+        let repo = FixtureRepo::create(dir.path(), &spec).expect("fixture repository");
+        let base = repo.head().to_string();
+        vcs(
+            repo.path(),
+            &["push", "-q", "origin", &format!("{base}:refs/heads/kordlet/add-b")],
+        );
+        std::fs::write(repo.path().join("b.txt"), "two").expect("write");
+        vcs(repo.path(), &["add", "-A"]);
+        vcs(repo.path(), &["commit", "-q", "-m", "change"]);
+        let head = vcs(repo.path(), &["rev-parse", "HEAD"]);
+        let evidence = dir.path().join("evidence");
+        std::fs::create_dir_all(&evidence).expect("evidence");
+        let model = json!({"default_branch": "main", "bare": repo.origin(), "pulls": [],
+            "branches": {"main": {"sha": base, "protected": false}}});
+        let forge =
+            ForgeServer::start(&dir.path().join("forge"), &json!({"repos": {REPO: model}})).expect("forge starts");
+        let host = TestHost {
+            checkout: repo.path().to_path_buf(),
+            origin: repo.origin().to_path_buf(),
+            evidence,
+            gh: forge.gh().to_path_buf(),
+        };
+        let mut spec = job(
+            &head,
+            &base,
+            "main",
+            json!({"publish_mode": "pull_request_only", "publication_branch": "kordlet/add-b"}),
+        );
+        spec["project_config"]["source_sync"] = json!({"branches": ["main"], "default_branch": "main"});
+        let refused = execute(&host, &Job::from_claim(spec).expect("a claimed job"), &|_, _| {});
+        assert!(!refused.ok);
+        assert_eq!(refused.extra["error"], json!(BRANCH_OCCUPIED), "{}", refused.summary);
+        let occupied = &refused.extra["data"][BRANCH_OCCUPIED];
+        assert_eq!(
+            (
+                occupied["source_branch"].clone(),
+                occupied["head"].clone(),
+                occupied["verified_via"].clone()
+            ),
+            (json!("kordlet/add-b"), json!(head), json!("github_api"))
+        );
+        assert_eq!(occupied["occupied_by"]["branch_head"], json!(base));
+        assert_eq!(
+            refused.extra["data"]["failure"],
+            json!({"category": "publication", "reason": BRANCH_OCCUPIED})
+        );
+        assert_eq!(
+            vcs(repo.origin(), &["rev-parse", "refs/heads/kordlet/add-b"]),
+            base,
+            "never pushed over"
         );
     }
 

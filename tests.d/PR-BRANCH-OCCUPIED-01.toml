@@ -1,0 +1,9 @@
+# Rust tests added by work package PR-BRANCH-OCCUPIED-01 (a source branch that already holds other work on GitHub is
+# recorded by the GitHub adapter and never pushed over, the worker confirms and reports it, and the controller gives
+# the name up for the next free suffix and queues the merge again from it), per crate.
+package = "PR-BRANCH-OCCUPIED-01"
+
+[added]
+kordlet-domain = 1
+kordlet-targets = 1
+kordlet-worker = 1

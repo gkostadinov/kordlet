@@ -55,30 +55,56 @@ pub fn branch_slug(title: &str) -> String {
 /// PR-BRANCH-NAME-01: `kordlet/<slug>`, with `-2`, `-3`, ... when the name is taken: by a branch last seen on the
 /// repository or by another run of the project.
 pub fn branch_name_for(title: &str, taken: &std::collections::BTreeSet<String>) -> String {
-    let base = format!("{PUBLICATION_BRANCH_PREFIX}{}", branch_slug(title));
-    if !taken.contains(&base) {
-        return base;
+    next_free(&format!("{PUBLICATION_BRANCH_PREFIX}{}", branch_slug(title)), taken)
+}
+
+/// `base`, or `base-2`, `base-3`, ...: the first name not in `taken`.
+fn next_free(base: &str, taken: &std::collections::BTreeSet<String>) -> String {
+    if !taken.contains(base) {
+        return base.to_string();
     }
     (2..)
         .map(|n| format!("{base}-{n}"))
         .find(|name| !taken.contains(name))
-        .unwrap_or(base)
+        .unwrap_or_else(|| base.to_string())
+}
+
+/// PR-BRANCH-OCCUPIED-01: the run field that lists the publication branches GitHub showed to hold other work; the
+/// run never publishes from them again.
+pub const OCCUPIED_BRANCHES_KEY: &str = "publication_branches_occupied";
+/// PR-BRANCH-OCCUPIED-01: how many occupied names one run moves past before it stops for the owner.
+pub const MAX_OCCUPIED_BRANCHES: usize = 5;
+/// PR-BRANCH-OCCUPIED-01: the failure code of a merge step whose source branch already holds other work.
+pub const BRANCH_OCCUPIED: &str = "publication_branch_occupied";
+
+fn occupied_of(doc: &Value) -> Vec<String> {
+    doc.get(OCCUPIED_BRANCHES_KEY)
+        .and_then(Value::as_array)
+        .map(|names| names.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default()
 }
 
 /// The branch a run publishes from: the name it stored, or a new one from the card's title, stored when the merge
 /// step is queued so every retry reuses it. A run that queued a merge before runs stored a name keeps publishing
 /// from `codex/kordlet/<run id>` (`None`), so a pull request it may already have opened is found again.
+///
+/// PR-BRANCH-OCCUPIED-01: a name GitHub showed to hold other work is never used again by the run; the next one is the
+/// first free numeric suffix of the same name.
 fn publication_branch(work: &Work<'_, '_>, run: &Doc, card: &Doc) -> Option<String> {
-    if let Some(name) = text(run, PUBLICATION_BRANCH_KEY).filter(|n| publication_branch_ok(n)) {
+    let run_value = Value::Object(run.clone());
+    let occupied = occupied_of(&run_value);
+    if let Some(name) = text(run, PUBLICATION_BRANCH_KEY).filter(|n| publication_branch_ok(n))
+        && !occupied.iter().any(|o| o == name)
+    {
         return Some(name.to_string());
     }
     let run_id = text(run, "id").unwrap_or_default();
     let view = work.view();
-    if view.steps_of_run(run_id).iter().any(|s| s.stage() == "merge") {
+    if occupied.is_empty() && view.steps_of_run(run_id).iter().any(|s| s.stage() == "merge") {
         return None;
     }
     let project = text(card, "project").unwrap_or_default();
-    let mut taken = std::collections::BTreeSet::new();
+    let mut taken: std::collections::BTreeSet<String> = occupied.iter().cloned().collect();
     if let Some(observed) = view.setting(&format!("github:{project}")) {
         for row in observed.get("branches").and_then(Value::as_array).into_iter().flatten() {
             if let Some(name) = row.get("name").and_then(Value::as_str) {
@@ -87,16 +113,85 @@ fn publication_branch(work: &Work<'_, '_>, run: &Doc, card: &Doc) -> Option<Stri
         }
     }
     for other in view.query("run_project", &[kordlet_types::IndexArg::from(project)]) {
-        if other.doc.get("id").and_then(Value::as_str) != Some(run_id)
-            && let Some(name) = other.doc.get(PUBLICATION_BRANCH_KEY).and_then(Value::as_str)
-        {
+        if other.doc.get("id").and_then(Value::as_str) == Some(run_id) {
+            continue;
+        }
+        if let Some(name) = other.doc.get(PUBLICATION_BRANCH_KEY).and_then(Value::as_str) {
             taken.insert(name.to_string());
         }
+        taken.extend(occupied_of(&other.doc));
     }
     let title = text(card, "title")
         .filter(|t| !t.trim().is_empty())
         .unwrap_or_else(|| text(card, "description").unwrap_or_default());
-    Some(branch_name_for(title, &taken))
+    let name = match occupied.first() {
+        // The next suffix of the name the run first had (its own, or the one its original lent it).
+        Some(first) => next_free(first, &taken),
+        None => branch_name_for(title, &taken),
+    };
+    Some(name).filter(|n| publication_branch_ok(n))
+}
+
+/// PR-BRANCH-OCCUPIED-01: a merge step of a lane run stopped because GitHub showed its source branch to hold other
+/// work (another head, or a pull request of another run) and nothing was pushed. The run records the name as
+/// occupied and queues its merge again from the next free name, so a stale branch list or a reused name never blocks
+/// it for good; an existing branch is never pushed over. `None` (the failure is routed as any other) for another
+/// failure, a report that does not name exactly the step's and run's branch, or a run that moved past
+/// [`MAX_OCCUPIED_BRANCHES`] names already.
+pub fn publish_from_next_branch(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Option<Vec<NewEvent>> {
+    publish_from_next_branch_with(&Live, ctx, run, step)
+}
+
+pub(crate) fn publish_from_next_branch_with(
+    seams: &dyn Seams,
+    ctx: &mut Ctx<'_>,
+    run: &Run,
+    step: &Step,
+) -> Option<Vec<NewEvent>> {
+    let run_doc = doc_of(run.to_v1());
+    let job = doc_of(step.to_v1());
+    if text(&run_doc, "execution_mode") != Some("lane") || text(&job, "stage") != Some("merge") {
+        return None;
+    }
+    let name = text(&job, PUBLICATION_BRANCH_KEY).filter(|n| publication_branch_ok(n))?;
+    let result = job.get("result").cloned().unwrap_or(Value::Null);
+    let report = result.get("data").and_then(|d| d.get(BRANCH_OCCUPIED));
+    let reported = result.get("ok") != Some(&json!(true))
+        && result.get("error").and_then(Value::as_str) == Some(BRANCH_OCCUPIED)
+        && report.and_then(|r| r.get("source_branch")).and_then(Value::as_str) == Some(name)
+        && report.and_then(|r| r.get("verified_via")).and_then(Value::as_str) == Some("github_api");
+    let mut occupied = occupied_of(&Value::Object(run_doc.clone()));
+    if !reported
+        || text(&run_doc, "status") != Some("merging")
+        || text(&run_doc, PUBLICATION_BRANCH_KEY) != Some(name)
+        || occupied.len() >= MAX_OCCUPIED_BRANCHES
+        || truthy_at(&job, "publication_pending")
+    {
+        return None;
+    }
+    let run_id = text(&run_doc, "id")?.to_string();
+    let card = text(&run_doc, "card_id").and_then(|id| board_card::raw_in(ctx.view, id).ok())?;
+    if truthy_at(&card, "deleted_at") || truthy_at(&card, "restore_paused") {
+        return None;
+    }
+    let mut work = Work::new(ctx);
+    let mut fresh = work.run(&run_id)?;
+    occupied.push(name.to_string());
+    fresh.insert(OCCUPIED_BRANCHES_KEY.to_string(), json!(occupied));
+    fresh.insert(PUBLICATION_BRANCH_KEY.to_string(), Value::Null);
+    // The run is still verified: its merge step pushed nothing.
+    fresh.insert("status".to_string(), json!("verified"));
+    work.put_run(&fresh);
+    merge(seams, &mut work, &run_id, &card).ok()?;
+    let mut queued = work.run(&run_id)?;
+    let next = text(&queued, PUBLICATION_BRANCH_KEY)?.to_string();
+    let summary = format!(
+        "{name} already holds other work on GitHub, so nothing was pushed there; publishing from {next} instead. {}",
+        text(&queued, "summary").unwrap_or_default()
+    );
+    queued.insert("summary".to_string(), json!(clip(&summary, 12000)));
+    work.put_run(&queued);
+    Some(work.finish().events)
 }
 
 fn bad<T>(message: &str) -> Result<T, Rejection> {
@@ -1639,6 +1734,116 @@ mod tests {
             crate::publication::state::source_branch(&Value::Object(w.run_doc(&run_id))),
             format!("codex/kordlet/{run_id}")
         );
+    }
+
+    // PR-BRANCH-OCCUPIED-01: a merge step that GitHub showed to have an occupied source branch (nothing pushed) gives
+    // the name up for good and is queued again from the next free suffix, in the same mode; another run never picks
+    // a name a run gave up; a report about another name, another failure, or a run that gave up five names already is
+    // routed as any failure.
+    #[test]
+    fn an_occupied_publication_branch_is_given_up_for_the_next_free_name() {
+        fn fail_occupied(w: &mut World, job: &Doc, branch: &str) {
+            w.finish(job, false, "occupied", json!({}));
+            w.patch(
+                crate::entities::step::KIND,
+                text(job, "id").unwrap(),
+                json!({"result": {"ok": false, "error": BRANCH_OCCUPIED, "summary": "occupied",
+                    "data": {BRANCH_OCCUPIED: {"source_branch": branch, "verified_via": "github_api",
+                                               "occupied_by": {"branch_head": "b".repeat(40)}},
+                             "failure": {"category": "publication", "reason": BRANCH_OCCUPIED}}}}),
+            );
+        }
+        fn rename(w: &mut World, job: &Doc) -> bool {
+            let step = w.view.step(text(job, "id").unwrap()).expect("step");
+            let run = w.view.run(text(job, "run_id").unwrap()).expect("run");
+            let events = {
+                let mut ctx = Ctx {
+                    view: &w.view,
+                    now: w.now,
+                    config: &w.config,
+                    flags: &w.flags,
+                    prompts: &crate::board::completion::fixtures::NoKit,
+                    entropy: &mut w.entropy,
+                };
+                publish_from_next_branch_with(&w.fake, &mut ctx, &run, &step)
+            };
+            let renamed = events.is_some();
+            w.view.apply_events(&events.unwrap_or_default());
+            renamed
+        }
+        let mut w = World::new();
+        let (id, job) = pull_request_card(&mut w);
+        let run_id = run_of(&w, &id);
+        fail_occupied(&mut w, &job, "kordlet/add-csv-export");
+        assert!(rename(&mut w, &job));
+        let run = w.run_doc(&run_id);
+        assert_eq!(run["publication_branch"], "kordlet/add-csv-export-2");
+        assert_eq!(run[OCCUPIED_BRANCHES_KEY], json!(["kordlet/add-csv-export"]));
+        assert_eq!(run["publish_mode"], "pull_request_only");
+        assert!(
+            text(&run, "summary").unwrap().starts_with(
+                "kordlet/add-csv-export already holds other work on GitHub, so nothing was pushed there; publishing from kordlet/add-csv-export-2 instead."
+            ),
+            "{run:?}"
+        );
+        let next = w.claim().expect("the merge is queued again");
+        assert_eq!(
+            (
+                next["stage"].clone(),
+                next["publication_branch"].clone(),
+                next["publish_mode"].clone(),
+                next["target_branch"].clone()
+            ),
+            (
+                json!("merge"),
+                json!("kordlet/add-csv-export-2"),
+                json!("pull_request_only"),
+                json!("main")
+            )
+        );
+        // A report that names another branch, or another failure, is not a rename.
+        fail_occupied(&mut w, &next, "kordlet/something-else");
+        assert!(!rename(&mut w, &next));
+        w.patch(
+            crate::entities::step::KIND,
+            text(&next, "id").unwrap(),
+            json!({"result": {"ok": false, "error": "pull_request_changed", "summary": "changed"}}),
+        );
+        assert!(!rename(&mut w, &next));
+        // The next occupied name moves on again, never back to a name the run gave up.
+        fail_occupied(&mut w, &next, "kordlet/add-csv-export-2");
+        assert!(rename(&mut w, &next));
+        let run = w.run_doc(&run_id);
+        assert_eq!(run["publication_branch"], "kordlet/add-csv-export-3");
+        assert_eq!(
+            run[OCCUPIED_BRANCHES_KEY],
+            json!(["kordlet/add-csv-export", "kordlet/add-csv-export-2"])
+        );
+        let third = w.claim().expect("queued again");
+        assert_eq!(third["publication_branch"], "kordlet/add-csv-export-3");
+        // Another run of the project avoids the names this run gave up as well as the one it publishes from.
+        let other = w.verified();
+        let other_id = id_of(&other);
+        w.observe_branches(&["main"]);
+        w.mv(&other_id, "done").unwrap();
+        assert_eq!(
+            w.run_doc(&run_of(&w, &other_id))["publication_branch"],
+            "kordlet/add-csv-export-4"
+        );
+        // A run that gave up five names stops for the owner.
+        let mut w = World::new();
+        let (id, job) = pull_request_card(&mut w);
+        let run_id = run_of(&w, &id);
+        let names: Vec<String> = (1..=MAX_OCCUPIED_BRANCHES)
+            .map(|n| format!("kordlet/gone-{n}"))
+            .collect();
+        w.patch(
+            crate::entities::run::KIND,
+            &run_id,
+            json!({OCCUPIED_BRANCHES_KEY: names}),
+        );
+        fail_occupied(&mut w, &job, "kordlet/add-csv-export");
+        assert!(!rename(&mut w, &job));
     }
 
     #[test]
