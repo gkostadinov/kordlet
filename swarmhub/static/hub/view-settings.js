@@ -21,6 +21,32 @@ export const ANY_PUBLISHER = 'any';
 
 const machineName = (id) => state.nodes.list.find((node) => node.id === id)?.machine || id;
 
+/** `owner/name` of a GitHub repository typed as `owner/name` or as its address, lowercased as the controller stores it. */
+export function repoKey(value) {
+  return String(value || '').trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '').replace(/\/+$/, '').toLowerCase();
+}
+
+/**
+ * The machines the Publisher choice offers (PUBLISHER-ANY-01): only the machines selected for the project, each with
+ * whether its GitHub publishing access covers the project's repository (`scoped`). A pinned machine that is no longer
+ * selected stays listed, marked, so saving never changes the pin silently.
+ */
+export function publisherChoices(nodes, selectedIds, repo, chosen = ANY_PUBLISHER) {
+  const wanted = repoKey(repo);
+  const selected = new Set(selectedIds);
+  const label = (node) => node.machine || node.id;
+  const choices = nodes.filter((node) => selected.has(node.id) && node.status !== 'revoked').map((node) => {
+    const scoped = !!wanted && (node.publication_scopes || []).some((scope) => repoKey(scope.repo) === wanted);
+    return { id: node.id, selected: true, scoped,
+      text: label(node) + (scoped ? ' · can publish ' + wanted : ' · no access to publish ' + (wanted || 'this repository')) + (node.online ? '' : ' · offline') };
+  });
+  if (chosen && chosen !== ANY_PUBLISHER && !choices.some((choice) => choice.id === chosen)) {
+    const node = nodes.find((item) => item.id === chosen);
+    choices.push({ id: chosen, selected: false, scoped: false, text: (node ? label(node) : chosen) + ' · not selected for this project' });
+  }
+  return choices;
+}
+
 /** Who publishes a project's merges: one pinned machine, or any available machine that may (PUBLISHER-ANY-01). */
 export function publisherText(project) {
   const pinned = project.publication?.worker_id;
@@ -146,34 +172,43 @@ export function mount(root, route, { setTitle }) {
     const publisher = h('select', { class: 'select' });
     const publisherNote = h('p', { class: 'muted small' });
     const publisherField = h('label', { class: 'field' }, h('span', { class: 'field-label', text: 'Publisher' }), publisher, publisherNote);
-    const renderPublisher = () => {
-      const chosen = publisher.value || initialPublisher;
-      const machines = state.nodes.list.filter((node) => node.status !== 'revoked');
-      const ids = new Set(machines.map((node) => node.id));
-      publisher.replaceChildren(h('option', { value: ANY_PUBLISHER, text: 'Any available machine' }),
-        ...machines.map((node) => h('option', { value: node.id, text: (node.machine || node.id) + (node.online ? '' : ' · offline') })),
-        ...(chosen !== ANY_PUBLISHER && !ids.has(chosen) ? [h('option', { value: chosen, text: chosen })] : []));
-      publisher.value = chosen;
-    };
-    const syncPublisher = () => {
-      publisherField.hidden = publication.value === 'verify';
-      publisherNote.textContent = publisher.value === ANY_PUBLISHER
-        ? 'Any selected machine with GitHub access to publish this repository into the task’s branch takes the merge.'
-        : 'Only this machine publishes. It must be selected below and have GitHub access to publish this repository.';
-    };
-    renderPublisher();
-    publication.addEventListener('change', syncPublisher);
-    publisher.addEventListener('change', syncPublisher);
-    syncPublisher();
     const workers = h('div', { class: 'choices' });
+    const tickedWorkers = () => [...workers.querySelectorAll('input:checked')].map((input) => input.value);
     const renderWorkers = () => {
-      const selected = new Set(existing?.selected_workers || state.nodes.list.filter((node) => node.online && node.enabled !== false).map((node) => node.id));
+      // A refreshed machine list keeps the boxes the owner already changed.
+      const rendered = workers.querySelector('input[type=checkbox]');
+      const selected = new Set(rendered ? tickedWorkers() : existing?.selected_workers || state.nodes.list.filter((node) => node.online && node.enabled !== false).map((node) => node.id));
       workers.replaceChildren(...(state.nodes.list.length ? state.nodes.list.map((node) => h('label', { class: 'choice compact' },
         h('input', { type: 'checkbox', value: node.id, checked: selected.has(node.id), disabled: node.status === 'revoked' }),
         h('span', { text: (node.machine || node.id) + (node.online ? '' : ' · offline') }))) : [h('p', { class: 'muted small', text: 'Add a machine under Machines first.' })]));
     };
     renderWorkers();
-    cleanups.push(on('nodes', renderWorkers), on('nodes', () => { renderPublisher(); syncPublisher(); }));
+    // Only the machines selected below may publish; each says whether its GitHub access covers this repository.
+    let choices = [];
+    const projectRepo = () => existing?.github_repo || repo.value;
+    const renderPublisher = () => {
+      const chosen = publisher.value || initialPublisher;
+      choices = publisherChoices(state.nodes.list, tickedWorkers(), projectRepo(), chosen);
+      publisher.replaceChildren(h('option', { value: ANY_PUBLISHER, text: 'Any available machine' }),
+        ...choices.map((choice) => h('option', { value: choice.id, text: choice.text })));
+      publisher.value = chosen;
+    };
+    const syncPublisher = () => {
+      publisherField.hidden = publication.value === 'verify';
+      const choice = choices.find((item) => item.id === publisher.value);
+      publisherNote.textContent = publisher.value === ANY_PUBLISHER
+        ? 'Any machine selected below whose GitHub access covers this repository takes the merge.'
+        : choice && !choice.selected ? 'This machine is not selected below, so it cannot publish. Select it, or choose another publisher.'
+          : choice && !choice.scoped ? 'This machine has no GitHub access to publish this repository, so it cannot take the merge. Choose another publisher.'
+            : 'Only this machine publishes this project’s merges.';
+    };
+    const refreshPublisher = () => { renderPublisher(); syncPublisher(); };
+    refreshPublisher();
+    publication.addEventListener('change', syncPublisher);
+    publisher.addEventListener('change', syncPublisher);
+    workers.addEventListener('change', refreshPublisher);
+    repo.addEventListener('change', refreshPublisher);
+    cleanups.push(on('nodes', () => { renderWorkers(); refreshPublisher(); }));
     loadNodes();
     let previewEpoch = 0;
     repo.addEventListener('blur', async () => {
@@ -212,7 +247,7 @@ export function mount(root, route, { setTitle }) {
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
       const payload = { planner_harness: lead.value, test_command: checks.value.trim(), auto_install_dependencies: install.checked,
-        worker_ids: [...workers.querySelectorAll('input:checked')].map((input) => input.value) };
+        worker_ids: tickedWorkers() };
       if (name.value.trim()) payload.name = name.value.trim();
       if (!existing) payload.github_repo = repo.value.trim();
       if (!existing || publication.value !== initialMode || (publication.value !== 'verify' && publisher.value !== initialPublisher)) {

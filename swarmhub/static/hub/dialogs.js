@@ -10,6 +10,17 @@ import { deleteCard, deleteDraft, deleteProject, moveCard, updateCard, brainstor
 export const EMPTY_TARGET_LABEL = 'New branch and pull request';
 
 /**
+ * Where the pull request of a task without a target branch goes (EMPTY-TARGET-PR-01): into the branch its work
+ * started from (the controller's `pull_request_base`), which for a task that has not started yet is normally the
+ * repository's default branch.
+ */
+export function pullRequestBaseText(card, project) {
+  const started = card?.source_context?.branch;
+  if (started) return 'into ' + started + ', the branch its work started from';
+  return 'into the branch its work starts from' + (project?.default_branch ? ' (normally ' + project.default_branch + ')' : '');
+}
+
+/**
  * Edit a task: title, description, Auto/Manual and target branch (POST /cards/<id>).
  * Title and description can change only while the task has no run (in To do). While a step of the run is queued or
  * running the controller accepts only the mode, so the target branch is locked too and the dialog offers to stop the
@@ -43,8 +54,8 @@ export function editTaskDialog(initial) {
       const project = state.projects.find((item) => item.id === card.project);
       const merges = project?.merge_branches || [];
       const publisher = project?.publication?.worker_id;
-      branchNote.textContent = 'Where the verified work merges. Leave empty to publish it to a new branch of its own and open a pull request'
-        + (project?.default_branch ? ' into ' + project.default_branch : '') + ', merging nothing.'
+      branchNote.textContent = 'Where the verified work merges. Leave empty to publish it to a new branch of its own and open a pull request '
+        + pullRequestBaseText(card, project) + ', merging nothing.'
         + (merges.length ? ' A named branch must be one of ' + merges.join(', ') + (publisher ? ', the branches ' + workerMachine(publisher) + ' is granted to publish.' : ', the branches the publishing machines are granted.') : '');
     };
     syncBranchNote();
