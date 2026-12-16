@@ -81,9 +81,10 @@ and `ci_autofix`; its push only fast-forwards the idea branch, so no head it may
 and `pr_body`. `GET /api/v2/machines/queue` shows a merge step no machine may publish as
 `queued.publisher_unavailable`, naming the pinned publisher when the step or project has one, and a card's landing in
 its idea branch that waits (another landing of the idea is with a worker) as `queued.idea_landing`; `GET
-/api/v2/ask` gives that card's waiting reason as `idea_landing`. A failed finish publication reports the idea
-branch's open pull request in `data.idea_pull_request`. The receipts and the controller's reading of the pull request
-are in [ideas](ideas.md#worker-contract).
+/api/v2/ask` gives that card's waiting reason as `idea_landing`. A failed finish publication reports what GitHub
+shows of the idea branch in `data.idea_pull_request`: its open pull request (`pr_number`, `pr_url`, `state`) and,
+when the branch is at the tested head, that `head`, which the controller records as the idea's head (IDEAS-FIX-05).
+The receipts and the controller's reading of the pull request are in [ideas](ideas.md#worker-contract).
 
 ## Computer-use requests
 

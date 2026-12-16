@@ -463,8 +463,9 @@ pub fn card_summary(view: &dyn View, card: &Doc) -> Option<Value> {
 // --- a card that stopped --------------------------------------------------------------------------------------------
 
 /// Why a card of an idea will not go on without the owner: `trash` (in Trash), `cancelled` (its run was cancelled and
-/// it is not done) or `failed` (its run failed, is blocked or parked, with no step queued or running and no linked
-/// recovery run active). `None` while it is running, waiting, done or not started.
+/// it is not done) or `failed` (its run failed, is blocked or parked for the owner, with no step queued or running and
+/// no linked recovery run going). `None` while it is running, waiting (a parked run whose wait clears without the
+/// owner), done or not started.
 pub fn stopped(view: &dyn View, card: &Doc) -> Option<&'static str> {
     if truthy_at(card, "deleted_at") {
         return Some("trash");
@@ -486,14 +487,20 @@ pub fn stopped(view: &dyn View, card: &Doc) -> Option<&'static str> {
             {
                 return None;
             }
+            // IDEAS-FIX-05: a parked run (`WaitsStops`) whose wait clears without the owner (a timer, a poll, a
+            // capacity change) goes on by itself.
+            if status == "parked" && !waits_on_owner(view, run_id) {
+                return None;
+            }
             let card_id = text(card, "id").unwrap_or_default();
-            // A linked run that is parked with nothing queued or running holds nothing up either.
+            // A linked run that is parked for the owner with nothing queued or running holds nothing up either.
             let going = |other: &crate::entities::run::Run| {
                 other.status().map(|s| s.as_str()) != Some("parked")
                     || view
                         .steps_of_run(other.id())
                         .iter()
                         .any(|s| active(s.to_v1().get("status").and_then(Value::as_str)))
+                    || !waits_on_owner(view, other.id())
             };
             let linked = view.nonterminal_runs().iter().any(|other| {
                 let doc = other.to_v1();
@@ -506,6 +513,22 @@ pub fn stopped(view: &dyn View, card: &Doc) -> Option<&'static str> {
         }
         _ => None,
     }
+}
+
+/// IDEAS-FIX-05: whether a parked run waits for the owner: an open wait of it carries an owner stop or clears only by
+/// the owner (an approval), or none is open, so nothing reopens it. A wait that clears without the owner (a timer, a
+/// poll, a capacity change) does not.
+fn waits_on_owner(view: &dyn View, run_id: &str) -> bool {
+    let open: Vec<Value> = view
+        .query(crate::entities::wait::RUN_INDEX, &[IndexArg::from(run_id)])
+        .into_iter()
+        .map(|d| d.doc)
+        .filter(|w| w.get("status").and_then(Value::as_str) == Some("open"))
+        .collect();
+    open.is_empty()
+        || open.iter().any(|w| {
+            w.get("stop").is_some_and(|s| !s.is_null()) || w.get("clears_by").and_then(Value::as_str) == Some("owner")
+        })
 }
 
 /// An idea's write: the draft with the idea replaced and `updated_at` now on both.
@@ -919,6 +942,65 @@ mod tests {
             json!({"id": "job-2", "run_id": "run-2", "project": "demo", "stage": "implement", "status": "queued"}),
         );
         assert_eq!(stopped(&world.view, &world.card(&first)), None);
+    }
+
+    // IDEAS-FIX-05 (2a): a parked run, the card's own or a linked task's, stops its card only while it waits for the
+    // owner (an owner stop, an approval, or no open wait at all); one whose wait clears by a timer goes on by itself.
+    #[test]
+    fn a_run_parked_on_a_timer_does_not_stop_its_card() {
+        let mut world = World::new();
+        let first = world.commit()[0].clone();
+        let wait = |world: &mut World, id: &str, run: &str, extra: Value| {
+            let mut doc = json!({"id": id, "run_id": run, "status": "open", "kind": "timer", "clears_by": "timer",
+                "stop": null});
+            for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+                doc[k] = v;
+            }
+            world.put(crate::entities::wait::KIND, id, doc);
+        };
+        world.put(
+            crate::entities::run::KIND,
+            "run-1",
+            json!({"id": "run-1", "project": "demo", "status": "parked", "card_id": first, "cycle": 0}),
+        );
+        let mut card = world.card(&first);
+        card.insert("run_id".into(), json!("run-1"));
+        card.insert("lane".into(), json!("review"));
+        world.put(crate::entities::card::KIND, &first, Value::Object(card));
+        // No open wait: nothing reopens it.
+        assert_eq!(stopped(&world.view, &world.card(&first)), Some("failed"));
+        wait(&mut world, "wait-1", "run-1", json!({}));
+        assert_eq!(stopped(&world.view, &world.card(&first)), None);
+        wait(
+            &mut world,
+            "wait-1",
+            "run-1",
+            json!({"clears_by": "owner", "kind": "approval"}),
+        );
+        assert_eq!(stopped(&world.view, &world.card(&first)), Some("failed"));
+        wait(
+            &mut world,
+            "wait-1",
+            "run-1",
+            json!({"clears_by": "timer", "stop": {"class": "work_blocked"}}),
+        );
+        assert_eq!(stopped(&world.view, &world.card(&first)), Some("failed"));
+        // The card's run blocked; a linked task parked on a timer is going.
+        world.put(
+            crate::entities::run::KIND,
+            "run-1",
+            json!({"id": "run-1", "project": "demo", "status": "blocked", "card_id": first, "cycle": 0}),
+        );
+        world.put(
+            crate::entities::run::KIND,
+            "run-2",
+            json!({"id": "run-2", "project": "demo", "status": "parked", "card_id": "card-update", "cycle": 0,
+                "ci_recovery_root_run_id": "run-1"}),
+        );
+        wait(&mut world, "wait-2", "run-2", json!({}));
+        assert_eq!(stopped(&world.view, &world.card(&first)), None);
+        wait(&mut world, "wait-2", "run-2", json!({"status": "cleared"}));
+        assert_eq!(stopped(&world.view, &world.card(&first)), Some("failed"));
     }
 
     #[test]

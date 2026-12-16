@@ -51,6 +51,7 @@ test("Retry, Finish without it and Re-plan go only to the card the idea's stoppe
   assert.equal(stoppedIdeaCard({ ...idea, stopped: { card_id: "z", because: "trash" } }, tasks).title, "z");
   assert.equal(stoppedLabel("trash"), "In Trash");
   assert.equal(stoppedLabel("not_merged"), "PR not merged");
+  assert.equal(stoppedLabel("checks_failed"), "PR checks failing: fix them or turn auto-fix on, then retry", "IDEAS-FIX-05 (5): says what to do next");
   assert.equal(stoppedLabel("checks_pending"), "PR checks pending", "IDEAS-FIX-04 (5): required checks pending for a day");
   assert.equal(stoppedLabel("auto_merge_on"), "Stopped", "a reason of the removed GitHub auto-merge reads as stopped");
   assert.equal(stoppedLabel(""), "Stopped");

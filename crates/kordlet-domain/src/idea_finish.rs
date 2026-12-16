@@ -59,8 +59,9 @@ pub const CHECKS_PENDING_LIMIT_S: i64 = 24 * 60 * 60;
 /// The field of the idea's `pr` with when the controller first saw its checks pending (RFC 3339), dropped once they
 /// are not.
 pub const PENDING_SINCE_KEY: &str = "checks_pending_since";
-/// The failure data field in which a worker reports the idea branch's open pull request after a finish publication
-/// stopped: `{pr_number, pr_url, state, source_branch, target_branch, verified_via}`.
+/// The failure data field in which a worker reports what GitHub shows after a finish publication stopped:
+/// `{source_branch, target_branch, verified_via}`, with `head` (the tested head) when the idea branch is at it, and
+/// `{pr_number, pr_url, state}` of the idea branch's open pull request when it has one.
 pub const PULL_REQUEST_DATA_KEY: &str = "idea_pull_request";
 /// The longest pull request title.
 pub const PR_TITLE_MAX: usize = 200;
@@ -592,22 +593,48 @@ pub(crate) fn landed(
         let events = work.seam(|c| crate::ci_recovery::settle(c, &root));
         work.extend(events);
     }
+    stopped_card_done(work, &idea.draft_id);
     maybe_finish(seams, work, &idea.draft_id)
+}
+
+/// Whether a card is done (lane Done after a merge).
+fn card_done(view: &dyn View, card_id: &str) -> bool {
+    view.card(card_id).map(|c| c.to_v1()).is_some_and(|c| {
+        c.get("lane").and_then(Value::as_str) == Some("done")
+            && c.get("completion")
+                .and_then(|x| x.get("action"))
+                .and_then(Value::as_str)
+                == Some("merge")
+    })
 }
 
 /// Whether every card of the idea that is not dropped is done (lane Done after a merge).
 fn cards_done(view: &dyn View, idea: &Idea) -> bool {
     let cards = idea.cards();
-    let done = |id: &String| {
-        view.card(id).map(|c| c.to_v1()).is_some_and(|c| {
-            c.get("lane").and_then(Value::as_str) == Some("done")
-                && c.get("completion")
-                    .and_then(|x| x.get("action"))
-                    .and_then(Value::as_str)
-                    == Some("merge")
-        })
+    !cards.is_empty() && cards.iter().all(|id| card_done(view, id))
+}
+
+/// IDEAS-FIX-05: an idea that waits for the owner on one of its cards (not its finish card) goes on by itself once
+/// that card is done after all (a wait of its run, or of the linked task that brought it up to date, cleared, and it
+/// landed): the idea is `active` again, so its finish card can be made ([`maybe_finish`]).
+fn stopped_card_done(work: &mut Work<'_, '_>, draft_id: &str) {
+    let Some(found) = fresh(work, draft_id) else {
+        return;
     };
-    !cards.is_empty() && cards.iter().all(done)
+    let stopped = found
+        .doc
+        .get(crate::ideas::STOPPED_KEY)
+        .filter(|s| s.get("finish") != Some(&Value::Bool(true)));
+    let Some(card_id) = stopped.and_then(|s| s.get("card_id")).and_then(Value::as_str) else {
+        return;
+    };
+    if found.status() != "needs_owner" || !card_done(&work.view(), card_id) {
+        return;
+    }
+    let mut changes = Map::new();
+    changes.insert("status".to_string(), json!("active"));
+    changes.insert(crate::ideas::STOPPED_KEY.to_string(), Value::Null);
+    update(work, draft_id, changes);
 }
 
 /// Makes the idea's finish card once, when every card of the idea that is not dropped is done (lane Done after a
@@ -759,14 +786,15 @@ pub(crate) fn restart_finish(
 }
 
 /// The board tick's pass: every active idea of an enrolled project whose cards are all done gets its finish card,
-/// also when the last of them was dropped rather than landed.
+/// also when the last of them was dropped rather than landed; an idea that waits for the owner on a card that is done
+/// after all goes on by itself ([`stopped_card_done`]).
 pub(crate) fn finish_ready(seams: &dyn Seams, work: &mut Work<'_, '_>) {
     let view = work.view();
     let mut ready = Vec::new();
     for project in crate::config::effective_projects(&view, work.ctx.config).keys() {
         for doc in view.query("brainstorm_project", &[IndexArg::from(project.as_str())]) {
             let waiting = doc.doc.get(IDEA_KEY).is_some_and(|i| {
-                i.get("status").and_then(Value::as_str) == Some("active")
+                matches!(i.get("status").and_then(Value::as_str), Some("active" | "needs_owner"))
                     && i.get("head").and_then(Value::as_str).is_some()
             });
             if let (true, Some(id)) = (waiting, doc.doc.get("id").and_then(Value::as_str)) {
@@ -776,8 +804,20 @@ pub(crate) fn finish_ready(seams: &dyn Seams, work: &mut Work<'_, '_>) {
     }
     drop(view);
     for draft_id in ready {
+        stopped_card_done(work, &draft_id);
         let _ = maybe_finish(seams, work, &draft_id);
     }
+}
+
+/// IDEAS-FIX-05: the head a finish publication left the idea branch at, when the idea may record it as its head: the
+/// run's verified commit, as the worker reported it (`reported`), built on the head the idea recorded when the run
+/// started (the run's `base_commit`, which its tested head descends from) or already that head. So the recorded head
+/// only moves forward along the branch; `None` for anything else.
+fn pushed_head(idea: &Idea, run: &Doc, reported: Option<&str>) -> Option<String> {
+    let verified = text(run, "verified_commit").filter(|h| is_sha(h))?;
+    let recorded = idea.head()?;
+    let forward = recorded == verified || text(run, "base_commit") == Some(recorded);
+    (reported == Some(verified) && forward).then(|| verified.to_string())
 }
 
 /// The idea's pull request record after a receipt (a new publication of the branch): number, url, state and checks.
@@ -1039,7 +1079,10 @@ pub(crate) fn pull_request_result(
     let mut changes = Map::new();
     changes.insert("pr".to_string(), pr_record(idea, &proof, state, checks));
     changes.insert("status".to_string(), json!(if merged { "merged" } else { "pr_open" }));
-    changes.insert("head".to_string(), json!(head));
+    // The receipt's head is the tested head GitHub showed the pull request (so the idea branch) at.
+    if let Some(head) = pushed_head(idea, &fresh, Some(&head)) {
+        changes.insert("head".to_string(), json!(head));
+    }
     changes.insert(crate::ideas::STOPPED_KEY.to_string(), Value::Null);
     work.push(Some(put(idea, changes, work.now())));
     if merged || (!idea.auto_merge() && checks == "passed") {
@@ -1248,6 +1291,36 @@ pub(crate) fn reopened(seams: &dyn Seams, work: &mut Work<'_, '_>, draft_id: &st
     }
 }
 
+/// IDEAS-FIX-05: the owner dropped a card from the idea (Finish without it, or Re-plan), after the change was written:
+/// the linked tasks that were bringing it up to date stop with it and their open waits close, since the idea no longer
+/// takes what they would land. The card's own run stays as it stopped.
+pub(crate) fn dropped(seams: &dyn Seams, work: &mut Work<'_, '_>, card_id: &str) {
+    let linked = {
+        let view = work.view();
+        let root = view
+            .card(card_id)
+            .and_then(|c| c.to_v1().get("run_id").and_then(Value::as_str).map(str::to_string));
+        root.map(|root| {
+            lineage_ids(&view, &root)
+                .into_iter()
+                .filter(|id| *id != root && view.run(id).is_some_and(|r| !r.is_terminal()))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+    };
+    for run_id in linked {
+        let cleared = crate::wait::clear_run(&work.view(), &run_id, "owner");
+        work.extend(cleared);
+        block(
+            seams,
+            work,
+            &run_id,
+            "Its card was dropped from the idea, so this update no longer lands",
+            None,
+        );
+    }
+}
+
 /// The owner's Retry on an idea stopped at its finish card: a run that waits on its open pull request is queued
 /// again (its follow-ups counted from zero); otherwise the finish card starts again from the idea's head.
 pub(crate) fn retry_finish(seams: &dyn Seams, work: &mut Work<'_, '_>, draft_id: &str) -> Result<(), Rejection> {
@@ -1314,8 +1387,9 @@ fn needs_owner(work: &mut Work<'_, '_>, idea: &Idea, because: &str) {
 /// merges the newer target in, tests and reviews it before it publishes. A finish run is never updated by applying
 /// its change onto the new target, as an ordinary card's is: its change is the target merged into the idea branch.
 /// After [`RESTART_LIMIT`] restarts the run stops and the idea needs the owner. What the worker showed of the idea's
-/// pull request is recorded first ([`noted_pull_request`]). A finish run of an idea that is no longer live publishes
-/// nothing more: it stops.
+/// pull request and branch is recorded first ([`noted_pull_request`]), so the idea's head is the tested head the run
+/// pushed and the owner's Retry starts from it. A finish run of an idea that is no longer live publishes nothing more:
+/// it stops.
 pub(crate) fn destination_moved(
     seams: &dyn Seams,
     work: &mut Work<'_, '_>,
@@ -1339,6 +1413,25 @@ pub(crate) fn destination_moved(
             .unwrap_or_default()
     });
     work.extend(noted);
+    let Some(found) = fresh(work, &found.draft_id) else {
+        return Ok(false);
+    };
+    // A receipt that does not name the head it left the idea branch at (an earlier worker's): the worker reads the
+    // target only after the idea branch is at the tested head (its fast-forward and GitHub's read-back come first), so
+    // a moved target means the branch moved to the run's verified commit.
+    let reported = work.view().step(step_id).is_some_and(|s| {
+        let job = s.to_v1();
+        let shown = job.pointer("/result/data").and_then(|d| d.get(PULL_REQUEST_DATA_KEY));
+        shown.and_then(|p| p.get("head")).is_some_and(|h| !h.is_null())
+    });
+    if !reported
+        && let Some(head) = pushed_head(&found, &run, text(&run, "verified_commit"))
+        && found.head() != Some(head.as_str())
+    {
+        let mut changes = Map::new();
+        changes.insert("head".to_string(), json!(head));
+        update(work, &found.draft_id, changes);
+    }
     let Some(found) = fresh(work, &found.draft_id) else {
         return Ok(false);
     };
@@ -1395,9 +1488,8 @@ pub(crate) fn checks_failed(
     };
     let step = work.view().step(step_id).map(|s| s.to_v1()).unwrap_or(Value::Null);
     let failure = step.pointer("/result/data/ci_failure").cloned().unwrap_or(Value::Null);
-    let head = text(&run, "verified_commit")
-        .filter(|h| failure.get("head").and_then(Value::as_str) == Some(*h))
-        .map(str::to_string);
+    // The failing pull request is open from the tested head, so the idea branch is at it.
+    let head = pushed_head(&found, &run, failure.get("head").and_then(Value::as_str));
     let mut pr = found.pr();
     if let Some(number) = failure.get("pr_number").and_then(Value::as_u64) {
         pr["number"] = json!(number);
@@ -1504,7 +1596,20 @@ fn reported_pr(project: &Value, idea: &Idea, data: &Value) -> Option<Value> {
     (pr != idea.pr()).then_some(pr)
 }
 
-/// The events that record [`reported_pr`] for a failed merge step of a finish lineage; none when there is nothing new.
+/// IDEAS-FIX-05: the head a worker showed the idea branch at after a finish publication stopped (`head` of
+/// [`PULL_REQUEST_DATA_KEY`]: the tested head, which the publication pushed, or found there, before it stopped), when
+/// the idea may record it ([`pushed_head`]).
+fn reported_head(idea: &Idea, run: &Doc, data: &Value) -> Option<String> {
+    let shown = data.get(PULL_REQUEST_DATA_KEY)?;
+    let at = |key: &str| shown.get(key).and_then(Value::as_str);
+    let ok = at("verified_via") == Some("github_api")
+        && at("source_branch") == Some(idea.branch())
+        && at("target_branch") == Some(idea.target());
+    ok.then(|| pushed_head(idea, run, at("head"))).flatten()
+}
+
+/// The events that record [`reported_pr`] and [`reported_head`] for a failed merge step of a finish lineage; none when
+/// there is nothing new.
 pub fn noted_pull_request(ctx: &Ctx<'_>, draft_id: &str, step: &crate::entities::step::Step) -> Vec<NewEvent> {
     let Some(found) = idea(ctx.view, draft_id) else {
         return Vec::new();
@@ -1516,11 +1621,21 @@ pub fn noted_pull_request(ctx: &Ctx<'_>, draft_id: &str, step: &crate::entities:
         .cloned()
         .unwrap_or(Value::Null);
     let project = crate::pipeline::project_or_empty(ctx.view, ctx.config, &found.project);
-    let Some(pr) = reported_pr(&project, &found, &data) else {
-        return Vec::new();
-    };
+    let run = ctx
+        .view
+        .run(step.run_id())
+        .map(|r| doc_of(r.to_v1()))
+        .unwrap_or_default();
     let mut changes = Map::new();
-    changes.insert("pr".to_string(), pr);
+    if let Some(pr) = reported_pr(&project, &found, &data) {
+        changes.insert("pr".to_string(), pr);
+    }
+    if let Some(head) = reported_head(&found, &run, &data).filter(|h| found.head() != Some(h.as_str())) {
+        changes.insert("head".to_string(), json!(head));
+    }
+    if changes.is_empty() {
+        return Vec::new();
+    }
     vec![put(&found, changes, ctx.now)]
 }
 
@@ -3388,5 +3503,427 @@ mod tests {
         assert_eq!((&idea["status"], &idea["stopped"]), (&json!("pr_open"), &Value::Null));
         assert!(idea["pr"].get(PENDING_SINCE_KEY).is_none());
         assert_eq!(step_doc(&w, &step_id)["status"], "queued", "Kordlet merges it");
+    }
+
+    // --- IDEAS-FIX-05 --------------------------------------------------------------------------------------------
+
+    /// The finish run's implement, test and review steps finish on a tested head `head` built on `base` (its own
+    /// change, the target merged in); its merge step is queued.
+    fn run_finish_at(w: &mut World, base: &str, head: &str) {
+        let git = json!({"base_commit": base, "head": head});
+        let job = w.claim().expect("the finish implement step");
+        assert_eq!(text(&job, "stage"), Some("implement"));
+        w.finish(&job, true, "Merged main in", json!({"git": git}));
+        let test = w.claim().expect("the finish test step");
+        let id = format!("art-{}", &head[..8]);
+        let bundle = json!({"id": id, "base_commit": base, "head": head, "sha256": "f".repeat(64)});
+        w.patch(
+            crate::ci_recovery::ARTIFACT_KIND,
+            &id,
+            json!({"id": id, "run_id": test["run_id"], "project": "demo", "job_id": test["id"],
+                "kind": "git_bundle", "suffix": ".bundle", "sha256": "f".repeat(64), "size": 40}),
+        );
+        w.finish(
+            &test,
+            true,
+            "Finished",
+            json!({"commands": [{"argv": ["python3", "-m", "unittest"], "returncode": 0}],
+                "git": {"base_commit": base, "head": head, "bundle": bundle}}),
+        );
+        let review = w.claim().expect("the finish review step");
+        w.finish(
+            &review,
+            true,
+            &json!({"approved": true, "summary": "Good", "pr_title": "Add login", "pr_body": "Done."}).to_string(),
+            json!({"git": git}),
+        );
+        w.advance(60);
+        // GitHub's branch list as the controller reads it now (the move to Done checks the target exists).
+        w.observe_branches(&["main", BRANCH]);
+        w.tick();
+    }
+
+    /// The worker's failed finish publication through the real completion, tested at `base`..`head`: `error` with
+    /// `data` (beside the enrolled command and the tested source).
+    fn real_fail_at(w: &mut World, job: &Value, error: &str, base: &str, head: &str, data: Value) -> Decision {
+        let mut reported = json!({"commands": [{"argv": ["/trusted/merge-helper"], "returncode": 1}],
+            "git": {"base_commit": base, "head": head}});
+        for (k, v) in data.as_object().cloned().unwrap_or_default() {
+            reported[k] = v;
+        }
+        let body = json!({"job_id": job["id"], "lease_token": job["lease_token"], "result": {"ok": false,
+            "summary": "Merge command 1 failed.", "error": error, "data": reported}});
+        let body = body.as_object().cloned().expect("body");
+        w.run(|_, ctx| crate::complete::complete(ctx, "worker", &body))
+            .expect("the failure is taken")
+    }
+
+    /// What a worker shows after a finish publication stopped: the idea branch at `head`, and the open pull request.
+    fn shown_at(head: Option<&str>) -> Value {
+        let mut shown = json!({"pr_number": 7, "pr_url": "https://github.com/owner/repo/pull/7", "state": "open",
+            "source_branch": BRANCH, "target_branch": "main", "verified_via": "github_api"});
+        if let Some(head) = head {
+            shown["head"] = json!(head);
+        }
+        shown
+    }
+
+    /// One card of the idea landed through the real claim and completion; the finish card is made.
+    fn landed_idea(w: &mut World) -> String {
+        enroll_publisher(w);
+        set_idea(w, json!({"pr_auto_merge": true}));
+        let card = reviewed_only(w, "Login form");
+        w.mv(&card, "done").unwrap();
+        let job = real_claim(w).expect("the landing");
+        real_complete(w, &job, landed_receipt()["merge"].clone()).expect("landed");
+        idea_doc(w)["finish_card_id"]
+            .as_str()
+            .expect("the finish card")
+            .to_string()
+    }
+
+    // IDEAS-FIX-05 (1): the target keeps moving while the idea finishes with auto-merge on. Each finish run pushes its
+    // tested head to the idea branch before it reads the target, so every moved target leaves the branch at that head:
+    // through the real claim and completion the idea records it each time (named by the worker, or from the run's
+    // verified commit for a worker that does not name it), and after the last restart the owner's Retry starts the
+    // finish card from the last pushed head, which a fast-forward can publish. A publication blocked after its push
+    // records its head too.
+    #[test]
+    fn retry_after_the_last_restart_starts_from_the_last_pushed_head() {
+        let mut w = idea_world();
+        let finish_id = landed_idea(&mut w);
+        let mut base = TESTED.to_string();
+        for n in 1..=(RESTART_LIMIT + 1) {
+            let head = n.to_string().repeat(40);
+            assert_eq!(
+                w.run_doc(text(&w.card(&finish_id), "run_id").unwrap())["base_commit"],
+                json!(base)
+            );
+            run_finish_at(&mut w, &base, &head);
+            let job = real_claim(&mut w).expect("the finish merge step");
+            assert_eq!(job["publish_mode"], "idea_pull_request");
+            let destination = json!({"target_branch": "main", "target_head": "c".repeat(40),
+                "observed_at": crate::lease::v1_time(w.now), "verified_via": "github_api"});
+            // Odd attempts come from a worker that names the head it left; even ones from one that does not.
+            let shown = shown_at((n % 2 == 1).then_some(head.as_str()));
+            real_fail_at(
+                &mut w,
+                &job,
+                "destination_changed",
+                &base,
+                &head,
+                json!({"destination": destination, PULL_REQUEST_DATA_KEY: shown}),
+            );
+            let idea = idea_doc(&w);
+            assert_eq!(idea["head"], json!(head), "attempt {n}");
+            assert_eq!(idea["pr"]["number"], json!(7));
+            base = head;
+        }
+        let idea = idea_doc(&w);
+        assert_eq!(
+            (&idea["status"], &idea["restarts"], &idea["stopped"]["finish"]),
+            (&json!("needs_owner"), &json!(RESTART_LIMIT), &json!(true))
+        );
+        let stopped_run = text(&w.card(&finish_id), "run_id").unwrap().to_string();
+        owner(&mut w, json!({"action": "retry"})).unwrap();
+        let card = w.card(&finish_id);
+        let run_id = text(&card, "run_id").unwrap().to_string();
+        assert_ne!(run_id, stopped_run, "the finish card starts again");
+        let last = (RESTART_LIMIT + 1).to_string().repeat(40);
+        assert_eq!(
+            (&card["base_commit"], &w.run_doc(&run_id)["base_commit"]),
+            (&json!(last), &json!(last)),
+            "Retry starts from the last pushed head"
+        );
+        // That run's publication is blocked after its push (the pull request was closed meanwhile, say): the idea
+        // records the head the worker shows the branch at.
+        let next = "9".repeat(40);
+        run_finish_at(&mut w, &last, &next);
+        let job = real_claim(&mut w).expect("the finish merge step");
+        real_fail_at(
+            &mut w,
+            &job,
+            "command_failed",
+            &last,
+            &next,
+            json!({PULL_REQUEST_DATA_KEY: shown_at(Some(&next))}),
+        );
+        assert_eq!(idea_doc(&w)["head"], json!(next));
+    }
+
+    // IDEAS-FIX-05 (1b): the idea records a head only as the run's verified commit, built on the head it recorded,
+    // so it only moves forward along the branch.
+    #[test]
+    fn the_idea_head_only_moves_forward_to_the_runs_verified_commit() {
+        let found = Idea {
+            draft_id: "draft-1".into(),
+            project: "demo".into(),
+            doc: doc_of(json!({"branch": BRANCH, "target_branch": "main", "head": "1".repeat(40)})),
+        };
+        let run = |base: &str, verified: &str| doc_of(json!({"base_commit": base, "verified_commit": verified}));
+        let (one, two) = ("1".repeat(40), "2".repeat(40));
+        assert_eq!(pushed_head(&found, &run(&one, &two), Some(&two)), Some(two.clone()));
+        assert_eq!(
+            pushed_head(&found, &run(&two, &one), Some(&one)),
+            Some(one.clone()),
+            "already there"
+        );
+        assert_eq!(
+            pushed_head(&found, &run(&one, &two), Some(&one)),
+            None,
+            "not the verified commit"
+        );
+        assert_eq!(pushed_head(&found, &run(&one, &two), None), None);
+        assert_eq!(
+            pushed_head(&found, &run(&"3".repeat(40), &two), Some(&two)),
+            None,
+            "not built on the recorded head"
+        );
+        let mut empty = found.clone();
+        empty.doc.insert("head".into(), Value::Null);
+        assert_eq!(pushed_head(&empty, &run(&one, &two), Some(&two)), None);
+    }
+
+    /// A card whose landing in the idea branch conflicted, brought up to date by a linked task whose implement step a
+    /// worker holds: the card, the linked task's run and that step.
+    fn conflicting_card(w: &mut World) -> (String, String, Doc) {
+        enroll_publisher(w);
+        let first = reviewed_only(w, "Login form");
+        let second = reviewed_only(w, "Login API");
+        w.mv(&first, "done").unwrap();
+        let job = real_claim(w).expect("the first landing");
+        real_complete(w, &job, landed_receipt()["merge"].clone()).expect("landed");
+        w.mv(&second, "done").unwrap();
+        let root = text(&w.card(&second), "run_id").unwrap().to_string();
+        let job = real_claim(w).expect("the second landing");
+        let destination = json!({"target_branch": BRANCH, "target_head": "c".repeat(40),
+            "observed_at": crate::lease::v1_time(w.now), "verified_via": "github_api"});
+        real_fail_at(
+            w,
+            &job,
+            "destination_changed",
+            TESTED,
+            TESTED,
+            json!({"destination": destination}),
+        );
+        let state = w
+            .view
+            .setting(&crate::ci_recovery::state_key(&root))
+            .expect("a lineage");
+        let child = state["active_run_id"].as_str().expect("a linked task").to_string();
+        let implement = w.claim().expect("the update's implement step");
+        assert_eq!(text(&implement, "run_id"), Some(child.as_str()));
+        (second, child, implement)
+    }
+
+    /// The linked task's implement step fails and its run parks for `cause` (`WaitsStops`): the wait it opened.
+    fn park(w: &mut World, child: &str, implement: &Doc, cause: BlockCause) -> String {
+        w.finish(implement, false, "The step stopped", json!({}));
+        w.run(|_, ctx| {
+            let run = ctx.view.run(child).expect("run");
+            let events = crate::pipeline::finish_run(ctx, &run, RunStatus::Blocked, "The step stopped", Some(cause));
+            Ok(Decision::events(events))
+        })
+        .unwrap();
+        assert_eq!(w.run_doc(child)["status"], "parked");
+        let waits = w.view.query(crate::entities::wait::RUN_INDEX, &[IndexArg::from(child)]);
+        waits.first().expect("an open wait").id.clone()
+    }
+
+    /// The linked task, reopened, brings the change up to date, is tested and reviewed, and lands for its card.
+    fn land_update(w: &mut World, child: &str) {
+        let moved = "c".repeat(40);
+        let head = "e".repeat(40);
+        let git = json!({"base_commit": moved, "head": head});
+        let job = w.claim().expect("the update's implement step again");
+        assert_eq!(text(&job, "run_id"), Some(child));
+        w.finish(&job, true, "Integrated", json!({"git": git}));
+        let test = w.claim().expect("the update's test step");
+        let bundle = json!({"id": "art-u", "base_commit": moved, "head": head, "sha256": "f".repeat(64)});
+        w.patch(
+            crate::ci_recovery::ARTIFACT_KIND,
+            "art-u",
+            json!({"id": "art-u", "run_id": child, "project": "demo", "job_id": test["id"], "kind": "git_bundle",
+                "suffix": ".bundle", "sha256": "f".repeat(64), "size": 40}),
+        );
+        w.finish(
+            &test,
+            true,
+            "Finished",
+            json!({"commands": [{"argv": ["python3", "-m", "unittest"], "returncode": 0}],
+                "git": {"base_commit": moved, "head": head, "bundle": bundle}}),
+        );
+        let review = w.claim().expect("the update's review step");
+        w.finish(
+            &review,
+            true,
+            "{\"approved\":true,\"summary\":\"Reviewed\"}",
+            json!({"git": git}),
+        );
+        w.advance(60);
+        w.tick();
+        let landing = real_claim(w).expect("the update's landing");
+        let receipt = json!({"merged": true, "method": "direct_push", "target_branch": BRANCH, "head": head,
+            "merge_commit": head, "tree": "d".repeat(40), "merged_tree": "d".repeat(40), "verified_via": "github_api"});
+        real_complete_at(w, &landing, receipt, &moved, &head).expect("landed");
+        assert_eq!(w.run_doc(child)["status"], "completed");
+    }
+
+    // IDEAS-FIX-05 (2a): the linked task that brings a conflicting landing up to date parks on a timer (its lease
+    // expired): that wait clears by itself, so its card has not stopped and the idea does not wait for the owner. Once
+    // the timer clears the wait the task runs again, lands, and the idea finishes.
+    #[test]
+    fn a_linked_task_parked_on_a_timer_does_not_stop_its_card() {
+        let mut w = idea_world();
+        w.flags.set(kordlet_types::Flag::WaitsStops, true);
+        let (second, child, implement) = conflicting_card(&mut w);
+        let wait_id = park(&mut w, &child, &implement, BlockCause::LeaseExpired);
+        w.tick();
+        let idea = idea_doc(&w);
+        assert_eq!((&idea["status"], &idea["stopped"]), (&json!("active"), &Value::Null));
+        assert_eq!(crate::ideas::stopped(&w.view, &w.card(&second)), None);
+        w.advance(301);
+        assert_eq!(crate::wait::due(&w.view, w.now), vec![(wait_id.clone(), false)]);
+        w.run(|_, ctx| {
+            crate::wait::handle(
+                ctx,
+                crate::wait::Cmd::Clear {
+                    wait_id,
+                    by: "timer".into(),
+                },
+            )
+        })
+        .unwrap();
+        land_update(&mut w, &child);
+        assert_eq!(w.card(&second)["lane"], "done");
+        let idea = idea_doc(&w);
+        assert_eq!(idea["status"], "finishing");
+        assert!(idea["finish_card_id"].is_string());
+    }
+
+    // IDEAS-FIX-05 (2b): a linked task parked behind an owner stop stops its card, so the idea waits for the owner; the
+    // owner answers the stop itself (not the idea's Retry), the task lands, and the idea goes on by itself to its
+    // finish card instead of waiting for a Retry the controller would refuse ("running or done").
+    #[test]
+    fn an_idea_waiting_on_a_card_that_lands_after_all_goes_on() {
+        let mut w = idea_world();
+        w.flags.set(kordlet_types::Flag::WaitsStops, true);
+        let (second, child, implement) = conflicting_card(&mut w);
+        let wait_id = park(&mut w, &child, &implement, BlockCause::WorkBlocked);
+        w.tick();
+        let idea = idea_doc(&w);
+        assert_eq!(
+            (&idea["status"], &idea["stopped"]["card_id"]),
+            (&json!("needs_owner"), &json!(second))
+        );
+        w.run(|_, ctx| {
+            crate::wait::handle(
+                ctx,
+                crate::wait::Cmd::Act {
+                    wait_id,
+                    action: "retry".into(),
+                    by: "owner".into(),
+                },
+            )
+        })
+        .unwrap();
+        land_update(&mut w, &child);
+        let idea = idea_doc(&w);
+        assert_eq!((&idea["status"], &idea["stopped"]), (&json!("finishing"), &Value::Null));
+        assert!(idea["finish_card_id"].is_string(), "the finish card is made");
+        // The board tick does the same for an idea that waits on a card that is done.
+        set_idea(
+            &mut w,
+            json!({"status": "needs_owner", "stopped": {"card_id": second, "title": "Login API", "because": "failed"}}),
+        );
+        w.tick();
+        assert_eq!(idea_doc(&w)["status"], "finishing");
+    }
+
+    // IDEAS-FIX-05 (4): a card dropped from its idea stops its linked tasks with it (their stop leaves the owner's
+    // inbox), and a card the idea no longer takes gets no linked task when its landing finds the branch moved.
+    #[test]
+    fn a_dropped_card_stops_its_linked_task_and_gets_no_new_one() {
+        let mut w = idea_world();
+        w.flags.set(kordlet_types::Flag::WaitsStops, true);
+        let (second, child, implement) = conflicting_card(&mut w);
+        park(&mut w, &child, &implement, BlockCause::WorkBlocked);
+        w.tick();
+        assert_eq!(idea_doc(&w)["status"], "needs_owner");
+        owner(&mut w, json!({"action": "finish_without", "card_id": second})).unwrap();
+        assert_eq!(w.run_doc(&child)["status"], "blocked");
+        let open = w
+            .view
+            .query(crate::entities::wait::RUN_INDEX, &[IndexArg::from(child.as_str())])
+            .into_iter()
+            .filter(|d| d.doc["status"] == "open")
+            .count();
+        assert_eq!(open, 0, "the linked task's stop is closed");
+        assert!(real_claim(&mut w).is_none(), "nothing of it runs");
+
+        // A card dropped while its landing is with a worker: the moved branch makes no linked task.
+        let mut w = idea_world();
+        enroll_publisher(&mut w);
+        let first = reviewed_only(&mut w, "Login form");
+        let second = reviewed_only(&mut w, "Login API");
+        w.mv(&first, "done").unwrap();
+        let job = real_claim(&mut w).expect("the first landing");
+        real_complete(&mut w, &job, landed_receipt()["merge"].clone()).expect("landed");
+        w.mv(&second, "done").unwrap();
+        let root = text(&w.card(&second), "run_id").unwrap().to_string();
+        let job = real_claim(&mut w).expect("the second landing");
+        let step_id = job["id"].as_str().unwrap().to_string();
+        let moved = json!({"ok": false, "summary": "Destination changed", "error": "destination_changed",
+            "data": {"destination": {"target_branch": BRANCH, "target_head": "c".repeat(40),
+                "observed_at": crate::lease::v1_time(w.now), "verified_via": "github_api"}}});
+        w.patch(
+            crate::entities::step::KIND,
+            &step_id,
+            json!({"status": "failed", "result": moved}),
+        );
+        set_idea(&mut w, json!({"dropped_card_ids": [second]}));
+        w.run(|_, ctx| {
+            let run = ctx.view.run(&root).expect("run");
+            let step = ctx.view.step(&step_id).expect("step");
+            let events = crate::destination::handle_moved(ctx, &run, &step, None, false)?;
+            Ok(Decision::events(events))
+        })
+        .unwrap();
+        let state = w.view.setting(&crate::ci_recovery::state_key(&root));
+        assert!(
+            state.as_ref().is_none_or(|s| s["active_run_id"].is_null()),
+            "no linked task: {state:?}"
+        );
+        let run = w.run_doc(&root);
+        assert_eq!(run["status"], "blocked");
+        assert!(
+            run["summary"].as_str().unwrap_or_default().contains("dropped"),
+            "{run:?}"
+        );
+    }
+
+    // IDEAS-FIX-05 (3): a finish merge step an earlier controller queued with `idea_lease` is handed out without it,
+    // and the stored step no longer carries it.
+    #[test]
+    fn a_claimed_finish_step_never_carries_an_idea_lease() {
+        let mut w = idea_world();
+        enroll_publisher(&mut w);
+        let (_, run_id) = finish_merge_queued(&mut w, true);
+        let step = w
+            .steps(&run_id)
+            .into_iter()
+            .find(|s| s["stage"] == "merge")
+            .expect("the merge step");
+        let step_id = text(&step, "id").unwrap().to_string();
+        w.patch(
+            crate::entities::step::KIND,
+            &step_id,
+            json!({"idea_lease": "b".repeat(40)}),
+        );
+        assert!(step_doc(&w, &step_id).get("idea_lease").is_some());
+        let job = real_claim(&mut w).expect("the finish merge step");
+        assert_eq!(job["id"], json!(step_id));
+        assert!(job.get("idea_lease").is_none(), "{job}");
+        assert!(step_doc(&w, &step_id).get("idea_lease").is_none());
     }
 }

@@ -112,7 +112,7 @@ export function stoppedNote(stopped: { finish: boolean } | null, oneCard: boolea
 export function stoppedLabel(because: string): string {
   return ({
     failed: "Failed", cancelled: "Cancelled", trash: "In Trash",
-    checks_failed: "PR checks failing", not_merged: "PR not merged", checks_pending: "PR checks pending",
+    checks_failed: "PR checks failing: fix them or turn auto-fix on, then retry", not_merged: "PR not merged", checks_pending: "PR checks pending",
   } as Record<string, string>)[because] ?? "Stopped";
 }
 

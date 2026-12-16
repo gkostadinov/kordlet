@@ -3886,6 +3886,8 @@ pub fn idea_with(
     let mut undropped = false;
     // More cards are about to land in the idea (a stopped card retried, a re-plan).
     let mut more_cards = false;
+    // The card the owner dropped from the idea (finish without it, a re-plan): its linked tasks stop with it.
+    let mut dropped_card: Option<String> = None;
     if !settings.is_empty() {
         for (key, flag) in &settings {
             idea.insert((*key).into(), json!(flag));
@@ -4019,6 +4021,7 @@ pub fn idea_with(
                 }
                 "finish_without" => {
                     drop_card(&mut idea, &card_id);
+                    dropped_card = Some(card_id.clone());
                     let dependents = ideas::counted_cards(&idea);
                     let dropped = on_top(ctx, &events, |c| {
                         let mut work = crate::board::card::Work::new(c);
@@ -4031,6 +4034,7 @@ pub fn idea_with(
                 }
                 _ => {
                     drop_card(&mut idea, &card_id);
+                    dropped_card = Some(card_id.clone());
                     idea.insert("replanning".into(), json!(true));
                 }
             }
@@ -4052,10 +4056,19 @@ pub fn idea_with(
     // IDEAS-01: the idea's finish follows what changed, on top of the idea as written.
     let auto_merge_after = idea.get("pr_auto_merge").and_then(Value::as_bool).unwrap_or(false);
     let abandon = action.as_deref() == Some("abandon");
-    if abandon || finish_retry || undropped || more_cards || auto_merge_after != auto_merge_before {
+    if abandon
+        || finish_retry
+        || undropped
+        || more_cards
+        || dropped_card.is_some()
+        || auto_merge_after != auto_merge_before
+    {
         let followed = on_top(ctx, &decision.events, |c| -> Result<Decision, Rejection> {
             let seams = crate::board::completion::Live;
             let mut work = crate::board::card::Work::new(c);
+            if let Some(card_id) = &dropped_card {
+                crate::idea_finish::dropped(&seams, &mut work, card_id);
+            }
             if abandon {
                 crate::idea_finish::abandoned(&seams, &mut work, draft_id)?;
             } else {

@@ -766,6 +766,9 @@ fn grant(
     {
         job.insert(crate::idea_finish::IDEA_HEAD_KEY.into(), head);
     }
+    // IDEAS-FIX-05: an earlier controller put the head an idea's finish push could replace on the job (`idea_lease`);
+    // a step it queued is handed out without it, so no worker can replace the idea branch.
+    job.remove("idea_lease");
     let machine = valid.machine.as_deref().unwrap_or_default().to_string();
     job.insert("status".into(), Value::from("running"));
     job.insert("worker_id".into(), Value::from(worker_id));

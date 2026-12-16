@@ -631,7 +631,7 @@ export function ideaStoppedText(stopped) {
   if (!stopped) return '';
   const why = {
     failed: 'failed', cancelled: 'was cancelled', trash: 'was moved to Trash',
-    checks_failed: 'has a pull request whose checks fail and are not repaired automatically',
+    checks_failed: 'has a pull request whose required checks fail, and Kordlet does not fix them automatically (the idea\'s auto-fix is off or its restarts ran out): fix the checks on the idea branch or turn the idea\'s auto-fix on before you retry',
     not_merged: 'has a pull request whose checks passed, but Kordlet could not merge it',
     checks_pending: 'has a pull request whose required checks have been pending for a day',
   }[stopped.because] || 'stopped';

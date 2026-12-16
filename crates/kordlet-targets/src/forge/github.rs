@@ -1676,6 +1676,19 @@ impl GitHubReader {
         Ok(json!({"merged": true, "target_branch": target, "head": tested, "merge_commit": merge}))
     }
 
+    /// IDEAS-FIX-05: whether `branch` of this repository is exactly at `tested` now (a missing branch is not).
+    pub fn branch_at(&self, branch: &str, tested: &str) -> Result<bool, ReadError> {
+        let branch = branch_name(branch).ok_or_else(|| unavailable("Invalid branch"))?;
+        if !is_revision(tested) {
+            return Err(unavailable("Invalid tested commit"));
+        }
+        let row = match self.read(&format!("/branches/{}", quote(branch, ""))) {
+            Err(ReadError::NotFound) => return Ok(false),
+            other => other?,
+        };
+        Ok(text_at(&row, &["name"]) == Some(branch) && text_at(&row, &["commit", "sha"]) == Some(tested))
+    }
+
     /// IDEAS-01: what GitHub shows of the idea branch's pull request `number` into `target` of this repository, at any
     /// head: `{state ("open", "merged", "closed"), pr_number, pr_url, pr_head, source_branch, target_branch}`.
     pub fn idea_pull_request_state(&self, number: u64, target: &str, source: &str) -> Result<Value, ReadError> {
@@ -2579,6 +2592,27 @@ mod tests {
         assert!(error.0.contains("missing"), "{}", error.0);
         assert!(!gone.bare_has(IDEA));
         assert!(!opened(&gone), "{:?}", gone.mutations());
+    }
+
+    // IDEAS-FIX-05: the worker's own read tells whether the idea branch is exactly at the tested head (what a stopped
+    // finish publication reports as the head it left), and never for another head or a missing branch.
+    #[test]
+    fn the_reader_tells_whether_the_idea_branch_is_at_the_tested_head() {
+        let rig = rig(|_, _, _| {});
+        let reader = rig.reader();
+        assert!(!reader.branch_at(IDEA, &rig.head).expect("read"), "no idea branch yet");
+        vcs(
+            &rig.checkout(),
+            &["push", "-q", "origin", &format!("{}:refs/heads/{IDEA}", rig.base)],
+        );
+        assert!(
+            !reader.branch_at(IDEA, &rig.head).expect("read"),
+            "below the tested head"
+        );
+        publish_finish(&rig, &finish_env("0")).expect("publishes");
+        assert!(reader.branch_at(IDEA, &rig.head).expect("read"));
+        assert!(reader.branch_at(IDEA, "not-a-commit").is_err());
+        assert!(reader.branch_at("..", &rig.head).is_err());
     }
 
     // IDEAS-MERGE-01: Kordlet merges an idea's pull request itself and never has GitHub do it: no finish publication

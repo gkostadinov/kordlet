@@ -1,0 +1,6 @@
+# The idea records the head its finish push left so a Retry can publish, a timer-parked card does not stop its idea, a dropped card's linked tasks stop, and no claimed step carries an idea lease.
+package = "IDEAS-FIX-05"
+
+[added]
+kordlet-domain = 7
+kordlet-targets = 1

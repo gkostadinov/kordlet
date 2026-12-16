@@ -365,6 +365,11 @@ fn moved_in(
     if reason.is_none() {
         reason = run_block_reason(&work.view(), work.config(), &run, work.now())?;
     }
+    // IDEAS-FIX-05: a card its idea no longer takes (dropped from it, or the idea finishing, merged or closed) gets no
+    // linked task: it could never land.
+    if reason.is_none() {
+        reason = crate::idea_finish::landing_refusal(&work.view(), &root_card);
+    }
     if work.setting("paused").is_some_and(|p| truthy(&p)) && reason.is_none() {
         reason = Some("Controller is paused; the change will be brought up to date after admissions resume".into());
     }

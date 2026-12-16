@@ -820,40 +820,51 @@ fn blocked_result(
     out
 }
 
-/// IDEAS-01: a finish publication that stopped reports the idea branch's open pull request into the destination as
-/// GitHub shows it to the worker's own read credential (`data.idea_pull_request`), so the controller records the pull
-/// request it may have opened before it stopped and follows it.
+/// IDEAS-01: a finish publication that stopped reports what GitHub shows to the worker's own read credential
+/// (`data.idea_pull_request`): the idea branch's open pull request into the destination, so the controller records the
+/// pull request it may have opened before it stopped and follows it, and (IDEAS-FIX-05) `head`, the tested head, when
+/// the idea branch is at it (the publication pushed it, or found it there, before it stopped), so the controller
+/// records the head the branch moved to.
 fn idea_pull_request(plan: &Plan, job: &Value, reader: &GitHubReader, repo: &str, out: &mut JobResult) {
     if !plan.idea.as_ref().is_some_and(|i| i.mode == PUBLISH_IDEA_PULL_REQUEST) {
         return;
     }
     let source = plan.source_branch(job);
+    let mut shown = json!({"source_branch": source, "target_branch": plan.target, "verified_via": "github_api"});
+    let at_head = reader.branch_at(&source, &plan.head).unwrap_or(false);
+    if at_head {
+        shown["head"] = json!(plan.head);
+    }
+    let pull_request = open_idea_pull_request(plan, &source, reader, repo);
+    if let Some((number, url)) = &pull_request {
+        shown["pr_number"] = json!(number);
+        shown["pr_url"] = url.clone();
+        shown["state"] = json!("open");
+    }
+    if !at_head && pull_request.is_none() {
+        return;
+    }
+    if let Some(Value::Object(data)) = out.extra.get_mut("data") {
+        data.insert("idea_pull_request".into(), shown);
+    }
+}
+
+/// The idea branch's one open pull request into the destination, as GitHub shows it: its number and address.
+fn open_idea_pull_request(plan: &Plan, source: &str, reader: &GitHubReader, repo: &str) -> Option<(u64, Value)> {
     let owner = repo.split('/').next().unwrap_or_default();
     let query = format!(
         "state=open&head={}&base={}",
         quote(&format!("{owner}:{source}"), ""),
         quote(&plan.target, "")
     );
-    let Ok(rows) = reader.read(&format!("/pulls?{query}")) else {
-        return;
-    };
+    let rows = reader.read(&format!("/pulls?{query}")).ok()?;
     let [row] = rows.as_array().map(Vec::as_slice).unwrap_or_default() else {
-        return;
+        return None;
     };
     let number = row.get("number").and_then(Value::as_u64).unwrap_or(0);
-    let Ok(shown) = reader.idea_pull_request_state(number, &plan.target, &source) else {
-        return;
-    };
-    if shown.get("state").and_then(Value::as_str) != Some("open") {
-        return;
-    }
-    if let Some(Value::Object(data)) = out.extra.get_mut("data") {
-        data.insert(
-            "idea_pull_request".into(),
-            json!({"pr_number": number, "pr_url": shown.get("pr_url"), "state": "open", "source_branch": source,
-                   "target_branch": plan.target, "verified_via": "github_api"}),
-        );
-    }
+    let shown = reader.idea_pull_request_state(number, &plan.target, source).ok()?;
+    (shown.get("state").and_then(Value::as_str) == Some("open"))
+        .then(|| (number, shown.get("pr_url").cloned().unwrap_or(Value::Null)))
 }
 
 /// PR-BRANCH-OCCUPIED-01: the failure code of a publication whose source branch already holds other work.
@@ -1679,6 +1690,7 @@ mod tests {
         let mut auto = finish_spec;
         auto["pr_auto_merge"] = json!(true);
         auto["project_config"]["merge_branches"] = json!(["main", "release"]);
+        let auto_spec = auto.clone();
         let moved = execute(&host, &Job::from_claim(auto).expect("a claimed job"), &|_, _| {});
         assert!(!moved.ok);
         assert_eq!(moved.extra["error"], "destination_changed", "{}", moved.summary);
@@ -1694,9 +1706,30 @@ mod tests {
             (&json!(1), &json!("open"), &json!("github_api"))
         );
         assert!(shown.get("auto_merge").is_none());
+        // IDEAS-FIX-05: it also names the head it left the idea branch at, read back from GitHub: the tested head.
+        assert_eq!(
+            (&shown["head"], &shown["source_branch"], &shown["target_branch"]),
+            (&json!(head), &json!(IDEA), &json!("main"))
+        );
         assert!(
             !forge.requests().iter().any(|r| r.path.contains("graphql")),
             "GitHub's auto-merge is never asked for"
         );
+        // A finish publication that pushed nothing (the idea branch holds another card's commit) names no head.
+        let other = move_idea("e.txt", "five");
+        // A new attempt has its own evidence: the moved-target receipt of the one above is not in it.
+        std::fs::remove_file(host.evidence.join(MOVED_RECEIPT)).expect("the receipt of the attempt above");
+        let mut refused = auto_spec.clone();
+        refused["pr_auto_merge"] = json!(false);
+        let stopped = execute(&host, &Job::from_claim(refused).expect("a claimed job"), &|_, _| {});
+        assert!(
+            !stopped.ok && stopped.summary.contains("never replaced"),
+            "{}",
+            stopped.summary
+        );
+        let shown = &stopped.extra["data"]["idea_pull_request"];
+        assert_eq!(shown["pr_number"], json!(1), "{shown}");
+        assert!(shown.get("head").is_none(), "{shown}");
+        assert_ne!(other, head);
     }
 }

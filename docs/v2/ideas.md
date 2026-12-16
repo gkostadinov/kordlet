@@ -218,7 +218,10 @@ head the worker saw, applies the card's tested change, and is tested and reviewe
 `idea_id`, so it lands for the card through the idea's path (`idea_branch`, naming the recorded `idea_head`), never
 the per-card one. When it lands, the card is completed through it at once (its run `completed` with
 `completion.via_run_id`, the card in Done), the idea's head moves to what it landed, and the finish card is made when
-it was the last card. A dropped card's linked task stops with it. A card that names a live idea's branch without
+it was the last card. When the owner drops the card (Finish without it, or Re-plan), its linked tasks that have not
+ended are blocked and their open waits closed, so nothing of them runs or lands. A landing whose destination moved
+gets no linked task when its card is dropped or its idea is `finishing`, `pr_open`, `merged` or `closed`: its run
+stops with that reason, as the landing itself would be refused. A card that names a live idea's branch without
 belonging to that idea (its `idea_id` names another idea, or none) gets no exemption: it needs its own merge
 permission, and the idea branch is no enrolled merge branch.
 
@@ -244,12 +247,17 @@ there is one, so nothing merges the idea's pull request before the changes of th
 reviewed with the rest; the finish card starts again once they have landed. While a worker holds the finish merge
 step, these actions are refused and the owner is asked to try again when it ends.
 
-The owner answers with `POST /api/v1/brainstorms/<id>/idea` and `{"action": "retry" | "finish_without" | "replan"}`.
-A failed card counts as stopped only when no step of its run is queued or running and no linked task of it (a
-destination update) is going: one parked with nothing queued or running does not count. On Re-plan the card is dropped, the brainstorm gets a message that lists what landed, what is open and what
-was dropped, and a new round plans the rest; adding that plan appends its cards to the same idea and branch. The same
-route sets the idea's `pr_auto_merge` and `ci_autofix`, and `{"action": "abandon"}` closes the idea (its cards are not
-cancelled, but its branch is no longer accepted anywhere). Owner only.
+The owner answers with `POST /api/v1/brainstorms/<id>/idea` and `{"action": "retry" | "finish_without" | "replan"}`. A
+failed card counts as stopped only when no step of its run is queued or running and no linked task of it (a
+destination update) is going. A parked run (its own or a linked task's) whose open wait clears without the owner (a
+timer, a poll, a capacity change) is going; one parked for the owner (an owner stop, an approval, or no open wait)
+with nothing queued or running is not. When the card the idea waits on (`stopped.card_id`) lands or is done after all
+(the owner answered its own stop, say), the idea goes back to `active` at once (and at the next board tick for any
+other way to Done), and its finish card is made when it was the last card. On Re-plan the card is dropped, the
+brainstorm gets a message that lists what landed, what is open and what was dropped, and a new round plans the rest;
+adding that plan appends its cards to the same idea and branch. The same route sets the idea's `pr_auto_merge` and
+`ci_autofix`, and `{"action": "abandon"}` closes the idea (its cards are not cancelled, but its branch is no longer
+accepted anywhere). Owner only.
 
 ## Finishing
 
@@ -291,25 +299,31 @@ owner's commit of the plan authorizes the idea's one pull request, and whether i
   checks have passed. The idea's `pr` holds `{"number", "url", "state", "checks"}` (and `checks_pending_since` while
   its checks are pending, see below); other fields stored by an earlier
   version (`pr.auto_merge`, a `notice`) are ignored.
-- **Failing checks.** When the worker reports the pull request's required checks failing (`ci_failed`, with the
-  failed checks and bounded excerpts of their logs), the idea records the pull request (`pr.checks` `failed`) and the
-  head the publication pushed. With `ci_autofix` on, the finish card starts again from that head (`restarts`, the same
-  4 as below): its task also asks to make the failed checks pass with a real, minimal fix, and lists the checks and
-  their excerpts as untrusted evidence. Its run merges the target in, fixes the checks, is tested and reviewed, and
-  publishes by fast-forward again. With `ci_autofix` off, or after the last restart, the idea needs the owner
-  (`checks_failed`) and the run keeps waiting on the pull request; the owner's Retry queues its merge step again. No
-  linked task of a finish run is ever made (a CI repair, a destination update, a merge follow-up or an answer's task
-  is refused for it); one an earlier version made stops with the finish run.
+- **Failing checks.** When the worker reports the pull request's required checks failing (`ci_failed`, with the failed
+  checks and bounded excerpts of their logs), the idea records the pull request (`pr.checks` `failed`) and the head
+  the publication pushed (the failure's `head`, taken only as below). With `ci_autofix` on, the finish card starts
+  again from that head (`restarts`, the same 4 as below): its task also asks to make the failed checks pass with a
+  real, minimal fix, and lists the checks and their excerpts as untrusted evidence. Its run merges the target in,
+  fixes the checks, is tested and reviewed, and publishes by fast-forward again. With `ci_autofix` off, or after the
+  last restart, the idea needs the owner (`checks_failed`) and the run keeps waiting on the pull request; the owner's
+  Retry queues its merge step again. No linked task of a finish run is ever made (a CI repair, a destination update, a
+  merge follow-up or an answer's task is refused for it); one an earlier version made stops with the finish run.
 - **Target moved.** A finish run whose target moved before its pull request merged (`destination_changed`) is not
   updated by applying its change onto the new target, as an ordinary card's is: its change is the target merged into
   the idea branch. The finish card starts again from its tested head instead (`restarts`), so the next run merges the
   newer target in, tests and reviews it. After 4 restarts it stops and the idea needs the owner. The worker reads the
   target before it waits and again before it merges, so a target that moved past the tested head is reported as
-  `destination_changed` and nothing merges.
-- **What the worker saw.** A finish publication that stops (any failure, the moved target included) reports the idea
-  branch's open pull request as GitHub shows it to the worker (`data.idea_pull_request`: `{pr_number, pr_url, state,
-  source_branch, target_branch, verified_via}`). The controller records it as a live idea's `pr`, so it follows the
-  pull request.
+  `destination_changed` and nothing merges. The finish push comes before the target is read, so the idea branch is at
+  the tested head by then: the idea records that head each time (as the worker names it, see below; from a worker
+  that names none, the run's verified commit), so the owner's Retry after the last restart starts from it and its
+  publication can fast-forward.
+- **What the worker saw.** A finish publication that stops (any failure, the moved target included) reports what
+  GitHub shows the worker (`data.idea_pull_request`: `{source_branch, target_branch, verified_via}` with `head` when
+  the idea branch is at the tested head, and `{pr_number, pr_url, state}` when the branch has one open pull request;
+  left out when it has neither). The controller records the pull request as a live idea's `pr`, so it follows it, and
+  the head as the idea's `head`. The idea's head only moves forward: a reported head (here, on failing checks or on a
+  pull request result) is taken only when it is the run's verified commit and the run started from the recorded head
+  (or the head is already recorded); anything else is ignored.
 - **Never outside its idea.** A finish card (`origin.source` `idea_finish`) publishes only into its live idea: once
   the idea is `closed` or `merged` its merge step stops with that reason, and its result never takes the per-card
   path. A finish publication of a closed idea that stops (its target moved, say) restarts nothing: the run stops.
@@ -431,7 +445,7 @@ The merge step's job carries `target_branch`, `publication_branch` and `publish_
 | `publish_mode` | Job also carries | Worker does | Result |
 |---|---|---|---|
 | `idea_branch` (a card of an idea; `target_branch` is the idea branch) | `idea_head` (the recorded head when a worker claims it, or `null`) | Reads the idea branch; stops with nothing pushed unless it is the idea's (absent while `idea_head` is `null`, else at or descending from `idea_head`). Absent: creates it at the tested head (push with a lease that the branch does not exist). At the run's base, or an ancestor of the tested head: fast-forward push. Moved: `merge --no-ff` onto its head; clean → push the merge commit with a lease on that head; conflict → `destination_changed`. | `direct_push` receipt (plus `"created": true` when it created the branch), or the `idea_merge` receipt above, or the usual `destination_changed` receipt. |
-| `idea_pull_request` (the finish card; `target_branch` is the idea's target, `publication_branch` the idea branch) | `pull_request {title, body}`, `pr_auto_merge`, `ci_autofix` | Fast-forwards the idea branch to the tested head (lease on its observed head), or pushes nothing when it is there; any other branch head, or no branch, stops the step with nothing pushed. Opens the pull request into the target, or updates the title and body of the open one. Waits for the checks up to the step's wait. `pr_auto_merge`: checks the target first, and once the checks passed merges the pull request itself (squash, with the title and body) with the normal merge path's checks; GitHub's own auto-merge is never turned on. | Merged: the usual merge receipt with `pr_number`, `pr_url` and `source_branch`. Not merged: `{"method": "idea_pull_request", "pull_request_opened": true, "merged": false, "checks": "passed" | "pending", "pr_number", "pr_url", "head", "target_branch", "source_branch"}`. Failing checks: the usual `ci_failed` result with `source_branch` = the idea branch. Any other failure: `data.idea_pull_request` with the open pull request as GitHub shows it. |
+| `idea_pull_request` (the finish card; `target_branch` is the idea's target, `publication_branch` the idea branch) | `pull_request {title, body}`, `pr_auto_merge`, `ci_autofix` | Fast-forwards the idea branch to the tested head (lease on its observed head), or pushes nothing when it is there; any other branch head, or no branch, stops the step with nothing pushed. Opens the pull request into the target, or updates the title and body of the open one. Waits for the checks up to the step's wait. `pr_auto_merge`: checks the target first, and once the checks passed merges the pull request itself (squash, with the title and body) with the normal merge path's checks; GitHub's own auto-merge is never turned on. | Merged: the usual merge receipt with `pr_number`, `pr_url` and `source_branch`. Not merged: `{"method": "idea_pull_request", "pull_request_opened": true, "merged": false, "checks": "passed" | "pending", "pr_number", "pr_url", "head", "target_branch", "source_branch"}`. Failing checks: the usual `ci_failed` result with `source_branch` = the idea branch. Any other failure: `data.idea_pull_request` with what GitHub shows (`head` when the idea branch is at the tested head, the open pull request). |
 
 Details of the worker's side:
 
@@ -449,7 +463,8 @@ Details of the worker's side:
   the merge commit's parents are read back before the receipt.
 - **The finish push** never replaces the idea branch: the worker pushes nothing when the branch is at the tested head,
   fast-forwards it when the tested head descends from its head (a lease on that head), and stops the step without a
-  push for any other head or a missing branch. An `idea_lease` an earlier controller put on the job is not read.
+  push for any other head or a missing branch. An `idea_lease` an earlier controller put on the job is removed from
+  the step when a worker claims it, so it is neither handed out nor read.
 - **Pull request.** With `pr_auto_merge` the worker merges (squash, `PUT pulls/<n>/merge` with the tested head) once
   the checks passed, within the step's wait, only with the target unmoved, strictly protected when enrolled, and the
   pull request `clean`; a target that moved past the tested head is reported as `destination_changed` although the
