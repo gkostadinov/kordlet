@@ -1,0 +1,6 @@
+# Failing idea pull request checks restart the finish card from the idea branch, the finish push only fast-forwards, a conflicting landing lands through its linked task, and the owner sees why an idea waits.
+package = "IDEAS-FIX-04"
+
+[added]
+kordlet-domain = 7
+kordlet-targets = 1

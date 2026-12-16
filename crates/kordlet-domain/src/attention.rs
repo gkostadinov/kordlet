@@ -1353,10 +1353,23 @@ pub fn for_idea(public: &Value) -> Option<Value> {
     }
     let stopped = idea.get("stopped").filter(|s| s.is_object())?;
     let title = clip(text(stopped, "title"), 120);
-    let why = match text(stopped, "because") {
-        "trash" => "was moved to Trash",
-        "cancelled" => "was cancelled",
-        _ => "stopped and has no automatic recovery left",
+    // Why it stopped, and for the idea's pull request what the owner can do about it before choosing.
+    let (why, look) = match text(stopped, "because") {
+        "trash" => ("was moved to Trash", ""),
+        "cancelled" => ("was cancelled", ""),
+        "checks_failed" => (
+            "has a pull request whose required checks fail, and Kordlet does not fix them automatically (the idea's auto-fix is off or its restarts ran out)",
+            " Fix the checks on the idea branch or turn the idea's auto-fix on before you retry.",
+        ),
+        "not_merged" => (
+            "has a pull request whose checks passed, but Kordlet could not merge it",
+            " Look at the pull request on GitHub (a merge check may not hold, such as branch protection or a moved target) before you retry.",
+        ),
+        "checks_pending" => (
+            "has a pull request whose required checks have been pending for a day",
+            " Check on GitHub why they do not finish; the idea goes on by itself once they do.",
+        ),
+        _ => ("stopped and has no automatic recovery left", ""),
     };
     // The idea of one card made on its own has no plan to re-plan, and without its card it closes.
     let one_card = text(object_value(public, "origin"), "source") == crate::brainstorm::ORIGIN_CARD;
@@ -1384,13 +1397,13 @@ pub fn for_idea(public: &Value) -> Option<Value> {
         let (actions, explanation) = if one_card {
             (
                 vec![retry, abandon],
-                format!("“{title}” {why}. Retry it or abandon the idea; the idea waits until you choose."),
+                format!("“{title}” {why}.{look} Retry it or abandon the idea; the idea waits until you choose."),
             )
         } else {
             (
                 vec![retry, replan(), abandon],
                 format!(
-                    "“{title}” {why}. Retry it, re-plan the rest or abandon the idea; the idea waits until you choose."
+                    "“{title}” {why}.{look} Retry it, re-plan the rest or abandon the idea; the idea waits until you choose."
                 ),
             )
         };
@@ -2439,5 +2452,32 @@ mod tests {
             None
         );
         assert_eq!(shown(Value::Null), None);
+    }
+
+    // IDEAS-FIX-04 (4): the attention item of an idea whose finish card waits on its pull request names the real
+    // reason and what to look at, as the hub and the phone do, not "no automatic recovery left".
+    #[test]
+    fn a_stopped_finish_card_names_why_its_pull_request_waits() {
+        let item = |because: &str| {
+            let public = json!({"id": "draft-1", "origin": {"source": "brainstorm"}, "idea": {"status": "needs_owner",
+                "stopped": {"card_id": "card-9", "title": "Finish: Add login", "because": because, "finish": true}}});
+            let item = for_idea(&public).expect("an attention item");
+            text(&item, "explanation").to_string()
+        };
+        for (because, why, look) in [
+            ("checks_failed", "required checks fail", "turn the idea's auto-fix on"),
+            (
+                "not_merged",
+                "Kordlet could not merge it",
+                "Look at the pull request on GitHub",
+            ),
+            ("checks_pending", "pending for a day", "goes on by itself once they do"),
+        ] {
+            let said = item(because);
+            assert!(said.contains(why) && said.contains(look), "{because}: {said}");
+            assert!(!said.contains("no automatic recovery left"), "{because}: {said}");
+            assert!(said.ends_with("Retry it, re-plan the rest or abandon the idea; the idea waits until you choose."));
+        }
+        assert!(item("failed").contains("stopped and has no automatic recovery left"));
     }
 }

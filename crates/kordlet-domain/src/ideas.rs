@@ -487,11 +487,20 @@ pub fn stopped(view: &dyn View, card: &Doc) -> Option<&'static str> {
                 return None;
             }
             let card_id = text(card, "id").unwrap_or_default();
+            // A linked run that is parked with nothing queued or running holds nothing up either.
+            let going = |other: &crate::entities::run::Run| {
+                other.status().map(|s| s.as_str()) != Some("parked")
+                    || view
+                        .steps_of_run(other.id())
+                        .iter()
+                        .any(|s| active(s.to_v1().get("status").and_then(Value::as_str)))
+            };
             let linked = view.nonterminal_runs().iter().any(|other| {
                 let doc = other.to_v1();
                 other.id() != run_id
                     && (doc.get("ci_recovery_root_run_id").and_then(Value::as_str) == Some(run_id)
                         || doc.get("card_id").and_then(Value::as_str) == Some(card_id))
+                    && going(other)
             });
             (!linked).then_some("failed")
         }
@@ -880,6 +889,36 @@ mod tests {
             world.act(json!({"action": "abandon"}), &ActionContext::owner()).err(),
             Some(Rejection::Conflict("This idea is already closed".into()))
         );
+    }
+
+    // IDEAS-FIX-04 (2): a card whose run stopped waits for the owner also while a linked task of it (bringing it up
+    // to date) is parked with nothing queued or running; one that is still going holds the card up.
+    #[test]
+    fn a_parked_linked_task_does_not_hide_a_stopped_card() {
+        let mut world = World::new();
+        let first = world.commit()[0].clone();
+        world.put(
+            crate::entities::run::KIND,
+            "run-1",
+            json!({"id": "run-1", "project": "demo", "status": "blocked", "card_id": first, "cycle": 0}),
+        );
+        world.put(
+            crate::entities::run::KIND,
+            "run-2",
+            json!({"id": "run-2", "project": "demo", "status": "parked", "card_id": "card-update", "cycle": 0,
+                "ci_recovery_root_run_id": "run-1"}),
+        );
+        let mut card = world.card(&first);
+        card.insert("run_id".into(), json!("run-1"));
+        card.insert("lane".into(), json!("review"));
+        world.put(crate::entities::card::KIND, &first, Value::Object(card));
+        assert_eq!(stopped(&world.view, &world.card(&first)), Some("failed"));
+        world.put(
+            crate::entities::step::KIND,
+            "job-2",
+            json!({"id": "job-2", "run_id": "run-2", "project": "demo", "stage": "implement", "status": "queued"}),
+        );
+        assert_eq!(stopped(&world.view, &world.card(&first)), None);
     }
 
     #[test]

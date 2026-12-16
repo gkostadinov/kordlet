@@ -11,7 +11,7 @@ export interface Idea {
   head?: string | null; card_ids: string[]; dropped_card_ids?: string[]; finish_card_id?: string | null;
   pr?: { number?: number; url?: string; state?: string; checks?: string | { state?: string; status?: string } } | null;
   /** The card the idea waits on while `needs_owner`; `because` is `failed`, `cancelled` or `trash`, and for the finish
-   * card (`finish: true`) also `checks_failed` or `not_merged`. */
+   * card (`finish: true`) also `checks_failed`, `not_merged` or `checks_pending`. */
   stopped?: { card_id: string; title?: string | null; because?: string; finish?: boolean; at?: string } | null;
   /** Set while a re-plan is open; the idea stays `needs_owner` until the new plan is added. */
   replanning?: boolean;

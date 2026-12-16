@@ -43,9 +43,9 @@ use kordlet_targets::forge::github::{
     Forge, Gh, GitHubForge, GitHubReader, MergeBlocked, ReadError, branch_name, quote,
 };
 use kordlet_targets::forge::merge::{
-    Evidence, IDEA_HEAD_ENV, IDEA_LEASE_ENV, MOVED_RECEIPT, MergeSpec, OCCUPIED_RECEIPT, PR_AUTO_MERGE_ENV,
-    PR_BODY_ENV, PR_TITLE_ENV, PUBLISH_MODE_ENV, PULL_REQUEST_ONLY, Publication, PublishOptions, RESULT_RECEIPT,
-    RUN_SOURCE_PREFIX, SOURCE_BRANCH_ENV, idea_branch_ok, source_branch_ok,
+    Evidence, IDEA_HEAD_ENV, MOVED_RECEIPT, MergeSpec, OCCUPIED_RECEIPT, PR_AUTO_MERGE_ENV, PR_BODY_ENV, PR_TITLE_ENV,
+    PUBLISH_MODE_ENV, PULL_REQUEST_ONLY, Publication, PublishOptions, RESULT_RECEIPT, RUN_SOURCE_PREFIX,
+    SOURCE_BRANCH_ENV, idea_branch_ok, source_branch_ok,
 };
 use kordlet_types::link::{IDEA_MERGE_METHOD, PUBLISH_IDEA_BRANCH, PUBLISH_IDEA_PULL_REQUEST};
 use serde_json::{Map, Value, json};
@@ -219,8 +219,6 @@ pub struct IdeaPlan {
     pub body: String,
     /// Merge the finish pull request once its checks passed.
     pub auto_merge: bool,
-    /// The idea branch head the finish push may replace.
-    pub lease: Option<String>,
     /// The idea branch head the controller recorded for a landing (`None` before the first card lands).
     pub recorded: Option<String>,
 }
@@ -415,14 +413,9 @@ pub fn enforce(job: &Value, local: &Value) -> Result<Plan, Refusal> {
     let idea = match idea_mode {
         None => None,
         Some(mode) => {
+            // The finish push only fast-forwards the idea branch: an `idea_lease` an earlier controller named is
+            // not read.
             let request = job.get("pull_request").unwrap_or(&Value::Null);
-            let lease = match job.get("idea_lease") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(sha)) if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) => {
-                    Some(sha.to_ascii_lowercase())
-                }
-                Some(_) => return Err(Refusal::integrity("Invalid idea branch lease", "reference_mismatch")),
-            };
             let sha = |v: &str| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit());
             // A landing names the idea branch head the controller recorded (`null` before the first card lands).
             let recorded = match (mode, job.get("idea_head")) {
@@ -441,7 +434,6 @@ pub fn enforce(job: &Value, local: &Value) -> Result<Plan, Refusal> {
                 title: text(request, "title").unwrap_or_default().to_string(),
                 body: text(request, "body").unwrap_or_default().to_string(),
                 auto_merge,
-                lease,
                 recorded,
             };
             if mode == PUBLISH_IDEA_PULL_REQUEST && (idea.title.trim().is_empty() || idea.body.trim().is_empty()) {
@@ -515,7 +507,6 @@ fn helper_env(job: &Value, local: &Value, plan: &Plan, evidence: &Path) -> BTree
             put(PR_TITLE_ENV, idea.title.clone());
             put(PR_BODY_ENV, idea.body.clone());
             put(PR_AUTO_MERGE_ENV, if idea.auto_merge { "1" } else { "0" }.to_string());
-            put(IDEA_LEASE_ENV, idea.lease.clone().unwrap_or_default());
         } else {
             put(IDEA_HEAD_ENV, idea.recorded.clone().unwrap_or_default());
         }
@@ -1457,7 +1448,7 @@ mod tests {
                 target,
                 json!({"publish_mode": "idea_pull_request", "publication_branch": "kordlet/add-login",
                        "pull_request": {"title": "Add login", "body": "Adds the login page."},
-                       "idea_lease": base, "ci_autofix": true, "pr_auto_merge": true}),
+                       "ci_autofix": true, "pr_auto_merge": true}),
             );
             job["project_config"]["idea_branches"] = json!({"kordlet/add-login": {}});
             job.as_object_mut()
@@ -1467,10 +1458,7 @@ mod tests {
         };
         let plan = enforce(&finish("main", json!({})), &local()).expect("the finish step");
         let idea = plan.idea.clone().expect("an idea plan");
-        assert_eq!(
-            (idea.mode, idea.auto_merge, idea.lease.as_deref()),
-            (PUBLISH_IDEA_PULL_REQUEST, true, Some(base.as_str()))
-        );
+        assert_eq!((idea.mode, idea.auto_merge), (PUBLISH_IDEA_PULL_REQUEST, true));
         let env = helper_env(&finish("main", json!({})), &local(), &plan, Path::new("/evidence"));
         for (key, value) in [
             (PUBLISH_MODE_ENV, PUBLISH_IDEA_PULL_REQUEST),
@@ -1478,7 +1466,6 @@ mod tests {
             (PR_TITLE_ENV, "Add login"),
             (PR_BODY_ENV, "Adds the login page."),
             (PR_AUTO_MERGE_ENV, "1"),
-            (IDEA_LEASE_ENV, base.as_str()),
             ("KORDLET_CI_AUTOFIX", "1"),
         ] {
             assert_eq!(env.get(key).map(String::as_str), Some(value), "{key}");
@@ -1508,7 +1495,14 @@ mod tests {
             )
             .contains("title")
         );
-        assert!(refused(&finish("main", json!({"idea_lease": "nope"})), &local()).contains("lease"));
+        // IDEAS-FIX-04 (1b): the finish push only fast-forwards, so an earlier controller's `idea_lease` is not read
+        // and no head the push may replace reaches the helper.
+        for old in [json!(base), json!("nope")] {
+            let job = finish("main", json!({"idea_lease": old}));
+            let plan = enforce(&job, &local()).expect("the lease is ignored");
+            let env = helper_env(&job, &local(), &plan, Path::new("/evidence"));
+            assert!(!env.contains_key("KORDLET_IDEA_LEASE"), "{env:?}");
+        }
     }
 
     // IDEAS-FIX-02 (1): a closed or merged idea's branch takes no publication: no landing, no finish publication.
@@ -1526,7 +1520,7 @@ mod tests {
                 "main",
                 json!({"publish_mode": "idea_pull_request", "publication_branch": "kordlet/add-login",
                        "pull_request": {"title": "Add login", "body": "Adds the login page."},
-                       "idea_lease": base, "pr_auto_merge": false}),
+                       "pr_auto_merge": false}),
             );
             job["project_config"]["idea_branches"] = entry(status);
             job.as_object_mut()

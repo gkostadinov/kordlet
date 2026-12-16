@@ -261,7 +261,7 @@ pub fn handle_moved_with(
 /// The board's seams for an idea's finish run, from the seams the destination handling was given: its step queue,
 /// plan checks and structured verdicts are the given ones; what they do not cover (starting and cancelling a run,
 /// finishing one, a plan's single step and the delegation reads) is the engine's.
-struct BoardSeams<'s>(&'s Seams);
+pub(crate) struct BoardSeams<'s>(pub(crate) &'s Seams);
 
 impl crate::board::completion::Seams for BoardSeams<'_> {
     fn submit(&self, ctx: &mut Ctx<'_>, body: Map<String, Value>, lane_context: Value) -> Result<Decision, Rejection> {
@@ -467,6 +467,10 @@ fn moved_in(
     }
     work.put(RUN, &child);
     let card_id = gs(&child, "card_id").unwrap_or_default().to_string();
+    // IDEAS-FIX-04 (2): the linked task of a card of a live idea (its landing in the idea branch conflicted) is of
+    // the same idea, so it lands for that card through the idea's path, never the per-card one.
+    let idea_id = crate::idea_finish::belongs_to_idea(&work.view(), &root_card)
+        .then(|| g(&root_card, crate::ideas::IDEA_ID_KEY).clone());
     if let Some(mut card) = work.card(&card_id) {
         let title = format!(
             "Update for {target}: {}",
@@ -477,6 +481,9 @@ fn moved_in(
             &mut card,
             json!({"title": title, "ci_autofix": g(&child, "ci_autofix"), "updated_at": now}),
         );
+        if let Some(idea_id) = idea_id {
+            update(&mut card, json!({crate::ideas::IDEA_ID_KEY: idea_id}));
+        }
         work.put(ci_recovery::CARD, &card);
     }
     let updates = py_int(g(&state, "updates")).unwrap_or(0) + 1;

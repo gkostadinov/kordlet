@@ -77,7 +77,7 @@ Most read routes are for the owner only.
 branch, with `idea_head`, the branch head the controller recorded when a worker claimed it, or `null`) or
 `idea_pull_request` (the finish card's one pull request, with `pull_request {title, body}`, `pr_auto_merge` (the
 worker merges the pull request itself once its required checks pass; GitHub's own auto-merge is never used),
-`ci_autofix` and `idea_lease`); the finish review step carries `review_output: "pull_request"` and answers `pr_title`
+and `ci_autofix`; its push only fast-forwards the idea branch, so no head it may replace is named); the finish review step carries `review_output: "pull_request"` and answers `pr_title`
 and `pr_body`. `GET /api/v2/machines/queue` shows a merge step no machine may publish as
 `queued.publisher_unavailable`, naming the pinned publisher when the step or project has one, and a card's landing in
 its idea branch that waits (another landing of the idea is with a worker) as `queued.idea_landing`; `GET

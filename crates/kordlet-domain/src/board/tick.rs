@@ -227,8 +227,10 @@ fn pass(seams: &dyn Seams, work: &mut Work<'_, '_>, card: &Doc, lane: &str) -> R
         let action = card.get("completion_action").and_then(Value::as_str).unwrap_or("merge");
         // IDEAS-01: a card of an idea always merges into its idea's branch; the idea's pull request is what waits.
         // So does the finish card of a live idea: the owner's commit of the plan authorizes its one pull request.
-        let idea = text(card, "target_branch").is_some_and(|b| crate::ideas::is_idea_branch(&project, b))
-            || crate::idea_finish::finish_of_card(&work.view(), &Value::Object(card.clone())).is_some();
+        // Only a card of that idea (IDEAS-FIX-04): another card that names the idea branch waits for its own merge.
+        let card_value = Value::Object(card.clone());
+        let idea = crate::idea_finish::belongs_to_idea(&work.view(), &card_value)
+            || crate::idea_finish::finish_of_card(&work.view(), &card_value).is_some();
         // A card published on its own merges without the owner only by its effective auto-merge (in an idea_branch
         // project the draft's `pr_auto_merge`, else the project's); otherwise the owner moves it to Done.
         let raw = board_card::raw_in(&work.view(), &id)?;

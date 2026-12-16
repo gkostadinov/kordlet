@@ -633,6 +633,7 @@ export function ideaStoppedText(stopped) {
     failed: 'failed', cancelled: 'was cancelled', trash: 'was moved to Trash',
     checks_failed: 'has a pull request whose checks fail and are not repaired automatically',
     not_merged: 'has a pull request whose checks passed, but Kordlet could not merge it',
+    checks_pending: 'has a pull request whose required checks have been pending for a day',
   }[stopped.because] || 'stopped';
   return '“' + stopped.title + '” ' + why + '.';
 }

@@ -803,7 +803,9 @@ pub(crate) fn validate_context(project: &Value, context: &Value) -> Result<(), R
     if !valid_branch(g(context, "branch")) {
         return Err(value_error("Invalid target branch"));
     }
-    if !branches.contains(g(context, "branch")) {
+    // IDEAS-FIX-04 (2): the branch of a live idea of the project is a source too, as `pipeline::select_source`
+    // allows: a linked task that brings a card of the idea up to date starts from it.
+    if !branches.contains(g(context, "branch")) && !crate::ideas::is_idea_branch_value(project, g(context, "branch")) {
         return Err(outside());
     }
     Ok(())
@@ -1102,6 +1104,19 @@ pub(crate) fn create_child(
     let project = work.project(&project_id)?;
     if let Some(blocked) = lifecycle_reason(&work.view(), parent) {
         return Err(value_error(blocked));
+    }
+    // IDEAS-FIX-04 (1): an idea's finish run takes no linked task (a CI repair, a destination update, a merge
+    // follow-up or an answer's task): it would start from the target and publish its own change over the idea
+    // branch. Its card starts again from the idea branch instead (`idea_finish::checks_failed`,
+    // `idea_finish::destination_moved`).
+    let card = gs(parent, "card_id")
+        .and_then(|id| work.view().card(id))
+        .map(|c| c.to_v1())
+        .unwrap_or(Value::Null);
+    if crate::idea_finish::belongs_to_finish(&work.view(), parent, &card) {
+        return Err(value_error(
+            "An idea's finish card takes no linked task; it starts again from the idea branch",
+        ));
     }
     let action = req.completion_action.as_str().unwrap_or_default().to_string();
     if !matches!(req.seed_mode, "snapshot" | "integration") || !matches!(action.as_str(), "verify" | "merge" | "deploy")
@@ -1742,6 +1757,14 @@ pub fn handle_failure_with(
     step: &Step,
     seams: &Seams,
 ) -> Result<Vec<NewEvent>, Rejection> {
+    // IDEAS-FIX-04 (1): the failing checks of an idea's pull request start its finish card again from the idea
+    // branch with the checks in its task; no CI repair (it would start from the target) ever runs for it.
+    if crate::idea_finish::finish_lineage(ctx.view, &run.to_v1()).is_some() {
+        let mut work = crate::board::card::Work::new(ctx);
+        let board = crate::destination::BoardSeams(seams);
+        crate::idea_finish::checks_failed(&board, &mut work, run.id(), step.id())?;
+        return Ok(work.finish().events);
+    }
     let mut work = Work::new(ctx);
     let run_id = run.id().to_string();
     let run_doc = work.run(&run_id).unwrap_or_else(|| run.to_v1());
@@ -2020,7 +2043,7 @@ fn verified_completion(
                 && g(&proof, "target_branch") == g(child, "target_branch")
                 && is_sha(g(&proof, "merge_commit"))
                 && is_sha(g(&proof, "tree"))
-                && merge_proof_verified(&project, &proof)
+                && (merge_proof_verified(&project, &proof) || idea_landing_proven(view, child, &proof, &source))
         };
     if !proven {
         return Err(value_error("CI replacement lacks its exact GitHub merge proof"));
@@ -2038,6 +2061,29 @@ fn verified_completion(
         return Err(value_error("CI publication has no successful trusted command receipt"));
     }
     Ok((source, proof))
+}
+
+/// IDEAS-FIX-04 (2): the linked task of a card of a live idea landed its tested head in the idea branch, as the idea
+/// takes a landing (`idea_finish::idea_branch_proof_ok`: also a merge commit onto a branch another card moved).
+fn idea_landing_proven(view: &dyn View, child: &Value, proof: &Value, source: &Value) -> bool {
+    let Some(head) = gs(source, "head") else {
+        return false;
+    };
+    crate::idea_finish::landing_idea(view, child)
+        .is_some_and(|idea| crate::idea_finish::idea_branch_proof_ok(&idea, proof, head))
+}
+
+/// IDEAS-FIX-04 (2): a lineage whose linked task just completed completes its original now, not at the next tick:
+/// a card of an idea that landed through its linked task is Done before the idea counts its cards.
+pub(crate) fn settle(ctx: &mut Ctx<'_>, root_id: &str) -> Vec<NewEvent> {
+    let mut work = Work::new(ctx);
+    let Some(root) = work.run(root_id) else {
+        return Vec::new();
+    };
+    if tick_root(&mut work, &SEAMS, &root).is_err() {
+        return Vec::new();
+    }
+    work.events
 }
 
 /// v1 `resolve_delegate` (`ci_recovery.py:523-537`): only server-recorded, same-lineage delegated source, never an

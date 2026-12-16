@@ -40,12 +40,12 @@ pub const OCCUPIED_RECEIPT: &str = "merge-branch-occupied.json";
 pub const PUBLISH_MODE_ENV: &str = "KORDLET_PUBLISH_MODE";
 /// Its one value.
 pub const PULL_REQUEST_ONLY: &str = "pull_request_only";
-/// IDEAS-01: the variables of an idea's finish publication: the pull request's title and description, whether the
-/// worker merges it once its checks passed (`1`), and the idea branch head its push may replace.
+/// IDEAS-01: the variables of an idea's finish publication: the pull request's title and description, and whether
+/// the worker merges it once its checks passed (`1`). Its push only fast-forwards the idea branch, so it names no
+/// head the push may replace.
 pub const PR_TITLE_ENV: &str = "KORDLET_PR_TITLE";
 pub const PR_BODY_ENV: &str = "KORDLET_PR_BODY";
 pub const PR_AUTO_MERGE_ENV: &str = "KORDLET_PR_AUTO_MERGE";
-pub const IDEA_LEASE_ENV: &str = "KORDLET_IDEA_LEASE";
 /// IDEAS-01: the idea branch head the controller recorded for a landing (empty before the first card lands): the
 /// branch must be absent while it is empty, and descend from it otherwise.
 pub const IDEA_HEAD_ENV: &str = "KORDLET_IDEA_HEAD";
@@ -131,14 +131,12 @@ pub enum IdeaPublication {
     /// `recorded` is the head the controller recorded for the idea: `None` lands only on an absent branch, a head
     /// only on a branch that descends from it, so a branch of another publication that took the name is never used.
     Branch { recorded: Option<String> },
-    /// Push the tested head to the idea branch (`source`), open or update its pull request into `target`, and, with
-    /// `auto_merge`, merge it (squash) once its checks passed and every merge check holds.
+    /// Fast-forward the idea branch (`source`) to the tested head (never replace it), open or update its pull request
+    /// into `target`, and, with `auto_merge`, merge it (squash) once its checks passed and every merge check holds.
     PullRequest {
         title: String,
         body: String,
         auto_merge: bool,
-        /// The idea branch head the push may replace when the tested head does not descend from it.
-        lease: Option<String>,
     },
 }
 
@@ -202,15 +200,13 @@ impl MergeSpec {
             IDEA_PULL_REQUEST => {
                 let title = one_line(&get(PR_TITLE_ENV), 200);
                 let body: String = get(PR_BODY_ENV).chars().take(16_000).collect();
-                let lease = Some(get(IDEA_LEASE_ENV)).filter(|l| !l.is_empty());
-                if title.is_empty() || body.trim().is_empty() || lease.as_deref().is_some_and(|l| !is_revision(l)) {
-                    return Err(blocked("An idea pull request needs its title, description and lease"));
+                if title.is_empty() || body.trim().is_empty() {
+                    return Err(blocked("An idea pull request needs its title and description"));
                 }
                 Some(IdeaPublication::PullRequest {
                     title,
                     body,
                     auto_merge: get(PR_AUTO_MERGE_ENV) == "1",
-                    lease,
                 })
             }
             _ => None,

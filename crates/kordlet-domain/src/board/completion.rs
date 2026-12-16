@@ -347,8 +347,9 @@ pub fn merge_reason(
         return Ok(Some("This project's isolation policy forbids merging".to_string()));
     }
     // IDEAS-01: a card of an idea merges into the idea's live branch by the owner's commit of the plan, whatever its
-    // own merge permission says (it never reaches the target branch: the idea's pull request does).
-    let idea = text(card, "target_branch").is_some_and(|b| crate::ideas::is_idea_branch(&project, b));
+    // own merge permission says (it never reaches the target branch: the idea's pull request does). Only a card of
+    // that idea: another card that names the branch needs its own permission (IDEAS-FIX-04).
+    let idea = crate::idea_finish::belongs_to_idea(view, &Value::Object(card.clone()));
     if !permission(card, "merge") && !idea {
         return Ok(Some("This card was not authorized for merging".to_string()));
     }

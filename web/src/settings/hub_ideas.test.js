@@ -155,6 +155,8 @@ test("Retry, Finish without it and Re-plan go only to the card the idea's stoppe
   assert.equal(ideaStoppedText({ title: "Finish", because: "auto_merge_on" }), "“Finish” stopped.");
   assert.match(ideaStoppedText({ title: "Finish", because: "not_merged" }), /Kordlet could not merge it/);
   assert.match(ideaStoppedText({ title: "Finish", because: "checks_failed" }), /checks fail/);
+  // IDEAS-FIX-04 (5): required checks that stayed pending for a day.
+  assert.equal(ideaStoppedText({ title: "Finish", because: "checks_pending" }), "“Finish” has a pull request whose required checks have been pending for a day.");
   // A re-plan that is open, an idea that is not waiting and a needs_owner idea without a record offer nothing.
   for (const other of [{ ...idea, replanning: true }, { ...idea, status: "active" }, { ...idea, status: "merged" }, { ...idea, stopped: null }, { ...idea, stopped: { card_id: "" } }, null]) {
     assert.ok(!ideaWaiting(other));

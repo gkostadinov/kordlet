@@ -1169,9 +1169,10 @@ impl GitHubForge {
         Ok(())
     }
 
-    /// IDEAS-01: the finish publication. The tested head goes to the idea branch (a fast-forward, or a lease on the
-    /// head the controller named), its pull request into the target is opened or updated with the reviewed title
-    /// and description, and the checks are awaited up to the step's wait. With `auto_merge` the worker merges it
+    /// IDEAS-01: the finish publication. The tested head goes to the idea branch only as a fast-forward (an idea
+    /// branch it does not descend from is never replaced), its pull request into the target is opened or updated with
+    /// the reviewed title and description, and the checks are awaited up to the step's wait. With `auto_merge` the
+    /// worker merges it
     /// (squash) once its checks passed, only as the normal merge does: the destination unmoved (the tested head
     /// contains it) and strictly protected when enrolled, GitHub showing the pull request mergeable and clean, and the
     /// merged tree the tested tree. Otherwise, and while a merge check does not hold yet, the open pull request is
@@ -1183,31 +1184,30 @@ impl GitHubForge {
             title,
             body,
             auto_merge,
-            lease,
         }) = &spec.idea
         else {
             return Err(blocked("Unknown publication mode"));
         };
+        // The idea branch only ever moves forward: at the tested head nothing is pushed, below it the tested head is
+        // fast-forwarded onto it (a lease on the head read), and anything else is refused with nothing pushed.
         let branch = format!("refs/heads/{}", spec.source);
         match self.branch_head(&spec.source)? {
             Some(current) if current == spec.head => {}
-            Some(current) => {
-                if !self.reaches(&current) && lease.as_deref() != Some(current.as_str()) {
-                    return Err(blocked(
-                        "The idea branch moved after it was tested; inspect before retrying",
-                    ));
-                }
-                self.gh.push(
-                    &spec.repo,
-                    &format!("{}:{branch}", spec.head),
-                    Some(&format!("{branch}:{current}")),
-                )?;
-            }
-            None => self.gh.push(
+            Some(current) if self.reaches(&current) => self.gh.push(
                 &spec.repo,
                 &format!("{}:{branch}", spec.head),
-                Some(&format!("{branch}:")),
+                Some(&format!("{branch}:{current}")),
             )?,
+            Some(_) => {
+                return Err(blocked(
+                    "The idea branch on GitHub is not an ancestor of the tested head, so it is never replaced; nothing was pushed",
+                ));
+            }
+            None => {
+                return Err(blocked(
+                    "The idea branch is missing on GitHub, so the tested head has nothing to fast-forward; nothing was pushed",
+                ));
+            }
         }
         if self.branch_head(&spec.source)?.as_deref() != Some(spec.head.as_str()) {
             return Err(blocked("GitHub has not confirmed the idea branch; inspect publication"));
@@ -2403,14 +2403,13 @@ mod tests {
         assert!(!gone.bare_has(IDEA));
     }
 
-    fn finish_env(auto: &'static str, lease: &str) -> Vec<(&'static str, String)> {
+    fn finish_env(auto: &'static str) -> Vec<(&'static str, String)> {
         vec![
             ("KORDLET_PUBLISH_MODE", "idea_pull_request".to_string()),
             ("KORDLET_SOURCE_BRANCH", IDEA.to_string()),
             ("KORDLET_PR_TITLE", "Add login".to_string()),
             ("KORDLET_PR_BODY", "Done.".to_string()),
             ("KORDLET_PR_AUTO_MERGE", auto.to_string()),
-            ("KORDLET_IDEA_LEASE", lease.to_string()),
         ]
     }
 
@@ -2444,20 +2443,19 @@ mod tests {
         let main = vcs(&at, &["rev-parse", "HEAD"]);
         vcs(&at, &["push", "-q", "origin", &format!("{main}:refs/heads/main")]);
         vcs(&at, &["checkout", "-q", "--detach", &moved.head]);
-        let error = publish_finish(&moved, &finish_env("1", &moved.base)).unwrap_err();
+        let error = publish_finish(&moved, &finish_env("1")).unwrap_err();
         assert!(error.0.contains("Destination changed"), "{}", error.0);
         assert_eq!(moved.receipt(MOVED_RECEIPT).unwrap()["target_head"], json!(main));
         assert!(!merged(&moved));
         // The enrolled strict protection is missing.
         let loose =
             setup(|model| model["branches"]["main"]["protection"]["enforce_admins"] = json!({"enabled": false}));
-        let error = publish_finish(&loose, &finish_env("1", &loose.base)).unwrap_err();
+        let error = publish_finish(&loose, &finish_env("1")).unwrap_err();
         assert!(error.0.contains("strict status checks"), "{}", error.0);
         assert!(!merged(&loose));
         // GitHub does not show the pull request clean: nothing merges, the open pull request is reported.
         let blocked = setup(|model| model["pull_defaults"] = json!({"mergeable": true, "mergeable_state": "blocked"}));
-        let Publication::Idea(open) = publish_finish(&blocked, &finish_env("1", &blocked.base)).expect("reports")
-        else {
+        let Publication::Idea(open) = publish_finish(&blocked, &finish_env("1")).expect("reports") else {
             panic!("expected an open pull request");
         };
         assert_eq!((&open["merged"], &open["checks"]), (&json!(false), &json!("passed")));
@@ -2465,8 +2463,7 @@ mod tests {
         assert!(!merged(&blocked));
         // All of it holds: the worker merges, and the merged tree is the tested tree.
         let clean = setup(|_| {});
-        let Publication::Merged(receipt) = publish_finish(&clean, &finish_env("1", &clean.base)).expect("merges")
-        else {
+        let Publication::Merged(receipt) = publish_finish(&clean, &finish_env("1")).expect("merges") else {
             panic!("expected a merge");
         };
         assert!(receipt.tree_equal());
@@ -2477,7 +2474,7 @@ mod tests {
     // without auto-merge it reports the open pull request with its checks, and it updates the open one on a retry.
     #[test]
     fn the_idea_pull_request_is_opened_updated_and_merged_by_the_worker() {
-        let finish = |auto: &'static str, title: &'static str, lease: String| {
+        let finish = |auto: &'static str, title: &'static str| {
             move |rig: &Rig| {
                 let env = [
                     ("KORDLET_PUBLISH_MODE", "idea_pull_request"),
@@ -2485,7 +2482,6 @@ mod tests {
                     ("KORDLET_PR_TITLE", title),
                     ("KORDLET_PR_BODY", "## Login form\nDone."),
                     ("KORDLET_PR_AUTO_MERGE", auto),
-                    ("KORDLET_IDEA_LEASE", lease.as_str()),
                 ];
                 rig.forge_with(&env, Arc::default()).publish(PublishOptions::default())
             }
@@ -2497,7 +2493,7 @@ mod tests {
             &open.checkout(),
             &["push", "-q", "origin", &format!("{}:refs/heads/{IDEA}", open.base)],
         );
-        let Publication::Idea(receipt) = finish("0", "Add login", open.base.clone())(&open).expect("opens") else {
+        let Publication::Idea(receipt) = finish("0", "Add login")(&open).expect("opens") else {
             panic!("expected an open pull request");
         };
         assert_eq!(
@@ -2511,7 +2507,7 @@ mod tests {
             (&pull["title"], &pull["body"]),
             (&json!("Add login"), &json!("## Login form\nDone."))
         );
-        finish("0", "Add the login page", open.base.clone())(&open).expect("updates");
+        finish("0", "Add the login page")(&open).expect("updates");
         assert_eq!(
             open.forge.state()["repos"][REPO]["pulls"][0]["title"],
             "Add the login page"
@@ -2524,7 +2520,7 @@ mod tests {
             &auto.checkout(),
             &["push", "-q", "origin", &format!("{}:refs/heads/{IDEA}", auto.base)],
         );
-        let Publication::Merged(merged) = finish("1", "Add login", auto.base.clone())(&auto).expect("merges") else {
+        let Publication::Merged(merged) = finish("1", "Add login")(&auto).expect("merges") else {
             panic!("expected a merge");
         };
         assert_eq!((merged.pr_number, merged.method.as_deref()), (Some(1), None));
@@ -2533,12 +2529,56 @@ mod tests {
             auto.mutations()
                 .contains(&"PUT /repos/acme/demo/pulls/1/merge".to_string())
         );
-        // An idea branch that moved to another head than the lease is never pushed over.
-        let moved = rig(|_, _, _| {});
-        let side = move_idea_branch(&moved, "c.txt", "three");
-        let error = finish("0", "Add login", moved.base.clone())(&moved).unwrap_err();
-        assert!(error.0.contains("moved"), "{}", error.0);
-        assert_eq!(moved.bare_branch(IDEA), side);
+    }
+
+    // IDEAS-FIX-04 (1b): the finish push only ever moves the idea branch forward. A branch at the tested head is left
+    // as it is and one below it is fast-forwarded; a branch the tested head does not descend from (another card's
+    // commit, or a head past the tested one) and a missing branch are refused with nothing pushed and no pull request
+    // opened, whatever head the controller once recorded.
+    #[test]
+    fn the_finish_push_never_replaces_the_idea_branch() {
+        let opened = |rig: &Rig| {
+            rig.mutations()
+                .iter()
+                .any(|m| m.starts_with("POST /repos/acme/demo/pulls"))
+        };
+        let at_head = rig(|_, _, _| {});
+        vcs(
+            &at_head.checkout(),
+            &["push", "-q", "origin", &format!("{}:refs/heads/{IDEA}", at_head.head)],
+        );
+        publish_finish(&at_head, &finish_env("0")).expect("publishes");
+        assert_eq!(at_head.bare_branch(IDEA), at_head.head);
+        // Another card's commit the tested head lacks: not an ancestor, so never pushed over.
+        let side = rig(|_, _, _| {});
+        let other = move_idea_branch(&side, "c.txt", "three");
+        let error = publish_finish(&side, &finish_env("1")).unwrap_err();
+        assert!(
+            error.0.contains("never replaced") && error.0.contains("nothing was pushed"),
+            "{}",
+            error.0
+        );
+        assert_eq!(side.bare_branch(IDEA), other);
+        assert!(!opened(&side), "{:?}", side.mutations());
+        // A branch already past the tested head.
+        let ahead = rig(|_, _, _| {});
+        let at = ahead.checkout();
+        std::fs::write(at.join("e.txt"), "five").expect("write");
+        vcs(&at, &["add", "-A"]);
+        vcs(&at, &["commit", "-q", "-m", "past the tested head"]);
+        let past = vcs(&at, &["rev-parse", "HEAD"]);
+        vcs(&at, &["push", "-q", "origin", &format!("{past}:refs/heads/{IDEA}")]);
+        vcs(&at, &["checkout", "-q", "--detach", &ahead.head]);
+        let error = publish_finish(&ahead, &finish_env("1")).unwrap_err();
+        assert!(error.0.contains("never replaced"), "{}", error.0);
+        assert_eq!(ahead.bare_branch(IDEA), past);
+        assert!(!opened(&ahead), "{:?}", ahead.mutations());
+        // No idea branch at all: nothing is created.
+        let gone = rig(|_, _, _| {});
+        let error = publish_finish(&gone, &finish_env("1")).unwrap_err();
+        assert!(error.0.contains("missing"), "{}", error.0);
+        assert!(!gone.bare_has(IDEA));
+        assert!(!opened(&gone), "{:?}", gone.mutations());
     }
 
     // IDEAS-MERGE-01: Kordlet merges an idea's pull request itself and never has GitHub do it: no finish publication
@@ -2556,7 +2596,7 @@ mod tests {
                 &rig.checkout(),
                 &["push", "-q", "origin", &format!("{}:refs/heads/{IDEA}", rig.base)],
             );
-            let env = finish_env(auto, &rig.base);
+            let env = finish_env(auto);
             let pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
             let options = PublishOptions {
                 wait: Duration::from_secs(20),

@@ -608,15 +608,8 @@ fn merge(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) -
             crate::idea_finish::pull_request_text(&verdict, card, idea),
         );
         job.insert(crate::idea_finish::AUTO_MERGE_KEY.to_string(), json!(idea.auto_merge()));
+        // The finish push only fast-forwards the idea branch, so the step names no head it may replace.
         job.insert("ci_autofix".to_string(), json!(idea.ci_autofix()));
-        // The idea branch head the push may replace: the run's own base, or for a CI repair of the finish run the
-        // head its original pushed.
-        let root = text(&run, "ci_recovery_root_run_id").and_then(|id| work.run(id));
-        let lease = match root {
-            Some(root) => root.get("verified_commit").cloned(),
-            None => run.get("base_commit").cloned(),
-        };
-        job.insert(crate::idea_finish::LEASE_KEY.to_string(), lease.unwrap_or(Value::Null));
     }
     if let Some(branch) = &branch {
         job.insert(PUBLICATION_BRANCH_KEY.to_string(), json!(branch));
@@ -1377,7 +1370,9 @@ fn advance(seams: &dyn Seams, work: &mut Work<'_, '_>, run: &Doc, job: &Doc, str
                 let summary = format!("Verified source merged into {}", target.as_str().unwrap_or_default());
                 attempt(work, |w| completion::complete(seams, w, &run_id, &summary, evidence))?;
                 if let Some(idea) = landing {
-                    attempt(work, |w| crate::idea_finish::landed(seams, w, &idea, &landed_proof))?;
+                    attempt(work, |w| {
+                        crate::idea_finish::landed(seams, w, &idea, &run_id, &landed_proof)
+                    })?;
                 }
             }
         }
