@@ -587,11 +587,28 @@ export function ideaChecksText(pr) {
 /** Whether the owner can still change an idea: not after it merged or closed. */
 export const ideaOpen = (idea) => !!idea && !['merged', 'closed'].includes(idea.status);
 
-/** The cards of an idea that stopped (failed, cancelled or in Trash), which the owner can retry or finish without. */
-export function ideaStoppedCards(idea, cards) {
-  const dropped = new Set(idea?.dropped_card_ids || []);
-  return (idea?.card_ids || []).filter((id) => !dropped.has(id)).map((id) => lookup(cards, id) || { id, title: id })
-    .filter((card) => card.deleted_at || ['failed', 'cancelled', 'blocked'].includes(card.status));
+/**
+ * Whether the idea waits for the owner's Retry, Finish without it or Re-plan: it is `needs_owner`, its `stopped`
+ * record names the card, and no re-plan is open. The controller refuses those choices at any other time.
+ */
+export const ideaWaiting = (idea) => !!idea && idea.status === 'needs_owner' && !idea.replanning
+  && typeof idea.stopped?.card_id === 'string' && !!idea.stopped.card_id;
+
+/**
+ * The card the idea waits on (`stopped`: `{card_id, title, because, at}`) as `{id, title, because}`, or null when it
+ * waits on none. Only this card can be retried or finished without; other failed cards of the idea cannot.
+ */
+export function ideaStoppedCard(idea, cards) {
+  if (!ideaWaiting(idea)) return null;
+  const { card_id: id, title, because } = idea.stopped;
+  return { id, title: title || lookup(cards, id)?.title || id, because: because || '' };
+}
+
+/** Why the idea's card stopped, in words. */
+export function ideaStoppedText(stopped) {
+  if (!stopped) return '';
+  const why = { failed: 'failed', cancelled: 'was cancelled', trash: 'was moved to Trash' }[stopped.because] || 'stopped';
+  return '“' + stopped.title + '” ' + why + '.';
 }
 
 /**

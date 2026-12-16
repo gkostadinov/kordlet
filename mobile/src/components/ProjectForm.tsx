@@ -4,7 +4,7 @@ import { Button, Choice, colors, Icon, Note, s } from "./ui";
 import { useSession } from "../lib/session";
 import { errorMessage } from "../lib/security";
 import type { Harness, Project, ProjectDraft, ProjectPreview, Worker } from "../lib/types";
-import { initialFinishChoice, publicationChange, type FinishChoice } from "../lib/projects";
+import { initialFinishChoice, projectDraft, publicationChange, type FinishChoice } from "../lib/projects";
 import { branchPrefixProblem, ideaSettings } from "../lib/ideas";
 
 export function ProjectForm({ busy, error, onSave, initial, workers }: {
@@ -53,12 +53,8 @@ export function ProjectForm({ busy, error, onSave, initial, workers }: {
   function save() {
     if (!repository.trim() || busy || prefixProblem) return;
     commandEdited.current = true;
-    onSave({ github_repo: repository.trim(), planner_harness: harness,
-      ...(name.trim() ? { name: name.trim() } : {}),
-      ...(command.trim() || initial ? { test_command: command.trim() } : {}),
-      ...(workersEdited.current ? { worker_ids: workerIds ?? [] } : {}),
-      ...publicationChange(initial, finish, idea, initialIdea),
-    });
+    onSave(projectDraft(initial, { github_repo: repository.trim(), name: name.trim(), planner_harness: harness, test_command: command.trim(),
+      ...(workersEdited.current ? { worker_ids: workerIds ?? [] } : {}) }, publicationChange(initial, finish, idea, initialIdea)));
   }
   return <>
     <View style={{ gap: 8 }}>

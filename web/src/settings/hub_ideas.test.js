@@ -15,10 +15,12 @@ import {
   ideaOpen,
   ideaProgress,
   ideaState,
-  ideaStoppedCards,
+  ideaStoppedCard,
+  ideaStoppedText,
+  ideaWaiting,
   projectPublishMode,
 } from "../../../swarmhub/static/hub/model.js";
-import { ideaSettings, publicationPayload } from "../../../swarmhub/static/hub/view-settings.js";
+import { ideaSettings, projectPayload, publicationPayload } from "../../../swarmhub/static/hub/view-settings.js";
 import { createBrainstorm, createTask, ideaUpdate } from "../../../swarmhub/static/hub/actions.js";
 import { setMock } from "../../../swarmhub/static/hub/api.js";
 
@@ -95,7 +97,8 @@ test("a task and a brainstorm carry the changed choices and nothing else", async
 });
 
 test("an idea counts the cards that landed, leaves dropped ones out and names what stopped", () => {
-  const idea = { status: "needs_owner", card_ids: ["a", "b", "c", "d"], dropped_card_ids: ["d"], branch: "kordlet/csv-export" };
+  const idea = { status: "needs_owner", card_ids: ["a", "b", "c", "d"], dropped_card_ids: ["d"], branch: "kordlet/csv-export",
+    stopped: { card_id: "b", title: "Export button", because: "failed", at: "2026-12-01T10:00:00Z" } };
   const cards = new Map([
     ["a", { id: "a", lane: "done", status: "completed" }],
     ["b", { id: "b", lane: "implement", status: "failed", title: "Export button" }],
@@ -105,7 +108,8 @@ test("an idea counts the cards that landed, leaves dropped ones out and names wh
   assert.deepEqual(ideaProgress(idea, cards), { landed: 1, total: 3, dropped: 1 });
   assert.deepEqual(ideaProgress(idea, { a: { lane: "done" } }), { landed: 1, total: 3, dropped: 1 });
   assert.deepEqual(ideaProgress(null, cards), { landed: 0, total: 0, dropped: 0 });
-  assert.deepEqual(ideaStoppedCards(idea, cards).map((card) => card.id), ["b"]);
+  assert.deepEqual(ideaStoppedCard(idea, cards), { id: "b", title: "Export button", because: "failed" });
+  assert.equal(ideaStoppedText(ideaStoppedCard(idea, cards)), "“Export button” failed.");
   assert.equal(ideaState("needs_owner").label, "Needs you");
   assert.equal(ideaState("pr_open").label, "Pull request open");
   assert.equal(ideaState("merged").tone, "success");
@@ -131,6 +135,32 @@ test("a card of an idea shows its branch and progress, from its own summary or i
   assert.equal(ideaChipText(null), "");
 });
 
+test("Retry, Finish without it and Re-plan go only to the card the idea's stopped record names, while it waits", () => {
+  const stopped = { card_id: "b", title: "Export button", because: "cancelled", at: "2026-12-01T10:00:00Z" };
+  // Another failed card of the idea is not the one it waits on; a parked card it waits on is.
+  const cards = new Map([
+    ["a", { id: "a", status: "failed", title: "Other failure" }],
+    ["b", { id: "b", status: "parked", title: "Export button (renamed)" }],
+  ]);
+  const idea = { status: "needs_owner", card_ids: ["a", "b"], dropped_card_ids: [], stopped };
+  assert.ok(ideaWaiting(idea));
+  assert.deepEqual(ideaStoppedCard(idea, cards), { id: "b", title: "Export button", because: "cancelled" });
+  assert.equal(ideaStoppedText(ideaStoppedCard(idea, cards)), "“Export button” was cancelled.");
+  // The record's title wins; a record without one takes the card's, then the id.
+  assert.equal(ideaStoppedCard({ ...idea, stopped: { card_id: "b" } }, cards).title, "Export button (renamed)");
+  assert.equal(ideaStoppedCard({ ...idea, stopped: { card_id: "z", because: "trash" } }, cards).title, "z");
+  assert.equal(ideaStoppedText({ title: "z", because: "trash" }), "“z” was moved to Trash.");
+  // A re-plan that is open, an idea that is not waiting and a needs_owner idea without a record offer nothing.
+  for (const other of [{ ...idea, replanning: true }, { ...idea, status: "active" }, { ...idea, status: "merged" }, { ...idea, stopped: null }, { ...idea, stopped: { card_id: "" } }, null]) {
+    assert.ok(!ideaWaiting(other));
+    assert.equal(ideaStoppedCard(other, cards), null);
+  }
+  assert.equal(ideaStoppedText(null), "");
+  // Abandon and the settings last until the idea merged or closed, a re-plan included.
+  assert.ok(ideaOpen({ ...idea, replanning: true }));
+  for (const status of ["active", "finishing", "pr_open", "needs_owner"]) assert.ok(ideaOpen({ status }), status);
+});
+
 test("a project's idea settings start from its publication and save only what changed", () => {
   assert.deepEqual(ideaSettings(null), { branch_prefix: "kordlet/", pr_auto_merge: false, auto_fix: true, subagents: true });
   const existing = { publication: { mode: "idea_branch", branch_prefix: "ideas/", pr_auto_merge: true, subagents: false }, ci_autofix: false };
@@ -138,7 +168,22 @@ test("a project's idea settings start from its publication and save only what ch
   assert.deepEqual(initialSettings, { branch_prefix: "ideas/", pr_auto_merge: true, auto_fix: false, subagents: false });
   const base = { existing, mode: "idea_branch", initialMode: "idea_branch", publisher: "any", initialPublisher: "any", initialSettings };
   assert.equal(publicationPayload({ ...base, settings: { ...initialSettings } }), null);
-  assert.deepEqual(publicationPayload({ ...base, settings: { ...initialSettings, subagents: true } }), { mode: "idea_branch", worker_id: null, subagents: true });
+  // Idea settings alone keep the mode and the publisher, so the controller takes them while the project has work.
+  assert.deepEqual(publicationPayload({ ...base, settings: { ...initialSettings, subagents: true } }), { subagents: true });
+  assert.deepEqual(
+    publicationPayload({ ...base, publisher: "w-1", initialPublisher: "w-1", settings: { ...initialSettings, auto_fix: true, pr_auto_merge: false, branch_prefix: "next/" } }),
+    { auto_fix: true, pr_auto_merge: false, branch_prefix: "next/" },
+  );
+  // A changed publisher goes with the mode, and a changed mode keeps the pinned publisher.
+  assert.deepEqual(publicationPayload({ ...base, publisher: "w-2", initialPublisher: "w-1", settings: { ...initialSettings } }), { mode: "idea_branch", worker_id: "w-2" });
+  assert.deepEqual(
+    publicationPayload({ ...base, mode: "auto_merge", publisher: "w-1", initialPublisher: "w-1", settings: { ...initialSettings, auto_fix: true } }),
+    { mode: "auto_merge", worker_id: "w-1", auto_fix: true },
+  );
+  // Verify has no publisher, so a publisher left over from before changes nothing.
+  const verify = { ...base, mode: "verify", initialMode: "verify" };
+  assert.equal(publicationPayload({ ...verify, publisher: "w-1", settings: { ...initialSettings } }), null);
+  assert.deepEqual(publicationPayload({ ...verify, settings: { ...initialSettings, subagents: true, auto_fix: true } }), { subagents: true });
   // Leaving the idea branch drops its own settings; verify drops auto-fix and the publisher too.
   assert.deepEqual(
     publicationPayload({ ...base, mode: "auto_merge", settings: { ...initialSettings, branch_prefix: "x/", pr_auto_merge: false } }),
@@ -158,4 +203,34 @@ test("a branch prefix is checked as the controller checks it", () => {
   for (const bad of ["", "Kordlet/", "kordlet", "/x/", "a//b/", "a/../", "refs/heads/", "x".repeat(32) + "/", "a b/"]) {
     assert.notEqual(branchPrefixProblem(bad), "", bad);
   }
+});
+
+test("a project edit sends only the fields the owner changed, so idea settings alone are taken while it has work", () => {
+  const existing = {
+    id: "demo", name: "Demo", planner_harness: "claude", test_command: "npm test", auto_install_dependencies: true,
+    selected_workers: ["w-1", "w-2"], publication: { mode: "idea_branch", pr_auto_merge: false },
+  };
+  const form = {
+    name: "Demo", github_repo: "", planner_harness: "claude", test_command: "npm test", auto_install_dependencies: true,
+    worker_ids: ["w-2", "w-1"], allowed_harnesses: ["codex", "claude"],
+  };
+  const allowed = ["claude", "codex"];
+  assert.deepEqual(projectPayload(existing, form, allowed, null), {});
+  // Only the auto-fix switch changed: the body is the setting alone, which the controller accepts during work.
+  const initialSettings = ideaSettings(existing);
+  const publication = publicationPayload({ existing, mode: "idea_branch", initialMode: "idea_branch", publisher: "any", initialPublisher: "any",
+    settings: { ...initialSettings, auto_fix: false }, initialSettings });
+  assert.deepEqual(projectPayload(existing, form, allowed, publication), { publication: { auto_fix: false } });
+  // Each other field goes when it changed.
+  assert.deepEqual(
+    projectPayload(existing, { ...form, name: "Renamed", planner_harness: "codex", test_command: "make check", auto_install_dependencies: false, worker_ids: ["w-1"], allowed_harnesses: ["codex"] }, allowed, null),
+    { name: "Renamed", planner_harness: "codex", test_command: "make check", auto_install_dependencies: false, worker_ids: ["w-1"], allowed_harnesses: ["codex"] },
+  );
+  // An emptied name keeps the project's; a project read without a lead or a selection counts from the defaults.
+  assert.deepEqual(projectPayload({ name: "Demo", test_command: "", selected_workers: [] }, { ...form, name: "", planner_harness: "codex", test_command: "", auto_install_dependencies: true, worker_ids: [] }, ["codex", "claude"], null), {});
+  // A new project sends the whole form.
+  assert.deepEqual(
+    projectPayload(null, { ...form, name: "", github_repo: "acme/demo", test_command: "" }, ["codex", "claude"], { mode: "idea_branch", worker_id: null }),
+    { github_repo: "acme/demo", planner_harness: "claude", test_command: "", auto_install_dependencies: true, worker_ids: ["w-2", "w-1"], publication: { mode: "idea_branch", worker_id: null } },
+  );
 });

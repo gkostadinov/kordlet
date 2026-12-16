@@ -243,16 +243,19 @@ its own:
   and the pull request with its checks. A card counts as landed when it is in Done; dropped cards are not counted.
   A card with an `idea_id` shows a chip with the branch and the progress; a card's own `idea` summary
   (`branch`, `status`, `landed`, `total`) wins over the one worked out from its brainstorm.
-- The hub's and the phone's brainstorm show the idea's owner actions: auto-merge and auto-fix switches while the
-  idea is open, **Retry** and **Finish without it** for each stopped card and **Re-plan** while it is `needs_owner`,
-  and **Abandon** with a confirmation. Mission control (`web/`) shows the idea read-only.
+- The hub's and the phone's brainstorm show the idea's owner actions: auto-merge and auto-fix switches (disabled once
+  the idea is `merged` or `closed`), **Retry** and **Finish without it** for the card the idea's `stopped` names (sent
+  with its `card_id`) and **Re-plan**, only while the idea is `needs_owner` and no re-plan is open, and **Abandon** with
+  a confirmation until the idea is `merged` or `closed`. Mission control (`web/`) shows the idea read-only.
 - The New window (Start task and Brainstorm) has an **Advanced** section with the publish mode, the target branch,
   auto-merge, auto-fix and subagents, prefilled from the project. The phone's task options and brainstorm sheet have
   the same fields. Before the plan is added to To do the brainstorm's settings change them on the draft.
 - A plan with `contracts` shows them above its tasks, and the plan editor keeps and edits them (at most 8000
   characters); a plan without them never gets the field.
 - The project settings have the publish mode, the branch prefix, auto-merge, auto-fix and subagents. Each is sent only
-  when changed; the branch prefix and auto-merge only in `idea_branch` mode, auto-fix not in `verify`.
+  when changed; the branch prefix and auto-merge only in `idea_branch` mode, auto-fix not in `verify`. The mode (with
+  the hub's publisher) goes only when it or the publisher changed, and an edit sends no other unchanged field, so a
+  change of the idea settings alone is accepted while the project has work.
 - A UI talking to a controller without ideas (no `publish_mode` on a draft, no `idea` on a committed one) keeps
   today's behaviour and hides the idea view.
 - A card of an idea carries `idea_id` and `idea` (`{draft_id, branch, target_branch, status, landed, total, pr}`)

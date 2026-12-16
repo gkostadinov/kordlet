@@ -64,10 +64,27 @@ export function ideaChecksLabel(pr?: Idea["pr"]): string {
 /** The owner can change an idea until it merged or closed. */
 export const ideaOpen = (idea?: Pick<Idea, "status"> | null) => !!idea && !["merged", "closed"].includes(idea.status);
 
-/** The cards of an idea that stopped (failed, cancelled or in Trash), which the owner can retry or finish without. */
-export function stoppedIdeaCards(idea: Pick<Idea, "card_ids" | "dropped_card_ids">, cards: CardLike[]): CardLike[] {
-  const dropped = new Set(idea.dropped_card_ids ?? []);
-  return cards.filter(card => idea.card_ids.includes(card.id) && !dropped.has(card.id) && (!!card.deleted_at || ["failed", "cancelled", "blocked"].includes(card.status)));
+/**
+ * Whether the idea waits for the owner's Retry, Finish without it or Re-plan: it is `needs_owner`, its `stopped`
+ * record names the card, and no re-plan is open. The controller refuses those choices at any other time.
+ */
+export function ideaWaiting(idea?: Pick<Idea, "status" | "stopped" | "replanning"> | null): boolean {
+  return !!idea && idea.status === "needs_owner" && !idea.replanning && typeof idea.stopped?.card_id === "string" && !!idea.stopped.card_id;
+}
+
+/**
+ * The card the idea waits on (its `stopped` record), or null when it waits on none. Only this card can be retried or
+ * finished without; other failed cards of the idea cannot.
+ */
+export function stoppedIdeaCard(idea: Pick<Idea, "status" | "stopped" | "replanning"> | null | undefined, cards: CardLike[]): { id: string; title: string; because: string } | null {
+  if (!ideaWaiting(idea)) return null;
+  const { card_id: id, title, because } = idea!.stopped!;
+  return { id, title: title || cards.find(card => card.id === id)?.title || id, because: because ?? "" };
+}
+
+/** Why the idea's card stopped, in words. */
+export function stoppedLabel(because: string): string {
+  return ({ failed: "Failed", cancelled: "Cancelled", trash: "In Trash" } as Record<string, string>)[because] ?? "Stopped";
 }
 
 /** A board card's idea in a few words (`landed/total · branch`), or null for a card of no idea. */

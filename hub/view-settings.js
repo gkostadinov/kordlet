@@ -35,8 +35,10 @@ export function ideaSettings(project) {
 }
 
 /**
- * The `publication` a project save sends, or null when nothing changed: the mode and publisher as before, and each
- * idea setting the owner changed. A new project sends the whole choice.
+ * The `publication` a project save sends, or null when nothing changed. A new project sends the whole choice. An edit
+ * sends the mode and publisher together, and only when either changed (the controller needs the mode with a publisher,
+ * and a mode without one unpins it), plus each idea setting the owner changed. Idea settings alone keep the mode and
+ * the publisher, and the controller takes them while the project has work.
  */
 export function publicationPayload({ existing, mode, initialMode, publisher, initialPublisher, settings, initialSettings }) {
   const changed = Object.fromEntries(Object.entries(settings).filter(([key, value]) => value !== initialSettings[key]));
@@ -44,9 +46,29 @@ export function publicationPayload({ existing, mode, initialMode, publisher, ini
   if (mode !== 'idea_branch') { delete changed.branch_prefix; delete changed.pr_auto_merge; }
   if (mode === 'verify') delete changed.auto_fix;
   const modeChanged = !existing || mode !== initialMode || (mode !== 'verify' && publisher !== initialPublisher);
-  if (!modeChanged && !Object.keys(changed).length) return null;
+  if (!modeChanged) return Object.keys(changed).length ? changed : null;
   const base = mode === 'verify' ? { mode } : { mode, worker_id: publisher === ANY_PUBLISHER ? null : publisher };
   return { ...base, ...changed };
+}
+
+const sameSet = (a, b) => a.length === b.length && a.every((item) => b.includes(item));
+
+/**
+ * The body a project save sends. A new project sends the whole form; an edit sends only the fields the owner changed,
+ * so a change the controller takes while the project has work (idea settings alone) is not refused for the others.
+ * `allowed_harnesses` goes only when it differs from `initialAllowed`.
+ */
+export function projectPayload(existing, form, initialAllowed, publication) {
+  const payload = {};
+  if (form.name && form.name !== (existing?.name || '')) payload.name = form.name;
+  if (!existing) payload.github_repo = form.github_repo;
+  if (!existing || form.planner_harness !== (existing.planner_harness || 'codex')) payload.planner_harness = form.planner_harness;
+  if (!existing || form.test_command !== (existing.test_command || '').trim()) payload.test_command = form.test_command;
+  if (!existing || form.auto_install_dependencies !== (existing.auto_install_dependencies !== false)) payload.auto_install_dependencies = form.auto_install_dependencies;
+  if (!existing || !sameSet(form.worker_ids, existing.selected_workers || [])) payload.worker_ids = form.worker_ids;
+  if (!sameSet(form.allowed_harnesses, initialAllowed)) payload.allowed_harnesses = form.allowed_harnesses;
+  if (publication) payload.publication = publication;
+  return payload;
 }
 
 /** `owner/name` of a GitHub repository typed as `owner/name` or as its address, lowercased as the controller stores it. */
@@ -293,16 +315,11 @@ export function mount(root, route, { setTitle }) {
         h('span', { class: 'spacer' }), h('a', { class: 'btn ghost', href: '#/settings/projects', text: 'Cancel' }), save));
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
-      const payload = { planner_harness: lead.value, test_command: checks.value.trim(), auto_install_dependencies: install.checked,
-        worker_ids: tickedWorkers() };
-      if (name.value.trim()) payload.name = name.value.trim();
-      if (!existing) payload.github_repo = repo.value.trim();
       if (publication.value === 'idea_branch' && branchPrefixProblem(prefix.value)) { error.textContent = 'Branch prefix: ' + branchPrefixProblem(prefix.value); prefix.focus(); return; }
       const settings = { branch_prefix: prefix.value, pr_auto_merge: autoMerge.checked, auto_fix: autoFix.checked, subagents: subagents.checked };
       const publicationBody = publicationPayload({ existing, mode: publication.value, initialMode, publisher: publisher.value, initialPublisher, settings, initialSettings });
-      if (publicationBody) payload.publication = publicationBody;
-      const allowed = allowedNow();
-      if (allowed.length !== initialAllowed.length || allowed.some((id) => !initialAllowed.includes(id))) payload.allowed_harnesses = allowed;
+      const payload = projectPayload(existing, { name: name.value.trim(), github_repo: repo.value.trim(), planner_harness: lead.value, test_command: checks.value.trim(),
+        auto_install_dependencies: install.checked, worker_ids: tickedWorkers(), allowed_harnesses: allowedNow() }, initialAllowed, publicationBody);
       save.disabled = true; error.textContent = '';
       try {
         const result = await saveProject(existing, payload);

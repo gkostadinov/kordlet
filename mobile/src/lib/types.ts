@@ -10,6 +10,10 @@ export interface Idea {
   status: "active" | "finishing" | "pr_open" | "merged" | "needs_owner" | "closed" | string;
   head?: string | null; card_ids: string[]; dropped_card_ids?: string[]; finish_card_id?: string | null;
   pr?: { number?: number; url?: string; state?: string; checks?: string | { state?: string; status?: string } } | null;
+  /** The card the idea waits on while `needs_owner`; `because` is `failed`, `cancelled` or `trash`. */
+  stopped?: { card_id: string; title?: string | null; because?: string; at?: string } | null;
+  /** Set while a re-plan is open; the idea stays `needs_owner` until the new plan is added. */
+  replanning?: boolean;
   created_at?: string; updated_at?: string;
 }
 /** The owner's change to an idea (`POST /api/v1/brainstorms/<id>/idea`). */
