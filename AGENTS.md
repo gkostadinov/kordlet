@@ -14,10 +14,17 @@ Keep credentials, raw provider streams and private transcripts out of source and
 `Cargo.toml`, `crates/` and `xtask/` hold the core; `hub/` and `web/` are the browser clients it serves, `mobile/` the
 phone app. A change is done when `cargo xtask ci` is green.
 
-In a session Kordlet started for a card, a foreground command ends after 25 minutes, so run the checks in parts,
-each its own command: `cargo xtask ci --only fmt --only boundaries --only frozen --only public-ready --only gen --only deny`,
-then `--only clippy`, `--only clippy-musl`, `--only test` and `--only count-tests`. These are the checks the card's Test
-step reruns. Leave `conformance` (over an hour) to the owner's run before a deploy, unless the card is about it.
+In a session Kordlet started for a card, leave the whole suite to the card's Test step: it runs `cargo xtask ci` (every
+step but `clippy-windows` and `conformance`) on a warm build right after the session, and the same run from the
+session's own cold build takes longer than the session may run. When the card's task asks for `cargo xtask ci` to be
+green, that Test step is the check. While you work, run only what your change touches, each its own command (a
+foreground command ends after 25 minutes): `cargo fmt --all`; `cargo xtask ci --only boundaries --only frozen`; the
+tests of each crate you changed, `cargo test -p <crate> --locked`, narrowed to a test target or name while you iterate,
+plus the tests of the crates that use a public item you changed; `cargo clippy -p <crate> --all-targets --locked -- -D
+warnings` for those crates; `cargo xtask ci --only gen` when you changed what generated files are made from; `cargo
+xtask ci --only count-tests` once at the end when you added tests; and `npm test` in `web/` or `mobile/` when you
+changed them. Never start the whole workspace's tests (`cargo test --workspace`, `cargo xtask ci --only test`). Leave
+`conformance` (over an hour) to the owner's run before a deploy, unless the card is about it.
 
 - The Rust dependencies are pinned in `Cargo.lock` and checked by `cargo deny`.
 - Every crate, manifest, `lib.rs`, `mod.rs`, module stub and registration point already exists. Fill the module you own. Do not edit a manifest, a `lib.rs`, a `mod.rs`, the root `Cargo.toml` or `Cargo.lock`: report the missing dependency, module or registration point instead.

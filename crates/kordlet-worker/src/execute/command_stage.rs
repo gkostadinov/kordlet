@@ -539,6 +539,125 @@ impl Collected {
     }
 }
 
+/// The most failed tests a failed test command names in its result.
+pub const FAILED_TESTS_MAX: usize = 20;
+
+/// The tests a failed test command's own output says failed, in the order its lines name them. The result names them
+/// beside its tail, which a runner's closing summary fills, so the repair that reads it starts from the failed tests
+/// instead of running the whole suite again to find them. The lines read are each runner's failure line: libtest
+/// (`test <name> ... FAILED`), nextest (`FAIL [ 0.1s] <binary> <name>`), `go test` (`--- FAIL: <name> (0.00s)`), pytest
+/// (`FAILED <id> - <reason>`), TAP and `node --test` (`not ok <n> - <name>`), Jest and Vitest (`✕ <name> (5 ms)`,
+/// `× <name>`, `FAIL  <file> > <name>`) and XCTest (`Test Case '<name>' failed`), read without terminal colours. At most
+/// [`FAILED_TESTS_MAX`] distinct names are kept; `more` counts the others.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FailedTests {
+    /// The names, as the runner printed them.
+    pub names: Vec<String>,
+    /// Distinct names past the first [`FAILED_TESTS_MAX`].
+    pub more: usize,
+    /// Hashes of the names counted in `more`, so a runner that prints a failure twice counts it once.
+    counted: std::collections::BTreeSet<u64>,
+}
+
+impl FailedTests {
+    /// Reads one line of output.
+    pub fn line(&mut self, raw: &str) {
+        let plain = strip_colours(raw);
+        let Some(name) = failed_test_name(plain.trim()).map(|n| clip(n, 300)) else {
+            return;
+        };
+        if self.names.contains(&name) {
+            return;
+        }
+        if self.names.len() < FAILED_TESTS_MAX {
+            self.names.push(name);
+            return;
+        }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(&name, &mut hasher);
+        if self.counted.insert(std::hash::Hasher::finish(&hasher)) {
+            self.more += 1;
+        }
+    }
+
+    /// The summary line, `Failed tests (3): a, b, c` (and `, and 4 more`); `None` when no line named a failed test.
+    pub fn summary(&self) -> Option<String> {
+        if self.names.is_empty() {
+            return None;
+        }
+        let more = if self.more > 0 {
+            format!(", and {} more", self.more)
+        } else {
+            String::new()
+        };
+        Some(format!(
+            "Failed tests ({}): {}{more}",
+            self.names.len() + self.more,
+            self.names.join(", ")
+        ))
+    }
+}
+
+/// The failed test a runner's failure line names ([`FailedTests`]), from a line without colours or outer spaces.
+fn failed_test_name(line: &str) -> Option<&str> {
+    fn named(name: &str) -> Option<&str> {
+        Some(name.trim()).filter(|n| !n.is_empty())
+    }
+    // libtest: `test tests::x ... FAILED`, `test tests::x - should panic ... FAILED`, a doc test's
+    // `test src/lib.rs - item (line 3) ... FAILED`. Its `test result: FAILED. ...` line names no test.
+    if let Some(rest) = line.strip_prefix("test ").and_then(|r| r.strip_suffix(" ... FAILED")) {
+        return named(rest.strip_suffix(" - should panic").unwrap_or(rest));
+    }
+    // go test: `--- FAIL: TestX (0.00s)`.
+    if let Some(rest) = line.strip_prefix("--- FAIL: ") {
+        return named(rest.rsplit_once(" (").map_or(rest, |(name, _)| name));
+    }
+    // XCTest: `Test Case '-[Module.Tests testX]' failed (0.010 seconds).`
+    if let Some((name, after)) = line.strip_prefix("Test Case '").and_then(|r| r.split_once('\''))
+        && after.trim_start().starts_with("failed")
+    {
+        return named(name);
+    }
+    // TAP and `node --test`: `not ok 3 - name`, `not ok 3 name # SKIP`.
+    if let Some(rest) = line.strip_prefix("not ok ") {
+        let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start();
+        let rest = rest.strip_prefix("- ").unwrap_or(rest);
+        return named(rest.split(" # ").next().unwrap_or(rest));
+    }
+    // pytest: `FAILED tests/test_x.py::test_y - AssertionError: ...`.
+    if let Some(rest) = line.strip_prefix("FAILED ") {
+        return named(rest.split(" - ").next().unwrap_or(rest));
+    }
+    // nextest: `FAIL [   0.004s] kordlet-domain tests::x`; Vitest and Jest: `FAIL  src/x.test.ts > suite > name`.
+    if let Some(rest) = line.strip_prefix("FAIL ") {
+        let rest = rest.trim_start();
+        return match rest.strip_prefix('[') {
+            Some(timed) => timed.split_once("] ").and_then(|(_, name)| named(name)),
+            None => named(rest),
+        };
+    }
+    // Jest and Vitest: `✕ adds numbers (5 ms)`, `× adds numbers 12ms`.
+    if let Some(rest) = line.strip_prefix('✕').or_else(|| line.strip_prefix('×')) {
+        let rest = rest.trim();
+        // `5 ms`, `12ms`, `0.5ms`.
+        let duration = |text: &str| {
+            text.strip_suffix("ms")
+                .map(str::trim_end)
+                .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit() || c == '.'))
+        };
+        // The trailing duration: ` (5 ms)` (Jest) or ` 12ms` (Vitest).
+        let rest = match rest.rsplit_once(" (") {
+            Some((name, last)) if last.strip_suffix(')').is_some_and(duration) => name,
+            _ => match rest.rsplit_once(' ') {
+                Some((name, last)) if duration(last) => name,
+                _ => rest,
+            },
+        };
+        return named(rest);
+    }
+    None
+}
+
 /// Whether a line holds a summary of tests that passed, of any runner: a count above zero followed by `passed`,
 /// `passing`, `ok`, or `test`/`tests` and `passed` (`4 passed in 0.10s`, `5 passing (12ms)`, `3 tests passed`).
 fn passed_summary(line: &str) -> bool {
@@ -660,10 +779,15 @@ pub fn run_commands(
         );
         let mut tail: Vec<String> = Vec::new();
         let mut collected = Collected::default();
+        let mut failed_tests = FailedTests::default();
         let outcome = input.exec.run(
             &req,
             &mut |_, line| {
                 // Bounded receipt tail for the result; the live entry carries the rest.
+                // Colours go before redaction: a secret split by escape sequences is whole again once they are gone.
+                if stage == "test" {
+                    failed_tests.line(&redact_with(&strip_colours(line), &refs));
+                }
                 tail.push(clip(&redact_with(line, &refs), 1000));
                 if tail.len() > TAIL_LINES {
                     tail.remove(0);
@@ -718,12 +842,20 @@ pub fn run_commands(
                 "error".into(),
                 json!(outcome.error.as_deref().unwrap_or("command_failed")),
             );
+            // The failed tests the runner named come before the tail, which its closing summary may fill.
+            let named = failed_tests.summary().map(|s| s + "\n").unwrap_or_default();
             result.summary = format!(
-                "{} command {} failed.\n{}",
+                "{} command {} failed.\n{named}{}",
                 capitalized(&stage),
                 index + 1,
                 tail.join("\n")
             );
+            if !failed_tests.names.is_empty() {
+                data(result).insert(
+                    "failed_tests".into(),
+                    json!({"names": failed_tests.names, "more": failed_tests.more}),
+                );
+            }
             return Ok(false);
         }
         // A run that collects zero tests is a failure, also when the runner exits 0 (a filter that matches nothing).
@@ -1385,6 +1517,126 @@ mod tests {
         assert!(!result.summary.contains("hunter2-secret-value"));
         assert_eq!(exec.calls.lock().unwrap().len(), 2);
         assert_eq!(result.extra["data"]["commands"][1]["returncode"], 5);
+    }
+
+    // TEST-TIME-01: the failed tests a runner names stay in the result even when its closing summary fills the tail,
+    // redacted like the tail; a command that names none keeps the summary it had.
+    #[test]
+    fn a_failed_test_command_names_its_failed_tests_before_a_tail_its_summary_fills() {
+        let (dir, root) = repo();
+        let exec = FakeExec {
+            calls: Mutex::default(),
+            act: Box::new(|req, line| {
+                if req.argv[0] == "cargo" {
+                    line(Channel::Stdout, "running 4 tests");
+                    line(Channel::Stdout, "test net::canary ... ok");
+                    line(Channel::Stdout, "test net::grouped_canary ... FAILED");
+                    line(Channel::Stdout, "test spool::refuses - should panic ... FAILED");
+                    line(Channel::Stdout, "test leak_hunter2-secret-value ... FAILED");
+                    line(Channel::Stdout, "test split_hun\u{1b}[0mter2-secret-value ... FAILED");
+                    line(Channel::Stdout, "test net::grouped_canary ... FAILED");
+                    line(
+                        Channel::Stdout,
+                        "test result: FAILED. 1 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out",
+                    );
+                    for step in 0..TAIL_LINES {
+                        line(Channel::Stderr, &format!("    step-{step}   1.0s"));
+                    }
+                    return exit(101);
+                }
+                line(Channel::Stdout, "error: something else broke");
+                exit(1)
+            }),
+        };
+        let commands = json!([["cargo", "test"]]);
+        let (result, _) = check(dir.path(), &root, &local(commands.clone()), &job(commands), &exec);
+        assert!(!result.ok);
+        let named = result.summary.lines().nth(1).expect("a second line");
+        assert!(
+            named.starts_with("Failed tests (4): net::grouped_canary, spool::refuses, leak_"),
+            "{named}"
+        );
+        assert!(named.contains(", split_"), "{named}");
+        assert!(!result.summary.contains("hunter2-secret-value"));
+        assert!(
+            !result.summary.contains("test net::grouped_canary"),
+            "the tail holds only the summary lines"
+        );
+        assert!(result.summary.ends_with(&format!("    step-{}   1.0s", TAIL_LINES - 1)));
+        let data = &result.extra["data"]["failed_tests"];
+        assert_eq!(data["names"][0], "net::grouped_canary");
+        assert_eq!(data["names"][1], "spool::refuses");
+        assert_eq!(data["more"], 0);
+        assert!(!data.to_string().contains("hunter2-secret-value"));
+
+        let (dir, root) = repo();
+        let commands = json!([["make", "check"]]);
+        let (result, _) = check(dir.path(), &root, &local(commands.clone()), &job(commands), &exec);
+        assert_eq!(result.summary, "Test command 1 failed.\nerror: something else broke");
+        assert!(result.extra["data"].get("failed_tests").is_none());
+    }
+
+    // TEST-TIME-01: each known runner's failure line names its failed test; summaries and passing lines name none;
+    // names are kept once each, and past the cap only counted.
+    #[test]
+    fn each_known_runners_failure_line_names_the_failed_test() {
+        let named = |line: &str| {
+            let mut failed = FailedTests::default();
+            failed.line(line);
+            failed.names.first().cloned()
+        };
+        let cases = [
+            ("test tests::flaky ... FAILED", Some("tests::flaky")),
+            ("test tests::boom - should panic ... FAILED", Some("tests::boom")),
+            (
+                "test src/lib.rs - one (line 3) ... FAILED",
+                Some("src/lib.rs - one (line 3)"),
+            ),
+            ("\u{1b}[31mtest tests::red ... FAILED\u{1b}[0m", Some("tests::red")),
+            ("test result: FAILED. 1 passed; 1 failed; 0 ignored", None),
+            ("test tests::fine ... ok", None),
+            (
+                "        FAIL [   0.004s] kordlet-domain tests::x",
+                Some("kordlet-domain tests::x"),
+            ),
+            ("--- FAIL: TestParse (0.00s)", Some("TestParse")),
+            (
+                "Test Case '-[App.Tests testLogin]' failed (0.010 seconds).",
+                Some("-[App.Tests testLogin]"),
+            ),
+            ("Test Case '-[App.Tests testLogin]' passed (0.010 seconds).", None),
+            ("not ok 3 - parses dates", Some("parses dates")),
+            ("    not ok 1 - nested # TODO", Some("nested")),
+            ("ok 2 - fine", None),
+            (
+                "FAILED tests/test_x.py::test_y - AssertionError: 1 != 2",
+                Some("tests/test_x.py::test_y"),
+            ),
+            (
+                " FAIL  src/a.test.ts > dates > parses",
+                Some("src/a.test.ts > dates > parses"),
+            ),
+            (" FAIL  src/a.test.ts", Some("src/a.test.ts")),
+            ("    ✕ adds numbers (5 ms)", Some("adds numbers")),
+            ("   × adds numbers 12ms", Some("adds numbers")),
+            ("   × keeps (its) words", Some("keeps (its) words")),
+            ("error: test failed, to rerun pass `-p a --lib`", None),
+        ];
+        for (line, want) in cases {
+            assert_eq!(named(line).as_deref(), want, "{line:?}");
+        }
+
+        let mut failed = FailedTests::default();
+        for n in 0..FAILED_TESTS_MAX + 3 {
+            failed.line(&format!("test t{n} ... FAILED"));
+            failed.line(&format!("test t{n} ... FAILED"));
+        }
+        assert_eq!(failed.names.len(), FAILED_TESTS_MAX);
+        assert_eq!(failed.more, 3);
+        let line = failed.summary().expect("a summary");
+        assert!(line.starts_with(&format!("Failed tests ({}): t0, t1,", FAILED_TESTS_MAX + 3)));
+        assert!(line.ends_with(", and 3 more"));
+        assert_eq!(FailedTests::default().summary(), None);
     }
 
     // Incident `zero-tests-collected`: each known runner's summary is read for how many tests it collected; output

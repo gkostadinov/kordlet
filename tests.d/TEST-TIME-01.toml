@@ -1,0 +1,6 @@
+# A failed Test step names its failed tests, and the CI's test step runs every target, then reruns failed tests alone and passes when all of them pass.
+package = "TEST-TIME-01"
+
+[added]
+kordlet-worker = 2
+xtask = 3

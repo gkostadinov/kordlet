@@ -52,6 +52,19 @@ generated-file drift check, clippy with warnings denied (for the host, and for `
 scenarios that are in scope. The cross-target lints need `zig` and `cargo-zigbuild`; the toolchain file lists the
 two targets.
 
+The test step runs every test target even after one fails (`--no-fail-fast`), so a failure names all the failed tests.
+Each failed target's failed tests then run again alone, in the same workspace build (one thread, exact names). When
+every one of them passes, on its own `ok` line from the binary that failed it, the failures came from running beside
+the rest of the suite: the step passes and prints them on a `ci: flaky:` line. A test that fails again or does not run
+when named fails the step, and so do, without a rerun: a run cargo did not end as a test failure (a build error, a
+kill), a failed-target count the output does not match, a target that stopped before printing its result or whose
+result counts other failures than it named (a crash), a doc test and a name that reads as an option. Output is read
+until ten seconds after `cargo test` exits, so a process a test left behind cannot hold the step open.
+
+In a card's Test step, the worker puts the failed tests the runner named (libtest, nextest, `go test`, pytest, TAP and
+`node --test`, Jest, Vitest, XCTest) on the failure's second line, before the last lines of output, and in
+`data.failed_tests`, so the repair starts from them.
+
 ### Adding code
 
 Every crate, manifest, `lib.rs`, `mod.rs` and module stub exists already, and so does every registration point: the
