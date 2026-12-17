@@ -518,7 +518,7 @@ pub fn stopped(view: &dyn View, card: &Doc) -> Option<&'static str> {
 /// IDEAS-FIX-05: whether a parked run waits for the owner: an open wait of it carries an owner stop or clears only by
 /// the owner (an approval), or none is open, so nothing reopens it. A wait that clears without the owner (a timer, a
 /// poll, a capacity change) does not.
-fn waits_on_owner(view: &dyn View, run_id: &str) -> bool {
+pub(crate) fn waits_on_owner(view: &dyn View, run_id: &str) -> bool {
     let open: Vec<Value> = view
         .query(crate::entities::wait::RUN_INDEX, &[IndexArg::from(run_id)])
         .into_iter()

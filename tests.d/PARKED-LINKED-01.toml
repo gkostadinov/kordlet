@@ -1,0 +1,5 @@
+# A linked update parked for the owner shows as stopped on the original card, not as waiting for a worker.
+package = "PARKED-LINKED-01"
+
+[added]
+kordlet-domain = 1

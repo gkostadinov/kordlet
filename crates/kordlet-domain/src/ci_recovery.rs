@@ -1787,7 +1787,11 @@ pub fn handle_failure_with(
         .and_then(|id| work.run(id));
     if let Some(active) = active.filter(|a| gs(a, "id") != Some(run_id.as_str())) {
         let blocked = run_block_reason(&work.view(), work.config(), &active, work.now())?;
-        let stopped = matches!(gs(&active, "status"), Some("failed" | "blocked" | "cancelled")) || blocked.is_some();
+        let parked_for_owner = gs(&active, "status") == Some("parked")
+            && crate::ideas::waits_on_owner(&work.view(), gs(&active, "id").unwrap_or_default());
+        let stopped = matches!(gs(&active, "status"), Some("failed" | "blocked" | "cancelled"))
+            || parked_for_owner
+            || blocked.is_some();
         let summary = blocked.unwrap_or_else(|| {
             if stopped {
                 "The existing CI repair stopped; inspect its saved checkpoint before starting other work".into()
@@ -2433,7 +2437,14 @@ fn tick_root(work: &mut Work<'_, '_>, seams: &Seams, root: &Value) -> Result<(),
     let queued = jobs.iter().any(|j| gs(j, "status") == Some("queued"));
     let updating = gs(&child, "recovery_kind") == Some("destination_update");
     let target = gs(&child, "target_branch").unwrap_or_default();
-    if !running && !queued && matches!(gs(&child, "status"), Some("failed" | "blocked")) {
+    // A parked run (`WaitsStops`) is stopped while it waits for the owner; one whose wait clears by itself (a timer,
+    // a poll) is still going.
+    let stopped = match gs(&child, "status") {
+        Some("failed" | "blocked") => true,
+        Some("parked") => crate::ideas::waits_on_owner(&work.view(), &child_id),
+        _ => false,
+    };
+    if !running && !queued && stopped {
         let prefix = if updating {
             "Bringing the change up to date stopped: "
         } else {
@@ -4262,6 +4273,68 @@ mod tests {
         tick_world(&mut world);
         assert_eq!(
             world.run("run-root")["ci_recovery"]["summary"],
+            json!("Bringing the change up to date with release: running")
+        );
+    }
+
+    // PARKED-LINKED-01: a linked update parked (`WaitsStops`) for the owner, such as its merge stopped for owner
+    // reconciliation, shows as stopped on the original card instead of "waiting for a worker"; one parked on a wait
+    // that clears by itself is still going.
+    #[test]
+    fn a_linked_update_parked_for_the_owner_shows_as_stopped() {
+        let mut world = World::new();
+        world.put(
+            "run",
+            json!({"id": "run-c", "project": "demo", "status": "parked", "ci_recovery_root_run_id": "run-root",
+                   "ci_recovery_root_card_id": "card-root", "target_branch": "release",
+                   "recovery_kind": "destination_update",
+                   "summary": "Merge command 1 failed. PR remains pending normal checks/reviews"}),
+        );
+        world.put(
+            "step",
+            json!({"id": "job-c", "run_id": "run-c", "stage": "merge", "status": "parked"}),
+        );
+        world.setting(
+            "ci_recovery:run-root",
+            json!({"attempts": 1, "first_failure_at": NOW_S, "entries": [{"run_id": "run-c"}], "active_run_id": "run-c"}),
+        );
+        let wait = |world: &mut World, extra: Value| {
+            let mut doc = json!({"id": "wait-c", "run_id": "run-c", "status": "open", "kind": "timer",
+                "clears_by": "timer", "stop": null});
+            for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+                doc[k] = v;
+            }
+            world.put("wait", doc);
+        };
+        wait(&mut world, json!({}));
+        tick_world(&mut world);
+        assert_eq!(
+            world.run("run-root")["ci_recovery"]["summary"],
+            json!("Bringing the change up to date with release: waiting for a worker"),
+            "a wait that clears by itself is still going"
+        );
+        wait(
+            &mut world,
+            json!({"kind": "stop", "clears_by": "owner", "stop": {"code": "outcome_unknown"}}),
+        );
+        tick_world(&mut world);
+        let public = world.run("run-root")["ci_recovery"].clone();
+        assert_eq!(public["status"], json!("needs_owner"));
+        assert_eq!(public["reason_code"], json!("destination_update_stopped"));
+        assert_eq!(
+            public["summary"],
+            json!(
+                "Bringing the change up to date stopped: Merge command 1 failed. PR remains pending normal checks/reviews"
+            )
+        );
+        // Once the owner resumes it, the original card follows it again.
+        world.patch("run", "run-c", json!({"status": "running"}));
+        world.patch("step", "job-c", json!({"status": "running"}));
+        tick_world(&mut world);
+        let public = world.run("run-root")["ci_recovery"].clone();
+        assert_eq!(public["status"], json!("running"));
+        assert_eq!(
+            public["summary"],
             json!("Bringing the change up to date with release: running")
         );
     }
