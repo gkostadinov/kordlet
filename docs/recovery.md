@@ -62,6 +62,12 @@ up a checkout and installed dependencies, and their edits to shared files then
 needed combining. A planner that still returns several parts gets them merged
 into one step, in dependency order. Parts that need different machines stay
 separate, and a project with `parallel_steps: true` keeps every planned step.
+An implementation is asked to end its final response with one line, `Status: done` or `Blocked: <what stopped
+it>`. One that changed nothing and ends `Blocked:` (or says in its last paragraph that it could not proceed) fails
+as `agent_blocked` with its own report kept: a verification that could not reach its tools, data or screen stops
+with its reasons instead of counting as done. Recovery treats it as a step that made no progress: it retries the step
+twice, then plans again with the report in hand, and stops for the owner when that does not help.
+
 Implementation steps get `implement_timeout_s` (default 3600, or the project's
 `timeout_s` when that is longer). The owner sets both under Time limits on the
 project's Edit page, and the project list shows them.

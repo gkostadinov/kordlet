@@ -86,7 +86,7 @@ and not replayed, because a candidate cannot change it; the decision says so rat
 | Incident | Checked | Held by the build today |
 |---|---|---|
 | A run that collects zero tests is a failure | Invariant | Partly: a non-zero exit fails the test stage and an oracle that ran no check is unscored; a runner that exits 0 having collected nothing is not caught |
-| Exit code 0 with a blocked final message is a failure | Invariant | Not yet: no stage reads the final message (caught only where nothing changed) |
+| Exit code 0 with a blocked final message is a failure | Invariant | Partly: every implementation is asked to end with `Status: done` or `Blocked: <what stopped it>` (BLOCKED-REPORT-01), and one that changed nothing and ends blocked, or says so in its last paragraph, fails as `agent_blocked`; a session that changed files and says it was blocked still counts |
 | A sandbox denial that produced no edits is a failure | Invariant | Partly: template runs and gate replays refuse an unchanged base; the parity pipeline tests and reviews it |
 | An unchanged base is not a completed change | Invariant | Partly: as above |
 | Mocked captures are labelled as such | Invariant | Yes: the capture label comes from the project profile, never from a model |

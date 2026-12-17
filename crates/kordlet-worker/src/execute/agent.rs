@@ -104,6 +104,12 @@ pub const MAX_PROMPT: usize = 30_000;
 /// What a session's preamble says of its directory. The session starts in the job's worktree, and an agent that does
 /// not know it starts every shell command with `cd <worktree> &&`, which is all the board's one-line row then shows.
 pub const SESSION_CWD: &str = "Your shell starts in this job's worktree: run commands there without a cd to it first.";
+/// BLOCKED-REPORT-01: what an implementation session is asked to end with, so [`blocked_report`] reads a final status
+/// line instead of guessing from prose. A verification that could not verify reported "Validation blocked" at the
+/// top of a long report whose last paragraph was clean-up notes, and the step counted as done.
+pub const IMPLEMENT_STATUS: &str = "End your final response with one plain line, without formatting: Status: done when \
+     everything the task asks for is done, or Blocked: <what stopped you> when any part of it could not be done (a \
+     missing tool, access, data or prerequisite). Write Blocked only for what you could not do.\n";
 /// The longest a stage may run (v1 `min(14400, ...)`).
 pub const MAX_TIMEOUT_S: f64 = 14_400.0;
 
@@ -3589,6 +3595,7 @@ impl WorkerHost {
             ));
         }
         if stage == "implement" {
+            preamble.push_str(IMPLEMENT_STATUS);
             let unfinished = format!("Kordlet: {} (unfinished)", job.id);
             let range = format!("{base}..HEAD");
             if git
@@ -12976,6 +12983,68 @@ exit $fail
             assert_eq!(super::blocked_report(text), None, "{text}");
         }
         assert_eq!(super::blocked_report(""), None);
+    }
+
+    // BLOCKED-REPORT-01: every implementation session is asked to end with a status line, in the preamble before the
+    // task, so what stopped it is read from that line and not guessed from its prose.
+    #[test]
+    fn an_implementation_is_asked_to_end_with_a_status_line() {
+        let rig = rig(
+            Script {
+                write: vec![("feature.txt".into(), "done\n".into())],
+                text: "Implemented.\n\nStatus: done".into(),
+                session_id: Some(session_id()),
+                ..Script::default()
+            },
+            |_| {},
+        );
+        let out = rig.run(rig.job("implement", json!({})));
+        assert_eq!(out["ok"], true, "{out}");
+        let seen = rig.drivers.seen.lock().unwrap();
+        let prompt = &seen[0].prompt;
+        let at = prompt
+            .find(IMPLEMENT_STATUS)
+            .expect("the preamble asks for a status line");
+        assert!(at > prompt.find("\nStage: implement\n").unwrap(), "{prompt}");
+    }
+
+    // BLOCKED-REPORT-01: a verification that changed nothing and reports at length that it could not verify, ending
+    // with the status line it was asked for, fails as blocked with its own words kept; the same report ending
+    // `Status: done` completes. Before, its "Validation blocked." headline sat far above a clean-up paragraph and the
+    // step counted as done.
+    #[test]
+    fn a_verification_that_ends_blocked_fails_and_one_that_ends_done_completes() {
+        let report = "**Validation blocked.** I built the engine and reviewed the source, but could not run the \
+                      desktop workflow.\n\n| Feature | Result |\n|---|---|\n| Export | Engine capability confirmed, UI \
+                      blocked |\n\n- The sample folder is missing.\n- The computer-use tool is not available in this \
+                      session.\n\nThe repository remains clean. All processes I started have stopped.\n\n";
+        let blocked = rig(
+            Script {
+                text: format!("{report}Blocked: the computer-use tool is not available in this session"),
+                session_id: Some(session_id()),
+                ..Script::default()
+            },
+            |_| {},
+        );
+        let base = blocked.repo.head();
+        let result = blocked.run(blocked.job("implement", json!({})));
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(result["error"], "agent_blocked");
+        assert_eq!(result["data"]["failure_code"], "code.no_progress");
+        assert_eq!(result["data"]["git"]["head"], json!(base), "{result}");
+        let summary = result["summary"].as_str().unwrap();
+        assert!(summary.contains("The sample folder is missing."), "{summary}");
+
+        let done = rig(
+            Script {
+                text: format!("{report}Status: done"),
+                session_id: Some(session_id()),
+                ..Script::default()
+            },
+            |_| {},
+        );
+        let result = done.run(done.job("implement", json!({})));
+        assert_eq!(result["ok"], true, "{result}");
     }
 
     // Incident `blocked-final-message`: an implementation session that exits 0 and leaves its source tree its base's

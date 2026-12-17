@@ -1,0 +1,6 @@
+# Every implementation session is asked to end with a status line, so a step that could not do its task (a
+# verification without its tools or data) fails as blocked instead of counting as done.
+package = "BLOCKED-REPORT-01"
+
+[added]
+kordlet-worker = 2
