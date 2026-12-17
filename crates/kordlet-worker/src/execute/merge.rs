@@ -728,9 +728,13 @@ fn run_checked(host: &dyn StageHost, job: &Job, emit: &dyn Fn(&str, Value)) -> R
                 &plan,
                 "CI changed with an unverified source or destination; reconcile publication",
             )?;
+            // The controller repairs CI only from a receipt GitHub confirmed for the tested checkpoint
+            // (`ci_recovery::validate_controller`): the failure read through the GitHub API, and the tested source.
             let mut data = json!({"commands": [merge_command_record(&plan, 0, None)],
+                "git": {"base_commit": plan.base, "head": plan.head},
                 "failure": failure_extra("publication", "ci_failed")});
             data["ci_failure"] = serde_json::to_value(&failure).unwrap_or(Value::Null);
+            data["ci_failure"]["verified_via"] = json!("github_api");
             Ok(result(
                 false,
                 "GitHub confirmed failed CI on the exact open PR; bounded diagnosis is recorded for enrolled recovery.",
@@ -1546,6 +1550,83 @@ mod tests {
         assert!(merged.ok, "{}", merged.summary);
         assert_eq!(merged.extra["data"]["merge"]["pr_number"], 1);
         assert_eq!(merged.extra["data"]["merge"]["verified_via"], "github_api");
+    }
+
+    // CI-RECEIPT-01: a managed merge whose pull request's checks fail reports the receipt the controller repairs CI
+    // from: the failure confirmed through the GitHub API and the tested checkpoint, so CI auto-fix starts instead of
+    // the card stopping for the owner with "CI recovery requires independent worker verification".
+    #[test]
+    fn failed_checks_of_a_managed_merge_are_reported_for_ci_auto_fix() {
+        let grant = json!([
+            "@python",
+            "/opt/merge_github_pr.py",
+            "--allow-unprotected",
+            "--defer-pending",
+            "--wait-seconds",
+            "0"
+        ]);
+        let managed = json!({"merge_commands": [["@adapter:github-merge"]], "merge_policy": "pull_request",
+            "github_repo": REPO, "merge_enabled": true, "merge_branches": ["main"], "default_branch": "main",
+            "command_adapters": {"github-merge": grant}});
+        let dir = tempfile::tempdir().expect("temp dir");
+        let spec = RepoSpec {
+            name: "demo".into(),
+            branch: "main".into(),
+            files: [("a.txt".to_string(), "one".to_string())].into(),
+            commits: Vec::new(),
+        };
+        let repo = FixtureRepo::create(dir.path(), &spec).expect("fixture repository");
+        let base = repo.head().to_string();
+        std::fs::write(repo.path().join("b.txt"), "two").expect("write");
+        vcs(repo.path(), &["add", "-A"]);
+        vcs(repo.path(), &["commit", "-q", "-m", "change"]);
+        let head = vcs(repo.path(), &["rev-parse", "HEAD"]);
+        let evidence = dir.path().join("evidence");
+        std::fs::create_dir_all(&evidence).expect("evidence");
+        let protection = json!({"required_status_checks": {"strict": true, "contexts": ["CI"]},
+            "enforce_admins": {"enabled": true}, "allow_force_pushes": {"enabled": false}});
+        let check = |status: &str, conclusion: Value| json!([{"id": 5, "name": "CI", "head_sha": head, "status": status, "conclusion": conclusion}]);
+        let model = json!({"default_branch": "main", "bare": repo.origin(), "pulls": [],
+            "branches": {"main": {"sha": base, "protected": true, "protection": protection}},
+            "pull_defaults": {"mergeable": false, "mergeable_state": "blocked"},
+            "checks": {head.clone(): check("queued", Value::Null)}});
+        let forge =
+            ForgeServer::start(&dir.path().join("forge"), &json!({"repos": {REPO: model}})).expect("forge starts");
+        let host = TestHost {
+            checkout: repo.path().to_path_buf(),
+            origin: repo.origin().to_path_buf(),
+            evidence,
+            gh: forge.gh().to_path_buf(),
+        };
+        let emit = |_: &str, _: Value| {};
+        let managed_job = |extra: Value| {
+            let mut job = job(&head, &base, "main", extra);
+            job["project_config"] = managed.clone();
+            job["ci_autofix"] = json!(true);
+            Job::from_claim(job).expect("a claimed job")
+        };
+        let pending = execute(&host, &managed_job(json!({})), &emit);
+        assert_eq!(pending.extra["error"], "publication_pending", "{}", pending.summary);
+        forge
+            .patch(&json!({"repos": {REPO: {"checks": {head.clone(): check("completed", json!("failure"))}}}}))
+            .expect("the checks fail");
+        let poll = managed_job(json!({"publication_pending": pending.extra["data"]["publication_pending"].clone()}));
+        let failed = execute(&host, &poll, &emit);
+        assert!(!failed.ok);
+        assert_eq!(failed.extra["error"], "ci_failed", "{}", failed.summary);
+        let data = &failed.extra["data"];
+        assert_eq!(data["ci_failure"]["verified_via"], "github_api");
+        assert_eq!(data["ci_failure"]["pr_number"], 1);
+        assert_eq!(data["ci_failure"]["head"], head.as_str());
+        assert_eq!(data["git"], json!({"base_commit": base, "head": head}));
+        assert_eq!(
+            data["commands"],
+            json!([{"argv": ["@adapter:github-merge"], "returncode": 0, "error": null}])
+        );
+        assert!(
+            forge.mutations().iter().all(|m| !m.path.ends_with("/merge")),
+            "nothing is merged"
+        );
     }
 
     // IDEAS-01: an idea publication needs GitHub in both enrollments. A card lands only in an idea branch that is no

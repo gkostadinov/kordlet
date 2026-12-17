@@ -1,0 +1,6 @@
+# A managed merge whose pull request fails its checks reports the failure GitHub confirmed and the tested checkpoint,
+# so CI auto-fix starts instead of the card stopping for the owner.
+package = "CI-RECEIPT-01"
+
+[added]
+kordlet-worker = 1
