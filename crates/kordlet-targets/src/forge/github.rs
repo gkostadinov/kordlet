@@ -64,6 +64,10 @@ const BOUND: usize = 2 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(60);
 /// How long a pull request that is neither clean nor visibly waiting is read again before a publication fails.
 const SETTLE: Duration = Duration::from_secs(60);
+/// NEW-TARGET-BRANCH-01: how many times, and how far apart, a destination GitHub does not show right after its
+/// creation is read again before it counts as not created.
+const CREATED_READS: usize = 2;
+const CREATED_READ_PAUSE: Duration = Duration::from_secs(2);
 
 /// The clock and the pause of a publication's wait loop; tests advance a manual one.
 pub trait Pacer {
@@ -1038,8 +1042,8 @@ impl GitHubForge {
     /// a destination that exists is left as it is, and GitHub refuses a reference that exists (a publication that
     /// created it meanwhile), so a branch is never moved. Whatever GitHub answers, the destination is read back:
     /// at the head it was created from, its receipt is written for the controller (whichever publication created it);
-    /// at another head it is published as any destination (a moved one is recorded as moved); missing, nothing is
-    /// published.
+    /// at another head it is published as any destination (a moved one is recorded as moved); missing after a few
+    /// reads (GitHub may not show a branch at once), nothing is published.
     fn create_target(&self, from: &str) -> Result<(), MergeBlocked> {
         let spec = &self.spec;
         if self.destination_head(&spec.target)?.is_some() {
@@ -1066,7 +1070,15 @@ impl GitHubForge {
             Some(&json!({"ref": format!("refs/heads/{}", spec.target), "sha": origin})),
             Some("POST"),
         );
-        match self.destination_head(&spec.target)? {
+        let mut current = self.destination_head(&spec.target)?;
+        for _ in 0..CREATED_READS {
+            if current.is_some() {
+                break;
+            }
+            self.pacer.pause(CREATED_READ_PAUSE);
+            current = self.destination_head(&spec.target)?;
+        }
+        match current {
             Some(current) if current == origin => self.evidence.write(
                 CREATED_RECEIPT,
                 &json!({"target_branch": spec.target, "from_branch": from, "commit": origin,
@@ -2146,6 +2158,26 @@ mod tests {
         assert_eq!(failed.mutations(), vec!["POST /repos/acme/demo/git/refs"]);
         assert!(!failed.bare_has("releases/v1.8.0") && !failed.bare_has("codex/kordlet/run-1"));
         assert!(failed.receipt(CREATED_RECEIPT).is_none());
+
+        // GitHub does not show the new branch at once: it is read again, found and published into.
+        let late = rig(|model, _, _| protect_new_branches(model));
+        late.forge
+            .patch(
+                &json!({"script": [{"match": "GET /repos/acme/demo/branches/releases%2Fv1.8.0",
+            "responses": [{"status": 404, "body": {"message": "Branch not found"}},
+                          {"status": 404, "body": {"message": "Branch not found"}}, {"pass": true}]}]}),
+            )
+            .expect("scripted");
+        let Publication::Merged(_) = creating(&late, "releases/v1.8.0")
+            .publish(PublishOptions::default())
+            .expect("publishes")
+        else {
+            panic!("expected a merge");
+        };
+        assert_eq!(
+            late.receipt(CREATED_RECEIPT).expect("read again")["commit"],
+            json!(late.base)
+        );
     }
 
     // EMPTY-TARGET-PR-01 and PR-BRANCH-NAME-01: a pull-request-only publication pushes the tested head to the run's

@@ -1,0 +1,9 @@
+# Rust tests added by work package NEW-TARGET-BRANCH-REVIEW-01 (review of NEW-TARGET-BRANCH-01: an idea's finish card
+# into a named branch that does not exist yet waits at Done with a plain reason; a creation receipt that is not exact
+# is dropped and never fails a merge, and one whose destination another merge moved is still recorded; a merge GitHub
+# confirmed into a named branch records it when no creation receipt came back; naming branches alone never drops a
+# merge branch or changes the default target), per crate. See docs/kanban.md.
+package = "NEW-TARGET-BRANCH-REVIEW-01"
+
+[added]
+kordlet-domain = 3

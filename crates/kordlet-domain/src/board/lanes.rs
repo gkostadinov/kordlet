@@ -519,6 +519,24 @@ fn review(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) 
     )
 }
 
+/// NEW-TARGET-BRANCH-01: the branch a merge of `card` creates its missing target from: only a plain merge (a target
+/// named, neither a card of an idea nor an idea's finish) into a merge branch the owner named, while it does not exist
+/// ([`crate::projects::new_branch_source`]). An idea publishes into a target that exists, so its cards and its finish
+/// card wait for the branch as any other target.
+fn creates_target_from(view: &dyn View, project: &Map<String, Value>, run: &Value, card: &Value) -> Option<String> {
+    let target = card
+        .get("target_branch")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())?;
+    let idea = crate::idea_finish::of_card(view, card).is_some()
+        || crate::idea_finish::belongs_to_finish(view, run, card)
+        || crate::idea_finish::finish_of_run(view, run).is_some();
+    if idea {
+        return None;
+    }
+    crate::projects::new_branch_source(project, target)
+}
+
 /// v1 `_merge` (`board.py:642-655`).
 fn merge(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) -> Result<(), Rejection> {
     let run = work.run(run_id).ok_or(Rejection::NotFound)?;
@@ -616,12 +634,7 @@ fn merge(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) -
     }
     // NEW-TARGET-BRANCH-01: a plain merge into a merge branch the owner named, before it exists, creates it from the
     // default branch's head first; the worker does that only for a branch still missing, and never moves one.
-    if !pr_only
-        && mode.is_none()
-        && let Some(from) = target
-            .as_str()
-            .and_then(|t| crate::projects::new_branch_source(&project, t))
-    {
+    if let Some(from) = creates_target_from(&work.view(), &project, &run_value, &card_value) {
         job.insert(kordlet_types::link::CREATE_TARGET_FROM_KEY.to_string(), json!(from));
     }
     let mut requirements = job
@@ -1078,14 +1091,23 @@ fn to_stage(seams: &dyn Seams, work: &mut Work<'_, '_>, card_id: &str, lane: &st
             // EMPTY-TARGET-PR-01: a card without a target opens its pull request into the branch its source came from,
             // which must exist as a target would; when that branch is unknown, `merge_reason` says so below.
             // IDEAS-01: a live idea branch need not exist on GitHub yet: the first card's publication creates it.
-            // NEW-TARGET-BRANCH-01: nor a merge branch the owner named before it existed: the merge creates it.
+            // NEW-TARGET-BRANCH-01: nor a merge branch the owner named before it existed, for a plain merge, which
+            // creates it; an idea's card or finish card into it waits until it exists, and says so.
+            let policy = completion::project_of(work, &raw)?;
             let checked = if target.is_empty() {
-                let policy = completion::project_of(work, &raw)?;
-                crate::publication::authority::pull_request_base(&Value::Object(policy), &Value::Object(run.clone()))
+                crate::publication::authority::pull_request_base(
+                    &Value::Object(policy.clone()),
+                    &Value::Object(run.clone()),
+                )
             } else {
-                let policy = completion::project_of(work, &raw)?;
                 let created_by_merge = crate::ideas::is_idea_branch(&policy, &target)
-                    || crate::projects::new_branch_source(&policy, &target).is_some();
+                    || creates_target_from(
+                        &work.view(),
+                        &policy,
+                        &Value::Object(run.clone()),
+                        &Value::Object(raw.clone()),
+                    )
+                    .is_some();
                 (!created_by_merge).then_some(target)
             };
             if let Some(target) = checked {
@@ -1094,6 +1116,11 @@ fn to_stage(seams: &dyn Seams, work: &mut Work<'_, '_>, card_id: &str, lane: &st
                         list.iter()
                             .any(|b| b.get("name").and_then(Value::as_str) == Some(target.as_str()))
                     });
+                if !verified && crate::projects::new_branch_source(&policy, &target).is_some() {
+                    return bad(&format!(
+                        "{target} does not exist yet; a plain card's merge creates it, and an idea publishes into it once it exists"
+                    ));
+                }
                 if !verified {
                     return bad("Requested target branch could not be verified through GitHub");
                 }

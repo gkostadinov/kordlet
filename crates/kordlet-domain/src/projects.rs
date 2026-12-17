@@ -2578,56 +2578,37 @@ const CREATED_RECEIPT_SKEW_S: f64 = 60.0;
 /// How old a branch creation receipt may be when its step's start is unknown, in seconds.
 const CREATED_RECEIPT_AGE_S: f64 = 600.0;
 
-/// The receipt of a created target branch in a merge result (`data.branch_created`), checked exactly: only for a merge
-/// step that carried `create_target_from`, with exactly the fields `target_branch` (the step's), `from_branch` (the
-/// step's `create_target_from`, the project's default branch and the named branch's source), `commit` (40 lowercase
-/// hexadecimal digits; a moved destination's `target_head` must be the same commit), `observed_at` (seconds since
-/// the epoch, read during this attempt: after the step started, as the merge may then wait for checks, else at most
-/// ten minutes ago) and `verified_via` (`github_api`). `Ok(None)` when the result has no receipt;
-/// else the project, the branch and the creation to record. An error is invalid publication evidence.
-pub fn check_branch_created(
-    view: &dyn View,
-    config: &Config,
-    step: &crate::entities::step::Step,
-    result: &Map<String, Value>,
+/// The receipt of a created target branch in a merge result (`data.branch_created`), when it is exact: only for a
+/// merge step that carried `create_target_from`, with exactly the fields `target_branch` (the step's), `from_branch`
+/// (the step's `create_target_from`, the project's default branch and the named branch's source), `commit` (40
+/// lowercase hexadecimal digits), `observed_at` (seconds since the epoch, read during this attempt: after the step
+/// started, as the merge may then wait for checks, else at most ten minutes ago) and `verified_via` (`github_api`).
+/// The branch it names, and the creation to record. A receipt that is not exact proves nothing and is dropped: it
+/// never fails a merge, which may have published already (a destination another merge moved after this one created
+/// it, a worker clock that runs behind).
+fn created_receipt(
+    job: &Value,
+    policy: &Map<String, Value>,
+    data: &Map<String, Value>,
     now: TsUs,
-) -> Result<Option<(String, String, Value)>, String> {
+) -> Option<(String, Value)> {
     use kordlet_types::link::{BRANCH_CREATED_KEY, CREATE_TARGET_FROM_KEY};
-    let data = result.get("data").and_then(Value::as_object);
-    let Some(receipt) = data.and_then(|d| d.get(BRANCH_CREATED_KEY)) else {
-        return Ok(None);
-    };
-    let mismatch = || "The created branch receipt does not match this publication".to_string();
-    let job = crate::entities::run::V1Entity::to_v1(step);
-    let target = job.get("target_branch").and_then(Value::as_str).ok_or_else(mismatch)?;
-    let from = job
-        .get(CREATE_TARGET_FROM_KEY)
-        .and_then(Value::as_str)
-        .ok_or_else(mismatch)?;
+    let target = job.get("target_branch").and_then(Value::as_str)?;
+    let from = job.get(CREATE_TARGET_FROM_KEY).and_then(Value::as_str)?;
     let wanted = ["target_branch", "from_branch", "commit", "observed_at", "verified_via"];
-    let fields = receipt
+    let fields = data
+        .get(BRANCH_CREATED_KEY)?
         .as_object()
-        .filter(|m| m.len() == wanted.len() && wanted.iter().all(|k| m.contains_key(*k)))
-        .ok_or_else(mismatch)?;
-    let commit = fields
-        .get("commit")
-        .and_then(Value::as_str)
-        .filter(|c| c.len() == 40 && c.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-        .ok_or_else(mismatch)?;
+        .filter(|m| m.len() == wanted.len() && wanted.iter().all(|k| m.contains_key(*k)))?;
+    let commit = fields.get("commit").and_then(Value::as_str).filter(|c| is_commit(c))?;
     let text = |key: &str| fields.get(key).and_then(Value::as_str);
     if text("target_branch") != Some(target)
         || text("from_branch") != Some(from)
         || text("verified_via") != Some("github_api")
     {
-        return Err(mismatch());
+        return None;
     }
-    // A destination that moved is the created branch at the default branch's newer head.
-    if let Some(destination) = data.and_then(|d| d.get("destination"))
-        && destination.get("target_head").and_then(Value::as_str) != Some(commit)
-    {
-        return Err(mismatch());
-    }
-    let observed = fields.get("observed_at").and_then(Value::as_f64).ok_or_else(mismatch)?;
+    let observed = fields.get("observed_at").and_then(Value::as_f64)?;
     let seconds = |ts: TsUs| ts.0 as f64 / 1_000_000.0;
     let started = job
         .get("started_at")
@@ -2636,39 +2617,80 @@ pub fn check_branch_created(
         .map(seconds);
     let earliest = started.unwrap_or(seconds(now) - CREATED_RECEIPT_AGE_S) - CREATED_RECEIPT_SKEW_S;
     if !(earliest..=seconds(now) + CREATED_RECEIPT_SKEW_S).contains(&observed) {
-        return Err("The created branch observation is not from this attempt".to_string());
+        return None;
     }
-    let project_id = job
-        .get("project")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let policy = config::effective_project(view, config, &project_id)
-        .map(|p| crate::entities::run::V1Entity::to_v1(&p))
-        .map_err(|_| mismatch())?;
-    let policy = policy.as_object().ok_or_else(mismatch)?;
-    let entry = new_branch(policy, target).ok_or_else(mismatch)?;
+    let entry = new_branch(policy, target)?;
     if entry.get("from").and_then(Value::as_str) != Some(from) || default_branch_of(policy).as_deref() != Some(from) {
-        return Err(mismatch());
+        return None;
     }
     let at = support::v1_timestamp(TsUs((observed * 1_000_000.0) as i64));
-    Ok(Some((
-        project_id,
-        target.to_string(),
-        json!({"commit": commit, "observed_at": at}),
-    )))
+    Some((target.to_string(), json!({"commit": commit, "observed_at": at})))
 }
 
-/// Records a valid creation receipt of a merge result on the project's named branch (`created`), once, with the
-/// event `project.branch_created`: runs into the branch then start from it. Nothing for any other result, a project
-/// the owner does not manage here, or a branch whose creation is recorded already.
+/// A merge that GitHub confirmed into its target (`data.merge`: merged, the step's target, a merged pull request of
+/// the project's repository or an enrolled direct fast-forward, `verified_via` `github_api`, a full merge commit)
+/// shows the target exists, whoever created it: a merge whose creation receipt was lost (a creation another attempt
+/// made, or one whose answer did not come back) records the branch from it, at its merge commit, read now.
+fn merged_into(
+    job: &Value,
+    policy: &Map<String, Value>,
+    result: &Map<String, Value>,
+    data: &Map<String, Value>,
+    now: TsUs,
+) -> Option<(String, Value)> {
+    let target = job.get("target_branch").and_then(Value::as_str)?;
+    let receipt = data.get("merge")?;
+    let commit = receipt
+        .get("merge_commit")
+        .and_then(Value::as_str)
+        .filter(|c| is_commit(c))?;
+    let proven = result.get("ok") == Some(&Value::Bool(true))
+        && receipt.get("merged") == Some(&Value::Bool(true))
+        && receipt.get("target_branch").and_then(Value::as_str) == Some(target)
+        && crate::publication::authority::merge_proof_verified(&Value::Object(policy.clone()), receipt);
+    (proven && new_branch(policy, target).is_some()).then(|| {
+        (
+            target.to_string(),
+            json!({"commit": commit, "observed_at": support::v1_timestamp(now)}),
+        )
+    })
+}
+
+/// A full commit name: 40 lowercase hexadecimal digits.
+fn is_commit(text: &str) -> bool {
+    text.len() == 40 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// What a merge result proves about its target, a merge branch the owner named: its exact creation receipt, else a
+/// merge GitHub confirmed into it. The project, the branch and the creation to record; `None` for anything else.
+fn branch_creation(
+    view: &dyn View,
+    config: &Config,
+    step: &crate::entities::step::Step,
+    result: &Map<String, Value>,
+    now: TsUs,
+) -> Option<(String, String, Value)> {
+    let data = result.get("data").and_then(Value::as_object)?;
+    let job = crate::entities::run::V1Entity::to_v1(step);
+    let project_id = job.get("project").and_then(Value::as_str)?.to_string();
+    let policy = config::effective_project(view, config, &project_id)
+        .map(|p| crate::entities::run::V1Entity::to_v1(&p))
+        .ok()?;
+    let policy = policy.as_object()?;
+    let (branch, created) =
+        created_receipt(&job, policy, data, now).or_else(|| merged_into(&job, policy, result, data, now))?;
+    Some((project_id, branch, created))
+}
+
+/// Records what a merge result proves about its target ([`branch_creation`]) on the project's named branch
+/// (`created`), once, with the event `project.branch_created`: runs into the branch then start from it. Nothing for any
+/// other result, a project the owner does not manage here, or a branch whose creation is recorded already.
 pub fn record_branch_created(
     ctx: &mut Ctx<'_>,
     step: &crate::entities::step::Step,
     result: &Map<String, Value>,
 ) -> Vec<NewEvent> {
-    let Ok(Some((project_id, branch, created))) = check_branch_created(ctx.view, ctx.config, step, result, ctx.now)
-    else {
+    let Some((project_id, branch, created)) = branch_creation(ctx.view, ctx.config, step, result, ctx.now) else {
         return Vec::new();
     };
     let mut definitions = match ctx.view.setting(MANAGED_PROJECTS) {
@@ -2714,7 +2736,7 @@ pub fn record_branch_created(
 /// NEW-TARGET-BRANCH-01: `new_branches` names merge branches that do not exist yet ([`new_branch_names`]). Each
 /// becomes a source branch and a merge branch, only when the publisher's private scope lists it, as any merge branch;
 /// `branches` keeps refusing a branch the project does not enroll. Named without a mode, the project keeps its mode,
-/// publisher and protection.
+/// publisher and protection, and every merge branch and the default target it has: naming branches only adds them.
 fn apply_publication(
     draft: &Draft<'_>,
     project_id: &str,
@@ -2850,6 +2872,15 @@ fn apply_publication(
             list
         }
     };
+    // NEW-TARGET-BRANCH-01: naming new branches alone only adds them: it keeps every merge branch the project has, so
+    // a publisher whose scope would drop one is passed over, and none that keeps them all refuses the change.
+    let names_only = new_branches_only(value);
+    let current: Vec<String> = project
+        .get("merge_branches")
+        .filter(|v| truthy(v))
+        .map(support::strings)
+        .unwrap_or_default();
+    let mut would_drop = false;
     let mut chosen: Option<(String, String, Vec<String>)> = None;
     for worker_id in candidates {
         let worker = view.worker(&worker_id).map(|w| w.to_v1()).unwrap_or(Value::Null);
@@ -2882,6 +2913,10 @@ fn apply_publication(
                 if !named.iter().all(|b| allowed.contains(b)) {
                     continue;
                 }
+                if names_only && !current.iter().all(|b| allowed.contains(b)) {
+                    would_drop = true;
+                    continue;
+                }
                 let prior: Vec<String> = match project.get("merge_branches").filter(|v| truthy(v)) {
                     Some(list) => support::strings(list),
                     None => allowed.clone(),
@@ -2906,6 +2941,11 @@ fn apply_publication(
         }
     }
     let Some((worker_id, policy_name, branches)) = chosen else {
+        if would_drop {
+            return Err(invalid(
+                "No fresh publisher's private scope lists the new branches with every current merge branch, so naming them would drop one; choose the publisher and merge branches with them",
+            ));
+        }
         return Err(invalid(
             "No fresh selected worker is privately authorized to publish this repository, destination and policy",
         ));
@@ -2919,6 +2959,16 @@ fn apply_publication(
         Some(b) if branches.iter().any(|x| x == b) => b.to_string(),
         _ => branches[0].clone(),
     };
+    if names_only
+        && project
+            .get("default_target_branch")
+            .and_then(Value::as_str)
+            .is_some_and(|b| b != default_target)
+    {
+        return Err(invalid(
+            "Naming new branches would change the default target branch; choose the merge branches with them",
+        ));
+    }
     if !named.is_empty() {
         enroll_new_branches(project, &named)?;
     }
@@ -6056,6 +6106,52 @@ mod publication_tests {
             refused(&mut world, json!({"new_branches": ["releases/v1.9.0"]})),
             "New merge branches need a publication mode that merges; choose one first"
         );
+    }
+
+    // NEW-TARGET-BRANCH-01: naming new branches alone only adds them. On a project with no pinned publisher whose
+    // machines enroll different branches, the first machine that lists the new branch but not every current merge
+    // branch is passed over for one that lists them all; when no fresh machine does, the change is refused and the
+    // project keeps its merge branches and default target.
+    #[test]
+    fn naming_new_branches_never_drops_a_merge_branch() {
+        let mut world = world();
+        world.worker("two", &[], &["codex"]);
+        capable(
+            &mut world,
+            "one",
+            json!([{"repo": "owner/repo", "branches": ["main", "releases/v1.8.0"], "policy": "pull_request"}]),
+        );
+        capable(
+            &mut world,
+            "two",
+            json!([{"repo": "owner/repo", "branches": ["main", "preview", "releases/v1.8.0"], "policy": "pull_request"}]),
+        );
+        let created = create(
+            &mut world,
+            json!({"mode": "auto_merge", "branches": ["preview", "main"]}),
+        )
+        .expect("created");
+        let id = created["project"]["id"].as_str().expect("an id").to_string();
+        assert_eq!(policy_of(&world, &id)["merge_branches"], json!(["preview", "main"]));
+        assert_eq!(policy_of(&world, &id)["default_target_branch"], json!("preview"));
+        // Machine "one" alone would drop `preview` (and with it the default target).
+        world.view.seen.remove("two");
+        let before = policy_of(&world, &id);
+        let refused = update_publication(&mut world, &id, json!({"new_branches": ["releases/v1.8.0"]}));
+        assert_eq!(
+            refused,
+            Err(Rejection::BadRequest(
+                "No fresh publisher's private scope lists the new branches with every current merge branch, so naming them would drop one; choose the publisher and merge branches with them".into()
+            ))
+        );
+        assert_eq!(policy_of(&world, &id), before, "a refused change changes nothing");
+        // With machine "two" online, it publishes them all.
+        world.view.seen.insert("two".to_string(), world.now);
+        update_publication(&mut world, &id, json!({"new_branches": ["releases/v1.8.0"]})).expect("named");
+        let policy = policy_of(&world, &id);
+        assert_eq!(policy["merge_branches"], json!(["preview", "main", "releases/v1.8.0"]));
+        assert_eq!(policy["default_target_branch"], json!("preview"));
+        assert!(policy.get("merge_worker").is_none(), "still no pinned publisher");
     }
 
     // PUBLISHER-ANY-01: a project without a pinned publisher is ready when one selected machine that may publish its

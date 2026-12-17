@@ -2286,6 +2286,65 @@ mod tests {
         assert_eq!(w.run_doc(&run_id)["status"], "cancelled");
     }
 
+    // NEW-TARGET-BRANCH-01: an idea into a merge branch the owner named before it existed lands its cards in the idea
+    // branch as any idea, but its finish card does not publish into the missing branch: Done says the branch does not
+    // exist yet and nothing is queued, so no pull request is opened into a base GitHub does not have. Once the branch
+    // exists, the finish card publishes the idea's pull request into it, and creates nothing.
+    #[test]
+    fn an_idea_into_a_missing_new_branch_publishes_only_once_the_branch_exists() {
+        const RELEASE: &str = "releases/v1.8.0";
+        let mut w = idea_world();
+        w.set_policy("github_repo", json!("owner/repo"));
+        w.set_policy("default_branch", json!("main"));
+        w.set_policy("merge_branches", json!(["main", BRANCH, RELEASE]));
+        w.set_policy(
+            "source_sync",
+            json!({"remote": "origin", "branches": ["main", RELEASE], "default_branch": "main"}),
+        );
+        w.set_policy("new_branches", json!({RELEASE: {"from": "main", "created": null}}));
+        set_idea(&mut w, json!({"target_branch": RELEASE}));
+        let (_, merge) = reviewed_card(&mut w, "Login form");
+        assert!(
+            merge.get(kordlet_types::link::CREATE_TARGET_FROM_KEY).is_none(),
+            "a landing creates nothing"
+        );
+        w.finish(&merge, true, "Finished", landed_receipt());
+        let finish_id = idea_doc(&w)["finish_card_id"].as_str().unwrap().to_string();
+        let job = w.claim().unwrap();
+        w.finish(&job, true, "Nothing to update", json!({}));
+        let job = w.claim().unwrap();
+        w.finish(
+            &job,
+            true,
+            "Finished",
+            json!({"commands": [{"argv": ["python3", "-m", "unittest"], "returncode": 0}]}),
+        );
+        let review = w.claim().unwrap();
+        w.finish(
+            &review,
+            true,
+            &json!({"approved": true, "summary": "Good", "pr_title": "Add login", "pr_body": "Done."}).to_string(),
+            json!({}),
+        );
+        w.advance(60);
+        w.tick();
+        assert!(w.claim().is_none(), "no publication into the missing branch");
+        let refused = w.mv(&finish_id, "done").expect_err("Done waits for the branch");
+        assert_eq!(
+            refused,
+            Rejection::BadRequest(format!(
+                "{RELEASE} does not exist yet; a plain card's merge creates it, and an idea publishes into it once it exists"
+            ))
+        );
+        // GitHub lists the branch now: the finish card publishes the idea's pull request into it.
+        w.observe_branches(&["main", BRANCH, RELEASE]);
+        w.mv(&finish_id, "done").expect("done");
+        let merge = w.claim().expect("the finish merge step");
+        assert_eq!(merge["publish_mode"], "idea_pull_request");
+        assert_eq!(merge["target_branch"], RELEASE);
+        assert!(merge.get(kordlet_types::link::CREATE_TARGET_FROM_KEY).is_none());
+    }
+
     // IDEAS-FIX-01 (12): an idea that is merged or closed keeps its settings.
     #[test]
     fn the_settings_of_a_closed_or_merged_idea_no_longer_change() {

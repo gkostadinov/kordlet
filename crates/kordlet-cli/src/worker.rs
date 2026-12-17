@@ -2213,7 +2213,10 @@ mod live {
                     }
                     // NEW-TARGET-BRANCH-01: a branch the private scope lists ahead of the controller (a new merge
                     // branch the owner has yet to name on the project) is ignored until the controller enrolls it;
-                    // it never takes the project's other branches with it.
+                    // it never takes the project's other branches with it. Every name must still be a valid one.
+                    for branch in &branches {
+                        sync::branch_name(branch).map_err(|e| e.full_code())?;
+                    }
                     let branches = self.enrolled_scope(&settings.github_repo, branches, &settings.branches);
                     let mut named = Vec::new();
                     for branch in &branches {
@@ -3027,6 +3030,9 @@ mod live {
             let local = managed.local(&entry(&["main"], &["main"])).unwrap();
             assert_eq!(local["merge_branches"], json!([]));
             assert_eq!(local["merge_enabled"], json!(false));
+            // A scope branch that is not a valid name is refused, enrolled or not.
+            let (_dir, managed) = with_scope(&["main", "releases/../v1"]);
+            assert!(managed.local(&entry(&["main"], &["main"])).is_err());
         }
     }
 }

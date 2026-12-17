@@ -90,7 +90,8 @@ The receipts and the controller's reading of the pull request are in [ideas](ide
 does not have yet; the project shows them as `new_branches: [{name, from, created, exists}]`. A merge step into one
 that does not exist yet carries `create_target_from` (the default branch); the worker creates the branch there
 before it publishes and reports `data.branch_created` `{target_branch, from_branch, commit, observed_at,
-verified_via}`, which the controller records on the project (journal kind `project.branch_created`). See
+verified_via}`, which the controller records on the project (journal kind `project.branch_created`) when it is
+exact, and otherwise drops without failing the step; a merge GitHub confirmed into the branch records it too. See
 [kanban](../kanban.md#a-merge-branch-that-does-not-exist-yet).
 
 ## Computer-use requests

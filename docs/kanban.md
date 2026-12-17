@@ -305,18 +305,23 @@ The owner names the branch once on the project, `POST /api/v1/projects/<id>` wit
   under `[managed_projects.publication."owner/repo"] branches`. A worker whose private scope lists a branch the
   controller does not enroll yet ignores that branch (it logs it once) and keeps publishing the others, so the scope
   can be extended first.
-- Naming one keeps the project's mode, publisher and protection, and is accepted while the project has work. Naming
-  it again keeps its record. The project records it as `new_branches: {"<name>": {"from": "<default branch>",
+- Naming one keeps the project's mode, publisher and protection, and is accepted while the project has work. It only
+  adds branches: on a project with no pinned publisher, the machine chosen must list the new branch and every current
+  merge branch, so none is dropped and the default target stays; when no fresh machine does, the change is refused.
+  Naming it again keeps its record. The project records it as `new_branches: {"<name>": {"from": "<default branch>",
   "created": null}}`, and the project list shows `new_branches: [{name, from, created, exists}]`.
 
 While the branch does not exist (no creation recorded, and the project's GitHub branch list does not show it), a run
-whose target it is takes its source from the default branch, and Done does not wait for GitHub to list the branch.
-The run's merge step carries `create_target_from: "<default branch>"`. The worker accepts it only for a plain merge
+whose target it is takes its source from the default branch, and a plain merge card into it goes to Done without
+waiting for GitHub to list the branch. The run's merge step carries `create_target_from: "<default branch>"`. An idea
+may target the branch too, and its cards land in the idea branch as usual; but an idea publishes only into a target
+that exists, so its finish card's Done says the branch does not exist yet until a plain card's merge has created it. The worker accepts it only for a plain merge
 (never an idea, pull-request-only or resumed pending publication) into a merge branch of its own enrollment, from the
 default branch both enrollments and GitHub name. Before it publishes, its GitHub adapter reads the destination: when
 it is missing, it creates it at the default branch's head (`POST /repos/<owner>/<repo>/git/refs`, create-only; a
 branch that exists is never moved, and an answer that GitHub refused because another publication created it first is
-settled by reading the branch again), reads it back, and reports `data.branch_created`
+settled by reading the branch again), reads it back (again, briefly, when GitHub does not show it at once), and
+reports `data.branch_created`
 `{target_branch, from_branch, commit, observed_at, verified_via: "github_api"}`. Then it publishes as usual, through a
 pull request or, where `direct_push` is enrolled, by fast-forwarding the new branch to the tested head. When the
 default branch moved past the tested base, the branch is created at its newer head and nothing is published: the
@@ -324,9 +329,13 @@ moved destination starts the linked update task, as for any destination that mov
 create the branch.
 
 The controller checks the receipt exactly (the step's target and `create_target_from`, a full commit, the GitHub API,
-read during the step's attempt, and for a moved destination its `target_head`); anything else fails the step as
-invalid worker evidence. A valid one is recorded on the project (`created: {commit, observed_at}`, journaled as
-`project.branch_created`), and from then on runs into the branch start from it. A project with the `protected_pr`
+read during the step's attempt) and records an exact one on the project (`created: {commit, observed_at}`, journaled
+as `project.branch_created`); from then on runs into the branch start from it. A receipt that is not exact (a worker
+clock running behind, say) proves nothing and is dropped: it never fails the merge, which may have published already.
+A destination another merge moved after this one created it is not a reason either: the creation is recorded and the
+moved destination starts the update task. When no receipt comes back (another attempt created the branch, or the
+creation's answer was lost), a merge into the branch that GitHub confirmed, a merged pull request or an enrolled direct
+push, records the branch at its merge commit. A project with the `protected_pr`
 policy publishes into the new branch only when the repository's own rules protect it as they protect its other merge
 branches.
 
