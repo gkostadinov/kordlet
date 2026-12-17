@@ -31,7 +31,8 @@ export function cardMenuItems(input, { onOpenPage = false, client = null } = {})
   const extra = (attention?.actions || []).filter((action) => action.path && !['retry', 'restart'].includes(action.id));
   const stoppable = !readOnly && card.run_id && (canStopRun(card) || ACTIVE.has(card.status));
   // RESTART-STEP-01: a running plan, implementation or review restarts on the current settings and keeps its work.
-  const restartable = readOnly ? [] : restartableSteps(card);
+  // With the card's run loaded, every running agent step of it is offered, not only the one the card shows.
+  const restartable = readOnly ? [] : restartableSteps(card, card.run_id ? state.runs.get(card.run_id)?.data : null);
   if (card.retry?.available || extra.length || stoppable || restartable.length) items.push('sep');
   if (card.retry?.available) items.push({ label: 'Retry ' + stageLabel(card.retry.stage || card.lane), icon: 'refresh', run: () => retryStage(card) });
   for (const action of extra) items.push({ label: action.label, icon: 'spark', run: () => runAction(action, { card, client }) });

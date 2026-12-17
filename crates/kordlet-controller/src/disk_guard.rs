@@ -32,7 +32,8 @@ pub type FreeBytes = fn(&Path) -> std::io::Result<u64>;
 pub const DISK_FULL: &str = "disk_full";
 
 /// Whether a command starts new work: submitting a run, creating or restoring a card, a brainstorm that will
-/// queue work, a claim, a retry or repair, a new project. These are refused below the free-space floor.
+/// queue work, a claim, a retry, repair or restart of a step (RESTART-STEP-01), a new project. These are refused below
+/// the free-space floor.
 pub fn starts_new_work(cmd: &Command) -> bool {
     match cmd {
         Command::Run(c) => matches!(c, run::Cmd::Submit { .. }),
@@ -42,7 +43,10 @@ pub fn starts_new_work(cmd: &Command) -> bool {
             brainstorm::Cmd::Create { .. } | brainstorm::Cmd::Commit { .. } | brainstorm::Cmd::Retry { .. }
         ),
         Command::Worker(c) => matches!(c, worker::Cmd::Claim { .. }),
-        Command::Operator(c) => matches!(c, operator::Cmd::Retry { .. } | operator::Cmd::Repair { .. }),
+        Command::Operator(c) => matches!(
+            c,
+            operator::Cmd::Retry { .. } | operator::Cmd::Repair { .. } | operator::Cmd::RestartStep { .. }
+        ),
         Command::Project(c) => matches!(c, project::Cmd::Create { .. } | project::Cmd::Import { .. }),
         _ => false,
     }
@@ -248,6 +252,15 @@ mod tests {
             data: json!({}),
         });
         assert_eq!(guard.admit(&claim), Err(SubmitError::LowDisk { free: 10, floor: 100 }));
+        // RESTART-STEP-01: a restart queues its step again, as a retry does.
+        let restart = Command::Operator(operator::Cmd::RestartStep {
+            run_id: "run-1".into(),
+            body: serde_json::Map::new(),
+        });
+        assert_eq!(
+            guard.admit(&restart),
+            Err(SubmitError::LowDisk { free: 10, floor: 100 })
+        );
         assert_eq!(guard.admit(&setting), Ok(()));
         assert!(guard.enter());
         assert!(matches!(

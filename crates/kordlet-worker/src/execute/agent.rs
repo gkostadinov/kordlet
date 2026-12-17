@@ -1609,24 +1609,54 @@ impl WorkerHost {
     /// `kordlet_types::link::RESTART_ERROR`, with the session's usage and id, and for an implementation its unfinished
     /// work committed and uploaded as the checkpoint its next attempt continues from (`data.git`, as a timed-out
     /// implementation's: the uncommitted work as a "(unfinished)" commit, else what the attempt had committed since
-    /// the run base). A plan or a review changes no file and keeps nothing. When the work cannot be kept, the answer is
-    /// a failure of its own (`restart_unkept`), not a restart: the controller then routes it as one, and the changes
-    /// stay in the worktree for inspection.
-    fn restarted(&self, stage: &str, checkout: &Checkout, ctx: &JobCtx, stopped: &JobResult) -> JobResult {
-        let mut out = JobResult::failure(&restart_summary(stage), kordlet_types::link::RESTART_ERROR);
+    /// the run base). A plan or a review changes no file and keeps nothing. `data.restart.kept` says whether every
+    /// change was kept: the changes of a merge in progress or with conflict markers never are, and the step then
+    /// restarts from its last commit.
+    ///
+    /// Two stops are failures of their own, not restarts, which the controller routes as such and whose changes stay
+    /// in the worktree for inspection: a session whose process was not seen to end (`completed_cleanup_failed`, as a
+    /// session whose cleanup failed: an implementation then waits for its outcome to be reconciled before it runs
+    /// again, and nothing a leftover process may still write is committed), and work that could not be kept
+    /// (`restart_unkept`).
+    fn restarted(&self, stage: &str, checkout: &Checkout, ctx: &JobCtx, cwd: &Path, stopped: &JobResult) -> JobResult {
+        let session = stopped.extra.get("data");
+        if stopped.extra.get("error") == Some(&json!("cancelled"))
+            && session.and_then(|d| d.get("agent_stopped")) != Some(&Value::Bool(true))
+        {
+            tracing::warn!("the restart stopped a session whose process was not seen to end; nothing is kept");
+            let mut failed = JobResult::failure(
+                "Stopped to restart on the current settings, but the agent's process was not seen to end, so nothing \
+                 was kept and the step does not restart by itself; its changes stay in the worktree for inspection.",
+                "restart_unkept",
+            );
+            data(&mut failed).insert(
+                "failure".into(),
+                json!({"category": "infrastructure", "reason": "completed_cleanup_failed",
+                       "restart": "agent_not_stopped"}),
+            );
+            return failed;
+        }
+        let mut out = JobResult::failure(&restart_summary(stage, true), kordlet_types::link::RESTART_ERROR);
         for key in ["usage", "session_id", "duration_s"] {
             if let Some(value) = stopped.extra.get(key) {
                 out.extra.insert(key.into(), value.clone());
             }
         }
-        if let Some(harness) = stopped.extra.get("data").and_then(|d| d.get("harness")) {
+        if let Some(harness) = session.and_then(|d| d.get("harness")) {
             data(&mut out).insert("harness".into(), harness.clone());
         }
+        if session.and_then(|d| d.get("agent_stopped")) == Some(&Value::Bool(true)) {
+            data(&mut out).insert("agent_stopped".into(), json!(true));
+        }
+        let mut kept_all = true;
         if stage == "implement" {
             let artifacts = self.patient(ctx);
             let kept = match checkout.keep_unfinished(&artifacts) {
                 Ok(Some(kept)) => Ok(kept),
-                Ok(None) => checkout.upload_bundle(&artifacts),
+                Ok(None) => {
+                    kept_all = !left_unkept(self.workspace.git(), cwd);
+                    checkout.upload_bundle(&artifacts)
+                }
                 Err(e) => Err(e),
             };
             match kept {
@@ -1647,8 +1677,11 @@ impl WorkerHost {
                     return failed;
                 }
             }
+            if !kept_all {
+                out.summary = restart_summary(stage, false);
+            }
         }
-        data(&mut out).insert("restart".into(), json!({"kept": stage == "implement"}));
+        data(&mut out).insert("restart".into(), json!({"kept": stage == "implement" && kept_all}));
         out
     }
 
@@ -1724,6 +1757,10 @@ impl WorkerHost {
         let emit = |kind: &str, data: Value| ctx.emit(kind, data);
         let cancel = ctx.cancel.clone();
         let cancelled_fn = move || cancel.is_cancelled();
+        // RESTART-STEP-01: the evidence commands run only after a session that finished, whose result a later restart
+        // no longer takes away: they stop for every other cause.
+        let after_session = ctx.cancel.clone();
+        let stop_after_session = move || after_session.must_stop_beyond_restart();
         let refs = self.secret_refs();
         // A test is a trusted-command stage, with no agent session. Check its owner inputs before any command runs,
         // and make their private directory readable to those commands as well as recording the usual context list.
@@ -1797,14 +1834,17 @@ impl WorkerHost {
             if let Some(rt) = &runtime {
                 data(&mut result).insert("runtime".into(), rt.public());
             }
-            if ctx.cancelled() {
-                // RESTART-STEP-01: the owner restarted the step on the current settings; it keeps its work. Its session
-                // screenshots are stored below, as for any outcome.
-                if ctx.cancel.cause() == Some(CancelCause::Restart)
-                    && kordlet_types::link::RESTARTABLE_STAGES.contains(&stage)
-                {
-                    return Ok(self.restarted(stage, &checkout, ctx, &result));
-                }
+            // RESTART-STEP-01: the owner restarted the step on the current settings; it keeps its work. Its session
+            // screenshots are stored below, as for any outcome. A session that finished before the restart reached it
+            // keeps its result: the step goes on as if no restart came, and what it still runs stops only for another
+            // cause (`must_stop_beyond_restart`).
+            let restart = ctx.cancelled()
+                && ctx.cancel.cause() == Some(CancelCause::Restart)
+                && kordlet_types::link::RESTARTABLE_STAGES.contains(&stage);
+            if restart && !result.ok {
+                return Ok(self.restarted(stage, &checkout, ctx, &cwd, &result));
+            }
+            if ctx.cancelled() && !restart {
                 if session_screenshots.is_some() {
                     // Optional evidence never turns a cancel into a failure: without a readable head nothing is stored.
                     let resulting_head = match recorded_head(&result) {
@@ -1955,7 +1995,7 @@ impl WorkerHost {
                     runtime.as_ref(),
                     dependency_python.as_deref(),
                     &commands,
-                    &cancelled_fn,
+                    &stop_after_session,
                 )? {
                     return Ok(early);
                 }
@@ -5829,9 +5869,11 @@ pub(crate) fn drive(
         loop {
             if ctx.cancelled() {
                 let _ = exec.interrupt(InterruptMode::Interrupt).await;
-                exec.close(Close::Kill).await;
+                let closed = exec.close(Close::Kill).await;
                 drain_session_screenshots(&mut stream, &mut run, computer_use, private, &refs);
                 run.error = Some("cancelled");
+                // RESTART-STEP-01: a restart keeps the work only once the session's process is known to have ended.
+                run.agent_stopped = process_ended(&closed);
                 return run;
             }
             if started.elapsed() >= deadline {
@@ -6733,12 +6775,42 @@ pub(crate) fn cancelled(summary: &str) -> JobResult {
     JobResult::failure(summary, "cancelled")
 }
 
-/// RESTART-STEP-01: what a step stopped for the owner's restart says.
-pub(crate) fn restart_summary(stage: &str) -> String {
-    match stage {
-        "implement" => "Stopped to restart on the current settings; the unfinished work is kept.".into(),
+/// RESTART-STEP-01: what a step stopped for the owner's restart says. An implementation says whether its unfinished
+/// work was kept: the changes of a merge in progress or with conflict markers never are.
+pub(crate) fn restart_summary(stage: &str, kept: bool) -> String {
+    match (stage, kept) {
+        ("implement", true) => "Stopped to restart on the current settings; the unfinished work is kept.".into(),
+        ("implement", false) => "Stopped to restart on the current settings; the changes of an unfinished merge or \
+                                 with conflict markers could not be kept, so it starts again from its last commit."
+            .into(),
         _ => "Stopped to restart on the current settings.".into(),
     }
+}
+
+/// RESTART-STEP-01: what a step the owner's restart stopped before its agent session ran says: it had no work of
+/// its own to keep.
+pub(crate) fn restart_before_session_summary(stage: &str) -> String {
+    match stage {
+        "implement" => "Stopped to restart on the current settings before its agent started; it starts again from \
+                        where its last attempt stopped."
+            .into(),
+        _ => "Stopped to restart on the current settings before its agent started.".into(),
+    }
+}
+
+/// RESTART-STEP-01: whether a checkout whose unfinished work `keep_unfinished` did not commit still holds changes it
+/// left out: a merge in progress, unresolved conflicts or staged conflict markers. A clean checkout left nothing out.
+fn left_unkept(git: &Git, cwd: &Path) -> bool {
+    let merging = git
+        .try_git(cwd, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+        .is_ok_and(|o| o.ok());
+    let unresolved = git
+        .try_git(cwd, &["diff", "--name-only", "--diff-filter=U"])
+        .is_ok_and(|o| !o.text().trim().is_empty());
+    let staged = git
+        .try_git(cwd, &["diff", "--cached", "--quiet"])
+        .is_ok_and(|o| !o.ok());
+    merging || unresolved || staged
 }
 
 /// The answer of a job cancelled while or after its stage ran. A merge or deploy keeps what its stage reported (the
@@ -7257,6 +7329,8 @@ pub(crate) mod tests {
         pub home_write: Vec<(String, String)>,
         /// What else the session does in its directory once started.
         pub act: Option<Act>,
+        /// What happens as the worker closes the session (given no directory), after its result.
+        pub close_act: Option<Act>,
         /// Tools the session uses (a `tool` entry each, by name), before its answer.
         pub tools: Vec<String>,
         pub screenshots: Vec<kordlet_exec::events::SessionScreenshot>,
@@ -7603,6 +7677,9 @@ pub(crate) mod tests {
         }
         fn close<'a>(&'a mut self, how: Close) -> BoxFut<'a, SessionRecord> {
             self.calls.lock().unwrap().push(format!("close:{how:?}"));
+            if let Some(act) = &self.script.close_act {
+                act(Path::new(""));
+            }
             let unconfirmed = self.script.close_unconfirmed;
             let hang = self.script.close_hang;
             let events = std::mem::take(&mut self.script.close_events);
@@ -9555,38 +9632,50 @@ pub(crate) mod tests {
         assert_ne!(guard.report()["state"], "in_use");
     }
 
-    // RESTART-STEP-01: the owner's restart stops a running implementation at once, not at its deadline; its unfinished
-    // changes are committed on top of the base and uploaded as the bundle the next attempt continues from, and the
-    // answer is the restart, so the controller requeues the step instead of routing a failure.
-    #[test]
-    fn an_owner_restart_stops_the_implementation_and_keeps_its_unfinished_work() {
+    /// RESTART-STEP-01: an act that restarts every job the rig's worker runs, as the owner's restart does; `slot`
+    /// names the worker once the rig is made.
+    fn restarting(slot: &Arc<Mutex<Option<std::sync::Weak<WorkerHost>>>>) -> Act {
+        let slot = slot.clone();
+        Arc::new(move |_: &Path| {
+            let host = slot.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade);
+            for (_, cancel) in host
+                .iter()
+                .flat_map(|h| h.current_ctx.lock().unwrap().clone().into_values())
+            {
+                cancel.cancel(crate::lease::CancelCause::Restart);
+            }
+        })
+    }
+
+    /// RESTART-STEP-01: an implementation of the rig the owner restarts once its session started.
+    fn restarted_implementation(write: &str) -> (Rig, String, Value) {
         let slot: Arc<Mutex<Option<std::sync::Weak<WorkerHost>>>> = Arc::default();
-        let restart = slot.clone();
         let rig = rig(
             Script {
                 hang: true,
-                write: vec![("draft.txt".into(), "half done\n".into())],
-                act: Some(Arc::new(move |_: &Path| {
-                    let host = restart.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade);
-                    for (_, cancel) in host
-                        .iter()
-                        .flat_map(|h| h.current_ctx.lock().unwrap().clone().into_values())
-                    {
-                        cancel.cancel(crate::lease::CancelCause::Restart);
-                    }
-                })),
+                write: vec![("draft.txt".into(), write.into())],
+                act: Some(restarting(&slot)),
                 ..Script::default()
             },
             |_| {},
         );
         slot.lock().unwrap().replace(Arc::downgrade(&rig.host));
-        let base = rig.repo.head();
+        let base = rig.repo.head().to_string();
         let begun = std::time::Instant::now();
         let result = rig.run(rig.job("implement", json!({"limits": {"timeout_s": 120}})));
         assert!(
             begun.elapsed() < Duration::from_secs(20),
             "stopped at once, not at the deadline"
         );
+        (rig, base, result)
+    }
+
+    // RESTART-STEP-01: the owner's restart stops a running implementation at once, not at its deadline; its unfinished
+    // changes are committed on top of the base and uploaded as the bundle the next attempt continues from, and the
+    // answer is the restart, so the controller requeues the step instead of routing a failure.
+    #[test]
+    fn an_owner_restart_stops_the_implementation_and_keeps_its_unfinished_work() {
+        let (rig, base, result) = restarted_implementation("half done\n");
         assert_eq!(
             (&result["ok"], &result["error"], &result["summary"]),
             (
@@ -9597,12 +9686,140 @@ pub(crate) mod tests {
             "{result}"
         );
         assert_eq!(result["data"]["restart"], json!({"kept": true}), "{result}");
+        assert_eq!(result["data"]["agent_stopped"], true, "{result}");
         let git = &result["data"]["git"];
         assert_eq!(git["base_commit"], json!(base), "{result}");
         assert_ne!(git["head"], json!(base), "the unfinished work was committed: {result}");
         assert_eq!(git["bundle"]["head"], git["head"], "{result}");
         assert_eq!(git["bundle"]["id"], json!("art-1"), "{result}");
         assert_eq!(rig.store.0.lock().unwrap().len(), 1, "the bundle was uploaded");
+    }
+
+    // RESTART-STEP-01: changes with conflict markers are never kept: the restart says so, and the step starts again
+    // from its last commit (here its base, so nothing is uploaded).
+    #[test]
+    fn a_restart_says_when_it_could_not_keep_every_change() {
+        let (rig, base, result) = restarted_implementation("<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n");
+        assert_eq!(
+            (&result["error"], &result["summary"]),
+            (
+                &json!(kordlet_types::link::RESTART_ERROR),
+                &json!(
+                    "Stopped to restart on the current settings; the changes of an unfinished merge or with conflict \
+                     markers could not be kept, so it starts again from its last commit."
+                )
+            ),
+            "{result}"
+        );
+        assert_eq!(result["data"]["restart"], json!({"kept": false}), "{result}");
+        assert_eq!(result["data"]["git"]["head"], json!(base), "{result}");
+        assert!(rig.store.0.lock().unwrap().is_empty(), "nothing new to upload");
+    }
+
+    // RESTART-STEP-01: a restart whose session's process was not seen to end keeps nothing and is no restart: the
+    // answer is a failure the controller routes as a session whose cleanup failed (an implementation waits for its
+    // outcome to be reconciled before it runs again), and nothing a leftover process may still write is committed or
+    // uploaded.
+    #[test]
+    fn a_restart_whose_agent_was_not_seen_to_stop_keeps_nothing() {
+        let slot: Arc<Mutex<Option<std::sync::Weak<WorkerHost>>>> = Arc::default();
+        let rig = rig(
+            Script {
+                hang: true,
+                close_unconfirmed: true,
+                write: vec![("draft.txt".into(), "half done\n".into())],
+                act: Some(restarting(&slot)),
+                ..Script::default()
+            },
+            |_| {},
+        );
+        slot.lock().unwrap().replace(Arc::downgrade(&rig.host));
+        let result = rig.run(rig.job("implement", json!({"limits": {"timeout_s": 120}})));
+        assert_eq!(
+            (&result["ok"], &result["error"]),
+            (&json!(false), &json!("restart_unkept")),
+            "{result}"
+        );
+        assert_eq!(
+            result["data"]["failure"],
+            json!({"category": "infrastructure", "reason": "completed_cleanup_failed", "restart": "agent_not_stopped"}),
+            "{result}"
+        );
+        assert!(result["data"].get("git").is_none(), "{result}");
+        assert!(rig.store.0.lock().unwrap().is_empty(), "nothing was uploaded");
+    }
+
+    // RESTART-STEP-01: a restart that arrives once the session finished, before the worker read its result, takes
+    // nothing away: the step keeps its result.
+    #[test]
+    fn a_restart_after_the_session_finished_keeps_its_result() {
+        let slot: Arc<Mutex<Option<std::sync::Weak<WorkerHost>>>> = Arc::default();
+        let rig = rig(
+            Script {
+                write: vec![("feature.txt".into(), "done\n".into())],
+                text: "Implemented.".into(),
+                session_id: Some(session_id()),
+                close_act: Some(restarting(&slot)),
+                ..Script::default()
+            },
+            |_| {},
+        );
+        slot.lock().unwrap().replace(Arc::downgrade(&rig.host));
+        let result = rig.run(rig.job("implement", json!({})));
+        assert_eq!(
+            (&result["ok"], &result["summary"]),
+            (&json!(true), &json!("Implemented.")),
+            "{result}"
+        );
+        assert!(result["data"]["git"]["bundle"].is_object(), "{result}");
+        assert!(result["data"].get("restart").is_none(), "{result}");
+    }
+
+    // RESTART-STEP-01: a restart that reaches an implementation while its evidence commands run, after its session
+    // finished, takes nothing away either: the commands run to their end and the step keeps its result. (They stopped
+    // at the restart before, and the step failed with `evidence_command_failed` and spent an attempt.)
+    #[test]
+    fn a_restart_during_the_evidence_commands_lets_the_step_finish() {
+        let rig = rig(
+            Script {
+                write: vec![("feature.txt".into(), "done\n".into())],
+                text: "Implemented.".into(),
+                session_id: Some(session_id()),
+                ..Script::default()
+            },
+            |host| host.exec = Arc::new(kordlet_targets::worktree::deps::ProcExec::default()),
+        );
+        let marks = tempfile::tempdir().unwrap();
+        let (started, go) = (marks.path().join("started"), marks.path().join("go"));
+        let mut projects = rig.host.projects();
+        projects.get_mut("demo").unwrap()["evidence_commands"] = json!([[
+            "/bin/sh",
+            "-c",
+            "touch \"$1\"; i=0; while [ ! -f \"$2\" ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done; [ -f \"$2\" ]",
+            "probe",
+            started,
+            go
+        ]]);
+        rig.host.set_projects(projects);
+        let host = rig.host.clone();
+        let restarter = std::thread::spawn(move || {
+            let begun = std::time::Instant::now();
+            while !started.exists() && begun.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            for (_, cancel) in host.current_ctx.lock().unwrap().clone().into_values() {
+                cancel.cancel(crate::lease::CancelCause::Restart);
+            }
+            // Long enough for a command stopped at the restart to have been stopped.
+            std::thread::sleep(Duration::from_millis(500));
+            std::fs::write(&go, "").unwrap();
+        });
+        let result = rig.run(rig.job("implement", json!({})));
+        restarter.join().unwrap();
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["data"]["evidence_commands"][0]["returncode"], 0, "{result}");
+        assert!(result["data"]["git"]["bundle"].is_object(), "{result}");
+        assert!(result["data"].get("restart").is_none(), "{result}");
     }
 
     // A controller's cancel during a computer-use session gives the screen back like any end of the session.

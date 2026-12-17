@@ -1804,50 +1804,77 @@ impl Linked {
             .or_else(|| frame.data.get("step_id"))
             .and_then(Value::as_str);
         let held = self.held.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(h) = job.and_then(|j| held.get(j)) else {
-            return;
-        };
-        // A frame that names an attempt is about that attempt only.
-        if frame
-            .data
-            .get("attempt")
-            .and_then(Value::as_i64)
-            .is_some_and(|attempt| attempt != h.attempt)
-        {
-            return;
-        }
-        match frame.kind.as_str() {
-            // RESTART-STEP-01: a cancel that says `restart` stops the job and keeps its work.
-            "cancel" if restart_asked(&frame.data) => h.cancel.cancel(CancelCause::Restart),
-            "cancel" => h.cancel.cancel(CancelCause::Controller),
-            "steer" => match frame.data.get("steer") {
-                Some(list) => h.inbox.offer(Some(list)),
-                None => h.inbox.offer(Some(&json!([frame.data]))),
-            },
-            _ => {}
+        if let Some(h) = job.and_then(|j| held.get(j)) {
+            apply_held(h, frame);
         }
     }
 }
 
-/// RESTART-STEP-01: a restartable job the owner's restart stopped before its session ran answers the bare cancel
-/// (`error: "cancelled"`): the executor answers the restart itself once a session ran, with the work it kept. With no
-/// session there was no work to keep, so the job answers the restart, and the step goes back to the queue from the
-/// checkpoint it started from. Every other answer is left as it is.
-fn restart_before_session(job: &Job, cancel: &CancelSignal, result: JobResult) -> JobResult {
-    if cancel.cause() != Some(CancelCause::Restart)
+/// A frame down applied to the held job it names: `cancel` stops it, for the owner's restart when the frame says
+/// `restart` (RESTART-STEP-01), and `steer` reaches its inbox. A frame that names an attempt is about that attempt
+/// only.
+fn apply_held(h: &HeldJob, frame: &DownFrame) {
+    if frame
+        .data
+        .get("attempt")
+        .and_then(Value::as_i64)
+        .is_some_and(|attempt| attempt != h.attempt)
+    {
+        return;
+    }
+    match frame.kind.as_str() {
+        // RESTART-STEP-01: a cancel that says `restart` stops the job and keeps its work.
+        "cancel" if restart_asked(&frame.data) => h.cancel.cancel(CancelCause::Restart),
+        "cancel" => h.cancel.cancel(CancelCause::Controller),
+        "steer" => match frame.data.get("steer") {
+            Some(list) => h.inbox.offer(Some(list)),
+            None => h.inbox.offer(Some(&json!([frame.data]))),
+        },
+        _ => {}
+    }
+}
+
+/// RESTART-STEP-01: a restartable job the owner's restart stopped outside its agent session (before the session ran:
+/// while it waited for its turn, prepared its workspace or runtime, or set up its dependencies) answers the failure the
+/// stop caused, a cancellation (`cancelled`, `dependency_cancelled`, or a failure whose reason is one): the executor
+/// answers the restart itself once a session ran, with the work it kept. Such a job answers the restart here, so the
+/// step goes back to the queue without spending an attempt: from what it carries in `data.git` when that holds a
+/// bundle, else from the checkpoint it started from. Every other answer is left as it is: a success, a restart or a
+/// failure of its own, such as one whose agent was not seen to stop.
+fn restart_outside_session(job: &Job, cancel: &CancelSignal, result: JobResult) -> JobResult {
+    let cancellation = |reason: Option<&Value>| {
+        reason
+            .and_then(Value::as_str)
+            .is_some_and(|r| kordlet_types::failure::from_v1_reason(r).full_code() == "policy.operator_cancelled")
+    };
+    let data = result.extra.get("data");
+    if result.ok
+        || cancel.cause() != Some(CancelCause::Restart)
         || !kordlet_types::link::RESTARTABLE_STAGES.contains(&job.stage.as_str())
-        || result.extra.get("error") != Some(&json!("cancelled"))
+        || !(cancellation(result.extra.get("error")) || cancellation(data.and_then(|d| d.pointer("/failure/reason"))))
     {
         return result;
     }
+    let git = data
+        .and_then(|d| d.get("git"))
+        .filter(|g| g.get("bundle").is_some_and(|b| b.is_object()))
+        .cloned();
     let mut out = JobResult::failure(
-        &crate::execute::agent::restart_summary(&job.stage),
+        &match git {
+            Some(_) => crate::execute::agent::restart_summary(&job.stage, true),
+            None => crate::execute::agent::restart_before_session_summary(&job.stage),
+        },
         kordlet_types::link::RESTART_ERROR,
     );
-    out.extra.insert(
-        "data".into(),
-        json!({"restart": {"kept": false, "before_session": true}}),
+    let mut answer = serde_json::Map::new();
+    answer.insert(
+        "restart".into(),
+        json!({"kept": git.is_some(), "before_session": git.is_none()}),
     );
+    if let Some(git) = git {
+        answer.insert("git".into(), git);
+    }
+    out.extra.insert("data".into(), Value::Object(answer));
     out
 }
 
@@ -2243,7 +2270,7 @@ impl Supervisor {
             };
             let result = catch_unwind(AssertUnwindSafe(|| runner.execute(job.clone(), ctx)))
                 .unwrap_or_else(|_| JobResult::failure("The worker failed while running the job.", "runtime"));
-            let result = restart_before_session(&job, &state.cancel, result);
+            let result = restart_outside_session(&job, &state.cancel, result);
             // v1 posts every event before the job completes; the reporter posts what is still queued first.
             closing.store(true, Ordering::SeqCst);
             if let Some(feed) = &feed {
@@ -5489,10 +5516,11 @@ pub(crate) mod tests {
     }
 
     // RESTART-STEP-01: a controller answer that asks for a restart stops the job with the restart's cause, unless a
-    // cause came first; a restartable job stopped before its session ran answers the restart, with no work to keep,
-    // and every other answer is left as it is. The worker says it can restart and keep the work.
+    // cause came first; a restartable job the restart stopped outside its session (before it ran, or while its
+    // dependencies were set up) answers the restart, keeping the work it carries, and every other answer is left as it
+    // is. The worker says it can restart and keep the work.
     #[test]
-    fn a_restart_answer_stops_the_job_and_one_stopped_before_its_session_answers_the_restart() {
+    fn a_restart_answer_stops_the_job_and_one_stopped_outside_its_session_answers_the_restart() {
         let clock = ManualClock::at_secs(1_000);
         let signal = || CancelSignal::new(clock.clone(), 1.0e12, Arc::new(AtomicBool::new(false)));
         let cancel = signal();
@@ -5510,30 +5538,77 @@ pub(crate) mod tests {
             Job::from_claim(json!({"id": "job-1", "stage": stage, "lease_token": "tok", "attempt": 1})).unwrap()
         };
         let cancelled = || JobResult::failure("Job cancelled", "cancelled");
-        let answered = restart_before_session(&job("implement"), &cancel, cancelled());
+        let answered = restart_outside_session(&job("implement"), &cancel, cancelled());
         assert_eq!(
             (answered.ok, answered.summary.as_str(), &answered.extra["error"]),
             (
                 false,
-                "Stopped to restart on the current settings; the unfinished work is kept.",
+                "Stopped to restart on the current settings before its agent started; it starts again from where \
+                 its last attempt stopped.",
                 &json!(kordlet_types::link::RESTART_ERROR)
             )
         );
         assert_eq!(
-            answered.extra["data"]["restart"],
-            json!({"kept": false, "before_session": true})
+            answered.extra["data"],
+            json!({"restart": {"kept": false, "before_session": true}})
         );
-        let review = restart_before_session(&job("review"), &cancel, cancelled());
-        assert_eq!(review.summary, "Stopped to restart on the current settings.");
+        let review = restart_outside_session(&job("review"), &cancel, cancelled());
+        assert_eq!(
+            review.summary,
+            "Stopped to restart on the current settings before its agent started."
+        );
+        // The restart stopped the declared dependency setup (`dependency_failure`'s answer).
+        let mut dependency = JobResult::failure("Dependency setup was cancelled", "dependency_cancelled");
+        dependency.extra.insert(
+            "data".into(),
+            json!({"failure": {"category": "dependency", "reason": "dependency_cancelled"}}),
+        );
+        let setup = restart_outside_session(&job("implement"), &cancel, dependency);
+        assert_eq!(setup.extra["error"], json!(kordlet_types::link::RESTART_ERROR));
+        assert_eq!(setup.extra["data"]["restart"]["before_session"], true);
+        // A cancelled command whose failure carries the work: the restart keeps it.
+        let git = json!({"base_commit": "b", "head": "h", "bundle": {"id": "art-1", "sha256": "s", "head": "h"}});
+        let mut command = JobResult::failure("Enrolled evidence command 1 failed.", "evidence_command_failed");
+        command.extra.insert(
+            "data".into(),
+            json!({"failure": {"category": "runtime", "reason": "cancelled"}, "git": git}),
+        );
+        let carried = restart_outside_session(&job("implement"), &cancel, command);
+        assert_eq!(
+            (carried.summary.as_str(), &carried.extra["data"]),
+            (
+                "Stopped to restart on the current settings; the unfinished work is kept.",
+                &json!({"restart": {"kept": true, "before_session": false}, "git": git})
+            )
+        );
+        let unstopped = || {
+            let mut r = JobResult::failure("not seen to end", "restart_unkept");
+            r.extra.insert(
+                "data".into(),
+                json!({"failure": {"category": "infrastructure", "reason": "completed_cleanup_failed"}}),
+            );
+            r
+        };
         for (stage, signal, result) in [
             ("test", &cancel, cancelled()),
             ("implement", &cancel, JobResult::failure("timed out", "timeout")),
+            ("implement", &cancel, unstopped()),
+            ("implement", &cancel, JobResult::failure("code", "code_findings")),
             ("implement", &first, cancelled()),
+            (
+                "implement",
+                &cancel,
+                JobResult {
+                    ok: true,
+                    summary: "done".into(),
+                    extra: serde_json::Map::new(),
+                },
+            ),
         ] {
-            let left = restart_before_session(&job(stage), signal, result);
+            let left = restart_outside_session(&job(stage), signal, result);
             assert_ne!(
-                left.extra["error"],
-                json!(kordlet_types::link::RESTART_ERROR),
+                left.extra.get("error"),
+                Some(&json!(kordlet_types::link::RESTART_ERROR)),
                 "{stage}"
             );
         }
@@ -5551,5 +5626,44 @@ pub(crate) mod tests {
                 .contains(&json!(kordlet_types::link::RESTART_CAPABILITY)),
             "{body}"
         );
+    }
+
+    // RESTART-STEP-01: a `cancel` frame down the link that says `restart` stops the held attempt with the restart's
+    // cause, a plain one with the controller's, and one that names another attempt of the same step changes nothing.
+    #[test]
+    fn a_restart_cancel_frame_stops_only_the_attempt_it_names() {
+        let clock = ManualClock::at_secs(1_000);
+        let held = || HeldJob {
+            lease: Lease {
+                job_id: "job-1".into(),
+                lease_token: "tok".into(),
+            },
+            attempt: 2,
+            cancel: CancelSignal::new(clock.clone(), 1.0e12, Arc::new(AtomicBool::new(false))),
+            inbox: Arc::new(SteerInbox::new()),
+            posting: Arc::new(AtomicBool::new(true)),
+        };
+        let frame = |data: Value| DownFrame {
+            id: 1,
+            kind: "cancel".into(),
+            data,
+        };
+        let h = held();
+        apply_held(&h, &frame(json!({"job_id": "job-1", "attempt": 1, "restart": true})));
+        assert!(!h.cancel.is_cancelled(), "another attempt's restart");
+        apply_held(&h, &frame(json!({"job_id": "job-1", "attempt": 2, "restart": true})));
+        assert_eq!(h.cancel.cause(), Some(CancelCause::Restart));
+        let h = held();
+        apply_held(&h, &frame(json!({"job_id": "job-1", "restart": true})));
+        assert_eq!(
+            h.cancel.cause(),
+            Some(CancelCause::Restart),
+            "a frame naming no attempt"
+        );
+        let h = held();
+        apply_held(&h, &frame(json!({"job_id": "job-1", "attempt": 2})));
+        assert_eq!(h.cancel.cause(), Some(CancelCause::Controller));
+        apply_held(&h, &frame(json!({"job_id": "job-1", "attempt": 2, "restart": true})));
+        assert_eq!(h.cancel.cause(), Some(CancelCause::Controller), "the first cause stays");
     }
 }

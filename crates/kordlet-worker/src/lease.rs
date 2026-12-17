@@ -90,6 +90,9 @@ pub fn secs_to_us(secs: f64) -> Option<i64> {
 struct Shared {
     cause: Mutex<Option<CancelCause>>,
     cancelled: AtomicBool,
+    /// RESTART-STEP-01: a cause other than the owner's restart was recorded, whenever it came (the first cause is kept
+    /// in `cause`, so a cancel after a restart shows only here).
+    beyond_restart: AtomicBool,
     deadline_us: AtomicI64,
     /// `PartitionGrace`: how long a workspace-confined job keeps working past its deadline when beats are lost.
     grace_us: AtomicI64,
@@ -127,6 +130,7 @@ impl CancelSignal {
             shared: Arc::new(Shared {
                 cause: Mutex::new(None),
                 cancelled: AtomicBool::new(false),
+                beyond_restart: AtomicBool::new(false),
                 deadline_us: AtomicI64::new(secs_to_us(lease_until).unwrap_or(0)),
                 grace_us: AtomicI64::new(0),
                 suspend_us: AtomicI64::new(0),
@@ -166,6 +170,9 @@ impl CancelSignal {
         let mut slot = self.shared.cause.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             *slot = Some(cause);
+        }
+        if cause != CancelCause::Restart {
+            self.shared.beyond_restart.store(true, Ordering::SeqCst);
         }
         self.shared.cancelled.store(true, Ordering::SeqCst);
         self.shared.wake.notify_all();
@@ -221,6 +228,25 @@ impl CancelSignal {
     /// Whether the job must stop now. Reaching the deadline margin records the cancellation.
     pub fn is_cancelled(&self) -> bool {
         if self.shared.cancelled.load(Ordering::SeqCst) {
+            return true;
+        }
+        if self.shared.stop.load(Ordering::SeqCst) {
+            self.cancel(CancelCause::Stopping);
+            return true;
+        }
+        if self.past_margin() {
+            self.cancel(CancelCause::Deadline);
+            return true;
+        }
+        false
+    }
+
+    /// RESTART-STEP-01: whether the job must stop for a reason other than the owner's restart: a cancel for any other
+    /// cause, also one that came after the restart, a stopping worker, or the deadline margin. A step whose agent
+    /// session already finished keeps its result, so what it still runs (its evidence commands) stops only for these.
+    /// Without a restart it answers as [`CancelSignal::is_cancelled`] does.
+    pub fn must_stop_beyond_restart(&self) -> bool {
+        if self.shared.beyond_restart.load(Ordering::SeqCst) {
             return true;
         }
         if self.shared.stop.load(Ordering::SeqCst) {
@@ -354,6 +380,41 @@ pub(crate) mod tests {
 
     fn signal(clock: &Arc<ManualClock>, lease_until: f64) -> CancelSignal {
         CancelSignal::new(clock.clone(), lease_until, Arc::new(AtomicBool::new(false)))
+    }
+
+    // RESTART-STEP-01: after the owner's restart the job is cancelled with the restart's cause, but what still runs
+    // once its session finished stops only for another cause (also one that came after the restart, which the cause
+    // does not show), a stopping worker or the deadline margin.
+    #[test]
+    fn a_restart_alone_never_stops_what_runs_after_the_session() {
+        let clock = ManualClock::at_secs(1000);
+        let s = signal(&clock, 2000.0);
+        assert!(!s.must_stop_beyond_restart());
+        s.cancel(CancelCause::Restart);
+        assert!(s.is_cancelled());
+        assert!(!s.must_stop_beyond_restart(), "a restart alone");
+        s.cancel(CancelCause::Controller);
+        assert_eq!(s.cause(), Some(CancelCause::Restart), "the first cause is kept");
+        assert!(s.must_stop_beyond_restart(), "a cancel after the restart");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = CancelSignal::new(clock.clone(), 2000.0, stop.clone());
+        s.cancel(CancelCause::Restart);
+        stop.store(true, Ordering::SeqCst);
+        assert!(s.must_stop_beyond_restart(), "a stopping worker");
+
+        let s = signal(&clock, 2000.0);
+        s.cancel(CancelCause::Restart);
+        clock.advance(Duration::from_secs(1000));
+        assert!(s.must_stop_beyond_restart(), "the deadline margin");
+        assert_eq!(s.cause(), Some(CancelCause::Restart));
+
+        let s = signal(&clock, 1.0);
+        assert!(
+            s.must_stop_beyond_restart(),
+            "without a restart it is the deadline as before"
+        );
+        assert_eq!(s.cause(), Some(CancelCause::Deadline));
     }
 
     #[test]

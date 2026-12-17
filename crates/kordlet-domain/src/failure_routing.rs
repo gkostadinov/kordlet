@@ -792,7 +792,19 @@ pub fn requeue_for_restart(ctx: &mut Ctx<'_>, run: &mut Row, job: &mut Row) -> O
     {
         return None;
     }
-    let message = restart_message(&stage);
+    // An implementation whose worker could not keep every change (a merge in progress, conflict markers) says so.
+    let message = match g(&prior, "data").pointer("/restart") {
+        Some(r)
+            if stage == "implement"
+                && r.get("kept") == Some(&json!(false))
+                && r.get("before_session") != Some(&json!(true)) =>
+        {
+            "Restarting the implementation on the current settings from its last commit; changes of an unfinished \
+             merge or with conflict markers were not kept"
+                .to_string()
+        }
+        _ => restart_message(&stage),
+    };
     // An implementation stopped before it had work of its own to keep continues from the checkpoint it was given.
     let mut kept = prior.clone();
     if checkpoint_of(job).is_none()
@@ -2599,6 +2611,24 @@ mod tests {
         }
     }
 
+    /// The worker's transcript post for its claimed `job`; answers the controller's reply.
+    fn transcript(world: &mut World, job: &Value) -> Value {
+        let body = json!({"job_id": job["id"], "lease_token": job["lease_token"],
+                          "entries": [{"id": "e-1", "kind": "message", "text": "working"}]});
+        let decision = world
+            .decide(crate::engine::Command::Worker(
+                crate::command::worker::Cmd::Transcript {
+                    worker_id: "alpha".into(),
+                    body: body.as_object().cloned().unwrap(),
+                },
+            ))
+            .expect("transcript");
+        match decision.reply {
+            crate::reply::Reply::V1(value) => value,
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// What a worker answers for an implementation the owner's restart stopped: its unfinished work committed at
     /// `head` and uploaded as the bundle artifact `art-<n>` (recorded as the upload route records it).
     fn restarted(world: &mut World, run_id: &str, n: u32, head: &str) -> Value {
@@ -2641,6 +2671,10 @@ mod tests {
             heartbeat(&mut world, &job).get("restart").is_none(),
             "nothing asked yet"
         );
+        assert!(
+            transcript(&mut world, &job).get("restart").is_none(),
+            "nothing asked yet"
+        );
 
         codex_model(&mut world, "gpt-6.3-astra");
         let reply = restart(&mut world, &run_id, json!({})).expect("restart");
@@ -2662,6 +2696,12 @@ mod tests {
         assert_eq!(asked[RESTART_REQUESTED]["attempt"], json!(1));
         let beat = heartbeat(&mut world, &job);
         assert_eq!((&beat["restart"], &beat["cancelled"]), (&json!(true), &json!(false)));
+        let posted = transcript(&mut world, &job);
+        assert_eq!(
+            (&posted["ok"], &posted["restart"], &posted["cancelled"]),
+            (&json!(true), &json!(true), &json!(false)),
+            "a transcript answer asks too"
+        );
         assert_eq!(
             restart(&mut world, &run_id, json!({"job_id": code})).unwrap()["already"],
             json!(true),
@@ -2745,6 +2785,48 @@ mod tests {
         assert!(
             heartbeat(&mut world, &again).get("restart").is_none(),
             "the new attempt is not asked to stop"
+        );
+        assert!(
+            transcript(&mut world, &again).get("restart").is_none(),
+            "the new attempt is not asked to stop"
+        );
+    }
+
+    // RESTART-STEP-01: an implementation whose worker stopped it for a restart but did not see its agent's process end
+    // kept nothing and answered a failure of its own (`restart_unkept`, a session whose cleanup failed): the step is
+    // not requeued at once, since a leftover process may still write to its worktree, but waits for its outcome to be
+    // reconciled, as an implementation that timed out without its worker confirming the stop.
+    #[test]
+    fn a_restart_whose_agent_was_not_seen_to_stop_waits_for_reconciliation() {
+        let mut world = World::new();
+        world.project_mut().insert("recovery".into(), json!({"enabled": true}));
+        let (run_id, code) = at_implement(&mut world);
+        let job = claim_routed(&mut world);
+        restart(&mut world, &run_id, json!({})).expect("restart");
+        let answer = json!({"ok": false, "error": "restart_unkept",
+            "summary": "Stopped to restart on the current settings, but the agent's process was not seen to end.",
+            "data": {"failure": {"category": "infrastructure", "reason": "completed_cleanup_failed",
+                                 "restart": "agent_not_stopped"}}});
+        let events = complete(&mut world, &job, answer);
+        assert!(
+            !kinds(&events).iter().any(|k| k == "job.restart_queued"),
+            "{:?}",
+            kinds(&events)
+        );
+        let step = world.view.step(&code).unwrap().to_v1();
+        assert_ne!(step["status"], json!("queued"), "{step}");
+        assert!(step.get("outcome_reconciled").is_none(), "{step}");
+        let wait = events
+            .iter()
+            .find(|e| e.event.kind_name() == "recovery.wait")
+            .unwrap_or_else(|| panic!("{:?}", kinds(&events)));
+        assert!(
+            wait.event
+                .payload()
+                .to_string()
+                .contains("source_outcome_reconciliation_required"),
+            "{:?}",
+            wait.event.payload()
         );
     }
 
