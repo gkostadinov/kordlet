@@ -19,6 +19,14 @@ machine = "other-host"
 harnesses = ["codex"]
 projects = ["demo"]
 
+# PLAN-MACHINES-01: a plan may name only an enrolled machine, so the machine the second run requires is enrolled; its
+# worker offers no agent and never claims, so nobody offers anything there.
+[[fixture.workers]]
+id = "no-agent"
+machine = "missing-host"
+harnesses = []
+projects = ["demo"]
+
 [[step]]
 path = "/api/v1/runs"
 body = { project = "demo", idea = "Constrained by worker", idempotency_key = "constrained-worker", brain_harness = "codex", external_plan = { summary = "Plan", tasks = [{ id = "work", title = "Work", prompt = "Implement it", harness = "claude", depends_on = [], requirements = { worker_id = "missing" } }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }

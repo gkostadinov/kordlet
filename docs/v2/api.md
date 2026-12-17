@@ -94,6 +94,14 @@ verified_via}`, which the controller records on the project (journal kind `proje
 exact, and otherwise drops without failing the step; a merge GitHub confirmed into the branch records it too. See
 [kanban](../kanban.md#a-merge-branch-that-does-not-exist-yet).
 
+**Machines a plan names (PLAN-MACHINES-01).** A step runs only on a worker whose `machine` is one of its
+`requirements.machines`. A plan (a planner's, an `external_plan`, a follow-up's) may name only machines that can take
+the project's work, or an OS word (`windows`, `win`, `macos`, `mac`, `linux`, `ubuntu`) that becomes the machines of
+that system; any other name refuses it, a planner's plan as `invalid_plan` with the name and the machines in its
+summary. `GET /api/v2/machines/queue` shows a step that names no such machine as `queued.unknown_machine` ("it needs
+machine 'windows', and no enrolled machine has that name (machines: …)"), and `GET /api/v2/ask` gives its waiting
+reason as `unknown_machine`. See [kanban](../kanban.md#machines-a-plan-names).
+
 ## Computer-use requests
 
 ### Advisory session screenshots (COMPUTER-USE-EVIDENCE-01)

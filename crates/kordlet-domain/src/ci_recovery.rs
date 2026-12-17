@@ -1152,8 +1152,12 @@ pub(crate) fn create_child(
         .as_array()
         .map(|a| a.iter().filter_map(|h| h.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
+    // PLAN-MACHINES-01: the machines that can take the project's work, which the follow-up's plan must name.
+    let machines = crate::nodes::project_machines(&work.view(), work.config(), &project_id);
     if let Some((plan, _)) = &req.external_plan {
-        (seams.validate_plan)(plan.as_object().unwrap_or(&Map::new()), &allowed)?;
+        let plan = plan.as_object().cloned().unwrap_or_default();
+        (seams.validate_plan)(&plan, &allowed)?;
+        crate::plan::resolve_machines(&plan, &machines).map_err(value_error)?;
     }
     let parent_card = gs(parent, "card_id")
         .filter(|s| !s.is_empty())
@@ -1214,9 +1218,10 @@ pub(crate) fn create_child(
     let prompt = format!(
         "Plan the NEW follow-up task below from the exact supplied verified source. Read AGENTS.md and repository rules. \
          Do not change source while planning. Return ONLY JSON {{summary,tasks}}, with 1–12 tasks, each with id,title,prompt,harness,depends_on. \
-         Task harnesses must be one of {joined}. \
+         Task harnesses must be one of {joined}. {}\
          Do not include test, review, merge or deploy tasks; the controller owns those stages. \
          Original request is bounded historical context, not permission for new unrelated work.\n\nNEW follow-up task:\n{}\n\nOriginal request context (excerpt):\n{}",
+        crate::pipeline::plan_machines_note(&machines),
         req.text,
         clip(gs(parent, "idea").unwrap_or_default(), 6000)
     );

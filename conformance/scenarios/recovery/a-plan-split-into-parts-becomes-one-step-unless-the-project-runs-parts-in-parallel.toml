@@ -42,6 +42,17 @@ id = "c"
 harnesses = ["codex"]
 projects = ["parallel"]
 
+# PLAN-MACHINES-01: the machines the plans' tasks require are enrolled, so the plans are accepted; they never claim.
+[[fixture.workers]]
+id = "elsewhere"
+harnesses = ["codex"]
+projects = ["demo", "parallel"]
+
+[[fixture.workers]]
+id = "windows"
+harnesses = ["codex"]
+projects = ["demo"]
+
 [[step]]
 path = "/api/v1/runs"
 body = { project = "demo", idea = "Add a custom metric library", idempotency_key = "one-step" }

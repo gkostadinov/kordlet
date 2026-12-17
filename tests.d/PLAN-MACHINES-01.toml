@@ -1,0 +1,9 @@
+# Rust tests added by work package PLAN-MACHINES-01 (the planner is told the machines that can take the project's work;
+# a plan's `requirements.machines` keeps their names, an OS word becomes the machines of that system, and any other
+# name refuses the plan with the machines it could name; a step queued for a machine no one enrolled says so), per
+# crate.
+package = "PLAN-MACHINES-01"
+
+[added]
+kordlet-api = 1
+kordlet-domain = 10

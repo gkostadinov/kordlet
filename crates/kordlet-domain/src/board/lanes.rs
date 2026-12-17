@@ -1232,6 +1232,10 @@ fn advance(seams: &dyn Seams, work: &mut Work<'_, '_>, run: &Doc, job: &Doc, str
     match stage.as_str() {
         "plan" => {
             let structured = seams.structured(&result)?;
+            // PLAN-MACHINES-01: as `pipeline::try_advance`, the machines the plan names become the machines' own names.
+            let project_id = text(run, "project").unwrap_or_default().to_string();
+            let machines = work.seam(|c| crate::nodes::project_machines(c.view, c.config, &project_id));
+            let structured = crate::plan::resolve_machines(&structured, &machines).unwrap_or(structured);
             let plan = seams.single_step(structured, &Value::Object(project));
             let summary = match plan.get("summary") {
                 None => "Plan ready".to_string(),
@@ -1639,6 +1643,29 @@ mod tests {
         // The assignment is explicit, so the card's agent replaces the plan's choice.
         assert_eq!(implement["harness"], "claude");
         assert_eq!(implement["requirements"]["worker_id"], "worker");
+    }
+
+    // PLAN-MACHINES-01: a card's plan that names an OS word records and queues the machines of that system, as the
+    // pipeline's plan does.
+    #[test]
+    fn a_cards_plan_names_the_machines_by_their_own_names() {
+        let mut w = World::new();
+        let windows = json!({"id": "win-worker", "machine": "win-box", "harnesses": ["codex"], "projects": ["demo"],
+            "capacity": 1, "capabilities": ["os:windows"]});
+        w.view.put(&crate::entities::worker::Worker::from_v1(&windows).unwrap());
+        let card = w.create(json!({"description": "Check it on Windows"})).unwrap();
+        let run = text(&card, "run_id").unwrap().to_string();
+        let job = w.claim().expect("a planner step");
+        let plan = json!({"summary": "Plan ready", "tasks": [{"id": "check", "title": "Check", "harness": "codex",
+            "prompt": "Check it on Windows", "depends_on": [], "requirements": {"machines": ["win"]}}]});
+        w.finish(&job, true, &plan.to_string(), json!({}));
+        let stored = w.view.run(&run).unwrap().to_v1();
+        assert_eq!(
+            stored["plan"]["tasks"][0]["requirements"]["machines"],
+            json!(["win-box"])
+        );
+        let implement = w.steps(&run).into_iter().find(|s| s["stage"] == "implement").unwrap();
+        assert_eq!(implement["requirements"]["machines"], json!(["win-box"]));
     }
 
     #[test]

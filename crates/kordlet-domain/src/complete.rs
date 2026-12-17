@@ -415,9 +415,24 @@ fn validate(
             .with(|c| crate::config::effective_project(c.view, c.config, run.project()))
             .and_then(|project| {
                 let plan = seams.structured(&result)?;
-                seams.validate_plan(&plan, &project.allowed_harnesses())
+                seams.validate_plan(&plan, &project.allowed_harnesses())?;
+                Ok(plan)
             });
-        if valid.is_err() {
+        // PLAN-MACHINES-01: a task may require only machines that can take the project's work (or an OS word for
+        // them); any other name would keep its step queued forever. The refusal says which name and lists the
+        // machines, and goes back to the planner as every invalid plan does.
+        let machines = match &valid {
+            Ok(plan) => work
+                .with(|c| {
+                    crate::plan::resolve_machines(
+                        plan,
+                        &crate::nodes::project_machines(c.view, c.config, run.project()),
+                    )
+                })
+                .err(),
+            Err(_) => None,
+        };
+        if valid.is_err() || machines.is_some() {
             let mut data = data.clone();
             data.insert(
                 "failure".into(),
@@ -425,10 +440,11 @@ fn validate(
             );
             chain.result.insert("ok".into(), Value::Bool(false));
             chain.result.insert("error".into(), Value::from("invalid_plan"));
-            chain.result.insert(
-                "summary".into(),
-                Value::from("Planner returned an invalid bounded task DAG"),
-            );
+            let summary = match &machines {
+                Some(reason) => format!("Planner returned an invalid bounded task DAG: {reason}"),
+                None => "Planner returned an invalid bounded task DAG".to_string(),
+            };
+            chain.result.insert("summary".into(), Value::from(summary));
             chain.result.insert("data".into(), Value::Object(data));
         }
     }
@@ -1373,6 +1389,45 @@ mod tests {
         // The brainstorm failure requeued it (the fake's failure routing retries), so the same body is receipted.
         let key = completion_key("job-1", "worker-1", "tok-1", step.result_hash.as_deref().unwrap());
         assert_eq!(w.view.setting(&key), Some(json!({"accepted": true})));
+    }
+
+    // PLAN-MACHINES-01: a plan whose task requires a machine no enrolled machine is called fails as an invalid plan,
+    // with the name and the machines in its summary, so the planner asked again can fix it; one that names an
+    // enrolled machine (here `host-a`, both workers' machine) goes on.
+    #[test]
+    fn a_plan_naming_an_unknown_machine_fails_with_the_machines_it_could_name() {
+        let plan = |machines: Value| {
+            let plan = json!({"summary": "s", "tasks": [{"id": "check", "title": "t", "prompt": "p",
+                "harness": "codex", "depends_on": [], "requirements": {"machines": machines}}]});
+            done(json!({"ok": true, "summary": plan.to_string()}))
+        };
+        let mut w = world();
+        let mut step = w.view.step("job-1").unwrap();
+        step.stage.set("plan".into());
+        w.view.put(&step);
+        let fake = Fake::default();
+        finish(&mut w, &plan(json!(["windows"])), &fake).unwrap();
+        let result = w.view.step("job-1").unwrap().result.get().cloned().unwrap();
+        assert_eq!(result["error"], "invalid_plan");
+        assert_eq!(
+            result["data"]["failure"],
+            json!({"category": "plan", "reason": "invalid_plan"})
+        );
+        assert_eq!(
+            result["summary"],
+            "Planner returned an invalid bounded task DAG: Plan task check needs machine 'windows', and no machine \
+             enrolled for this project has that name (their workers do not report a system). Machines: host-a. Set \
+             requirements.machines to names from that list, or leave requirements out."
+        );
+        assert!(fake.called("on_failure:job-1") && !fake.called("advance:job-1"));
+        let mut w = world();
+        let mut step = w.view.step("job-1").unwrap();
+        step.stage.set("plan".into());
+        w.view.put(&step);
+        let fake = Fake::default();
+        finish(&mut w, &plan(json!(["host-a"])), &fake).unwrap();
+        assert_eq!(status_of(&w.view.step("job-1").unwrap()), "succeeded");
+        assert!(fake.called("advance:job-1"));
     }
 
     #[test]

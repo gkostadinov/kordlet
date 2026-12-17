@@ -515,6 +515,23 @@ pub fn schedule(
                 ));
                 continue;
             }
+            // PLAN-MACHINES-01: a step whose machines name no machine that can take its project's work (a plan accepted
+            // before the plan's machines were checked) waits for a machine that does not exist, not for a node.
+            let wanted: Vec<String> = doc
+                .pointer("/requirements/machines")
+                .and_then(Value::as_array)
+                .map(|m| m.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            let machines = crate::nodes::project_machines(view, config, text(&doc, "project"));
+            if let Some(detail) = crate::plan::unknown_machines(&wanted, &machines) {
+                explains.push(Explain::new(
+                    &step_id,
+                    "queued.unknown_machine",
+                    detail,
+                    "the task is planned again with a listed machine, or a machine of that name enrolls",
+                ));
+                continue;
+            }
             let pinned = text(&doc, "harness");
             explains.push(Explain::new(
                 &step_id,
@@ -889,6 +906,29 @@ mod tests {
         let jobs = vec![queued("pinned", "implement", Some("claude"), NOW)];
         let (assigned, explained) = pass(jobs, vec![worker("w1", &["codex"])]);
         assert!(assigned.is_empty());
+        assert_eq!(explained[0].code, "queued.provider_unavailable");
+    }
+
+    // PLAN-MACHINES-01: a step queued for a machine no enrolled machine is called (an OS word a plan used before plans
+    // were checked) says which machine it needs and which exist, instead of blaming the nodes; one that names an
+    // existing machine that cannot take it now keeps the usual reason.
+    #[test]
+    fn a_step_for_a_machine_no_one_enrolled_names_the_missing_machine() {
+        let mut windows = worker("w2", &["codex"]);
+        windows["machine"] = json!("win-box");
+        windows["capabilities"] = json!(["os:windows"]);
+        let mut wanted = queued("check", "implement", Some("codex"), NOW);
+        wanted["requirements"] = json!({"machines": ["windows"]});
+        let (assigned, explained) = pass(vec![wanted.clone()], vec![worker("w1", &["codex"]), windows.clone()]);
+        assert!(assigned.is_empty());
+        assert_eq!(explained[0].code, "queued.unknown_machine");
+        assert_eq!(
+            explained[0].detail,
+            "it needs machine 'windows', and no enrolled machine has that name (machines: w1-host, win-box (windows))"
+        );
+        windows["last_seen"] = json!(NOW - 3600);
+        wanted["requirements"] = json!({"machines": ["win-box"]});
+        let (_, explained) = pass(vec![wanted], vec![worker("w1", &["codex"]), windows]);
         assert_eq!(explained[0].code, "queued.provider_unavailable");
     }
 

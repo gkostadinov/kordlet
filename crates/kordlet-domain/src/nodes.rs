@@ -585,6 +585,40 @@ pub fn list(view: &dyn View, config: &Config, now: TsUs, enrolled: &[Node]) -> R
     Ok(json!({"nodes": nodes}))
 }
 
+/// PLAN-MACHINES-01: the machines that can take `project`'s work, by machine name then worker id: every registered
+/// worker that lists the project and whose node is enabled, not revoked and enrolled for it
+/// (`sched::eligible::node_allows`), online or not (an offline machine takes the work once it is back). Its system is
+/// the one its `os:<system>` capability names (`std::env::consts::OS` of the worker: `windows`, `macos`, `linux`).
+pub fn project_machines(view: &dyn View, config: &Config, project: &str) -> Vec<crate::plan::Machine> {
+    let mut machines: Vec<crate::plan::Machine> = view
+        .workers()
+        .iter()
+        .filter_map(|worker| {
+            let doc = worker.to_v1();
+            let id = worker.id();
+            let listed = strings(doc.get("projects").unwrap_or(&Value::Null))
+                .iter()
+                .any(|p| p == project);
+            if id.is_empty() || !listed || !crate::sched::eligible::node_allows(view, config, id, Some(project)) {
+                return None;
+            }
+            let name = doc.get("machine").and_then(Value::as_str).filter(|m| !m.is_empty())?;
+            let os = strings(doc.get("capabilities").unwrap_or(&Value::Null))
+                .iter()
+                .find_map(|c| c.strip_prefix("os:").map(str::to_string))
+                .filter(|os| (1..=16).contains(&os.len()) && os.chars().all(|c| c.is_ascii_alphanumeric()));
+            Some(crate::plan::Machine {
+                name: name.to_string(),
+                worker_id: id.to_string(),
+                os,
+                harnesses: strings(doc.get("harnesses").unwrap_or(&Value::Null)),
+            })
+        })
+        .collect();
+    machines.sort_by(|a, b| (&a.name, &a.worker_id).cmp(&(&b.name, &b.worker_id)));
+    machines
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

@@ -97,6 +97,31 @@ When no explicit agent override is supplied, the lead plans and the validated
 plan can delegate implementation tasks to either allowed harness. An explicit
 card assignment pins those implementation tasks to the selected harness.
 
+### Machines a plan names
+
+A plan task that must run on a particular machine names it in
+`requirements.machines`, and a step runs only on a worker whose registered
+`machine` is one of those names, exactly. The planner brief therefore lists the
+machines that can take the project's work: every registered worker that lists
+the project and whose node is enabled, not revoked and enrolled for it, with its
+machine name, worker id, the system its `os:<system>` capability reports
+(`windows`, `macos`, `linux`) and its harnesses (PLAN-MACHINES-01). When a plan
+is accepted (a planner's completion, an `external_plan`, a follow-up's plan),
+each name is checked against those machines:
+
+- a machine's own name is kept, and one that differs only in case becomes that name;
+- an OS word that no machine is named (`windows`, `win`, `macos`, `mac`, `linux`,
+  `ubuntu`) becomes every machine of that system, when their workers report it;
+- any other name refuses the plan. A planner's plan fails as `invalid_plan` with a
+  summary that names the machine and lists the real ones, and goes back to the
+  planner like any invalid plan (an Auto card's replan, or the owner's retry); an
+  `external_plan` is refused with the same reason.
+
+A step queued before this check that names no such machine waits with the queue
+explanation `queued.unknown_machine`, "it needs machine 'windows', and no enrolled
+machine has that name (machines: …)", instead of a missing node; planning the
+task again, or enrolling a machine of that name, lifts it.
+
 Cards contain `id`, `project`, `title`, `description`, `lane`, `assignee`,
 `target_branch`, `autopilot`, `run_id`, `status`, `summary`, `created_at`,
 `updated_at`, `available_transitions`, `queued_for_auto`, `completion_action`,

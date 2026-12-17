@@ -220,6 +220,18 @@ fn waiting_reason(
         let detail = explain.get("detail").and_then(Value::as_str).unwrap_or_default();
         return (true, "no_publisher", format!("Waiting for a publisher: {detail}"));
     }
+    // PLAN-MACHINES-01: the step requires a machine no enrolled machine is called; its record names the machine and
+    // lists the ones there are, which no worker coming online changes.
+    if let Some(explain) = step.get(kordlet_domain::sched::lanes::EXPLAIN_FIELD)
+        && explain.get("code").and_then(Value::as_str) == Some("queued.unknown_machine")
+    {
+        let detail = explain.get("detail").and_then(Value::as_str).unwrap_or_default();
+        return (
+            true,
+            "unknown_machine",
+            format!("Waiting for a machine that is not enrolled: {detail}"),
+        );
+    }
     let project = text(step, "project");
     let harness = text(step, "harness");
     let workers: Vec<Value> = view.workers().iter().map(|w| w.to_v1()).collect();
@@ -904,6 +916,36 @@ mod tests {
         let card = self::card("status", &v);
         assert_eq!(card["waiting"][0]["reason"]["code"], "no_publisher");
         assert!(text(&card["waiting"][0]["reason"], "text").contains("acme/demo"));
+    }
+
+    // PLAN-MACHINES-01: a step that requires a machine no enrolled machine is called says so, not that it is ready.
+    #[test]
+    fn a_step_for_a_machine_no_one_enrolled_names_the_missing_machine() {
+        let mut v = MemView::new();
+        v.put(
+            &Run::from_v1(
+                &json!({"id": "run-1", "project": "demo", "idea": "x", "status": "running", "updated_at": at(1)}),
+            )
+            .unwrap(),
+        );
+        v.put(
+            &Step::from_v1(&json!({"id": "s", "run_id": "run-1", "project": "demo", "stage": "implement",
+                "status": "queued", "harness": "codex", "created_at": at(4),
+                "requirements": {"machines": ["windows"]}, "queued_explain": {"code": "queued.unknown_machine",
+                "detail": "it needs machine 'windows', and no enrolled machine has that name (machines: win-box (windows))"}}))
+            .unwrap(),
+        );
+        v.put(
+            &Worker::from_v1(
+                &json!({"id": "w", "machine": "win-box", "harnesses": ["codex"], "projects": ["demo"],
+                "capacity": 1}),
+            )
+            .unwrap(),
+        );
+        v.seen.insert("w".into(), now());
+        let card = self::card("status", &v);
+        assert_eq!(card["waiting"][0]["reason"]["code"], "unknown_machine");
+        assert!(text(&card["waiting"][0]["reason"], "text").contains("it needs machine 'windows'"));
     }
 
     #[test]

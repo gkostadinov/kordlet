@@ -1015,6 +1015,37 @@ pub fn plan_brief_vars(project: &Value, idea: &str) -> Result<PlanBriefVars, Rej
     })
 }
 
+/// How many machines the planner brief lists at most ([`plan_machines_note`]).
+pub const PLAN_MACHINES_LISTED: usize = 24;
+
+/// PLAN-MACHINES-01: the planner brief's paragraph on the machines that can take the project's work
+/// (`nodes::project_machines`): each machine's name, worker, system when it reports one, and harnesses, and that
+/// `requirements.machines` takes those names only. It goes into the `task_shape` value, as the `PlanDedupe` note does,
+/// so every kit's plan template carries it. Empty when no machine is enrolled, which leaves v1's brief unchanged.
+pub fn plan_machines_note(machines: &[plan::Machine]) -> String {
+    if machines.is_empty() {
+        return String::new();
+    }
+    let listed: Vec<String> = machines
+        .iter()
+        .take(PLAN_MACHINES_LISTED)
+        .map(|m| {
+            let mut facts = vec![format!("worker {}", m.worker_id)];
+            facts.extend(m.os.clone());
+            if !m.harnesses.is_empty() {
+                facts.push(m.harnesses.join("/"));
+            }
+            format!("{} ({})", m.name, facts.join(", "))
+        })
+        .collect();
+    format!(
+        "Machines that can take this project's work: {}. A task that must run on a particular machine sets \
+         requirements.machines to machine names from this list, exactly as written (never a system name such as \
+         windows); leave requirements out otherwise. ",
+        listed.join("; ")
+    )
+}
+
 /// v1 `submit` (`controller.py:216-306`).
 pub fn submit(
     ctx: &mut Ctx<'_>,
@@ -1075,6 +1106,9 @@ pub fn submit(
             return Err(bad("External plan must be an object"));
         };
         plan::validate_plan(plan, &allowed)?;
+        // PLAN-MACHINES-01: an external plan names machines that can take the project's work, as a planner's must.
+        plan::resolve_machines(plan, &crate::nodes::project_machines(ctx.view, ctx.config, &project))
+            .map_err(|reason| bad(&reason))?;
         let hex = matches!(&base_commit, Value::String(b) if b.len() == 40 && b.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
         if !hex {
             return Err(bad("External plan requires the enrolled repository base_commit"));
@@ -1232,6 +1266,11 @@ pub fn submit(
             ctx.flags.on(kordlet_types::Flag::PlanDedupe),
             crate::dedupe::PLAN_NOTE,
         ));
+        // PLAN-MACHINES-01: the planner names machines only from those that can take the project's work.
+        vars.task_shape
+            .push_str(&plan_machines_note(&crate::nodes::project_machines(
+                ctx.view, ctx.config, &project,
+            )));
         // `RoleRouting`: an Auto card's planner takes the brain's route; an external plan runs no planner session.
         let routed = if external.is_null() {
             crate::routing_policy::route_step(ctx, &run.cur, "plan", Some(&brain), &allowed, &Map::new(), None)
@@ -1566,7 +1605,13 @@ pub fn try_advance(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<NewE
     let result = obj_at(&job_row.value(), &["result"]);
     match stage.as_str() {
         "plan" => {
-            let planned = plan::try_single_step(plan::structured(&result)?, &p)?;
+            // PLAN-MACHINES-01: the machines the plan names become the machines' own names (an OS word, the machines
+            // of that system). The completion refused a plan naming any other machine; one that still does (a plan
+            // accepted before) keeps its names.
+            let structured = plan::structured(&result)?;
+            let machines = crate::nodes::project_machines(ctx.view, ctx.config, run_row.str("project"));
+            let structured = plan::resolve_machines(&structured, &machines).unwrap_or(structured);
+            let planned = plan::try_single_step(structured, &p)?;
             run_row.set("plan", Value::Object(planned.clone()));
             let tasks = plan::validate_plan(&planned, &allowed)?;
             let base = gv(
@@ -3304,6 +3349,120 @@ mod tests {
             Some(
                 "Implementation passed configured tests and independent review. Deployment is not configured for this project.\nFine"
             )
+        );
+    }
+
+    /// PLAN-MACHINES-01: a Windows and a Mac machine on `demo`, one machine on another project and one whose node the
+    /// owner disabled.
+    fn put_fleet(world: &mut World) {
+        let worker = |id: &str, machine: &str, os: &str, harnesses: Value, project: &str| {
+            crate::entities::worker::Worker::from_v1(&json!({"id": id, "machine": machine, "harnesses": harnesses,
+                "projects": [project], "capacity": 1, "capabilities": ["git-bundle-v1", format!("os:{os}")]}))
+            .unwrap()
+        };
+        world
+            .view
+            .put(&worker("win-worker", "win-box", "windows", json!(["codex"]), "demo"));
+        world.view.put(&worker(
+            "mac-worker",
+            "mac-mini",
+            "macos",
+            json!(["codex", "claude"]),
+            "demo",
+        ));
+        world
+            .view
+            .put(&worker("far-worker", "far-host", "linux", json!(["codex"]), "other"));
+        world
+            .view
+            .put(&worker("off-worker", "off-host", "windows", json!(["codex"]), "demo"));
+        world
+            .view
+            .put(&crate::entities::node::Node::from_v1(&json!({"id": "off-worker", "enabled": false})).unwrap());
+    }
+
+    // PLAN-MACHINES-01: the planner is told the machines that can take the project's work, with the names a task's
+    // `requirements.machines` must use; machines of other projects and disabled nodes are left out, and a project
+    // without machines keeps v1's brief.
+    #[test]
+    fn the_plan_brief_lists_the_machines_that_can_take_the_projects_work() {
+        let mut world = World::new();
+        put_fleet(&mut world);
+        let run_id = world.submit(json!({})).unwrap()["id"].as_str().unwrap().to_string();
+        let prompt = world
+            .step_of(&run_id, "plan")
+            .prompt
+            .as_deref()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            prompt.contains(
+                "Machines that can take this project's work: mac-mini (worker mac-worker, macos, codex/claude); \
+                 win-box (worker win-worker, windows, codex). A task that must run on a particular machine sets \
+                 requirements.machines to machine names from this list"
+            ),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("far-host") && !prompt.contains("off-host"), "{prompt}");
+        let mut bare = World::new();
+        let run_id = bare.submit(json!({})).unwrap()["id"].as_str().unwrap().to_string();
+        let prompt = bare
+            .step_of(&run_id, "plan")
+            .prompt
+            .as_deref()
+            .unwrap_or_default()
+            .to_string();
+        assert!(!prompt.contains("Machines that can take"), "{prompt}");
+        assert!(prompt.contains(&format!("{PLAN_SHAPE_PARALLEL}Implementation agents")));
+    }
+
+    // PLAN-MACHINES-01: an accepted plan's machines are the machines' own names: an exact name stays, an OS word
+    // becomes the machines of that system, and the run's recorded plan says so too.
+    #[test]
+    fn an_accepted_plan_names_the_machines_by_their_own_names() {
+        let mut world = World::with_project(json!({"authorization": "a", "parallel_steps": true,
+            "test_commands": [["python3", "-m", "unittest"]]}));
+        put_fleet(&mut world);
+        let run_id = world.submit(json!({})).unwrap()["id"].as_str().unwrap().to_string();
+        world.plan(
+            &run_id,
+            json!([
+                {"id": "win", "title": "On Windows", "prompt": "Check it on Windows", "harness": "codex",
+                 "depends_on": [], "requirements": {"machines": ["windows"]}},
+                {"id": "mac", "title": "On the Mac", "prompt": "Check it on the Mac", "harness": "codex",
+                 "depends_on": [], "requirements": {"machines": ["mac-mini"]}},
+            ]),
+        );
+        let machines: Vec<Value> = world
+            .steps(&run_id)
+            .iter()
+            .filter(|s| s.stage() == "implement")
+            .map(|s| json!(s.requirements.get().cloned().unwrap_or_default()))
+            .collect();
+        assert_eq!(
+            machines,
+            vec![json!({"machines": ["win-box"]}), json!({"machines": ["mac-mini"]})]
+        );
+        let run = world.run(&run_id).to_v1();
+        assert_eq!(run["plan"]["tasks"][0]["requirements"]["machines"], json!(["win-box"]));
+    }
+
+    // PLAN-MACHINES-01: an external plan that names a machine no enrolled machine is called is refused at submission,
+    // with the name and the machines.
+    #[test]
+    fn an_external_plan_naming_an_unknown_machine_is_refused() {
+        let mut world = World::new();
+        put_fleet(&mut world);
+        let plan = json!({"summary": "Ext", "tasks": [{"id": "x", "title": "X", "prompt": "Do x", "harness": "codex",
+            "requirements": {"machines": ["gpu-rig"]}}]});
+        let Err(Rejection::BadRequest(reason)) =
+            decide_submit(&mut world, json!({"external_plan": plan, "base_commit": A40}))
+        else {
+            panic!("an unknown machine is refused");
+        };
+        assert!(
+            reason.starts_with("Plan task x needs machine 'gpu-rig', and no machine enrolled for this project has that name. Machines: mac-mini (macos), win-box (windows)."),
+            "{reason}"
         );
     }
 

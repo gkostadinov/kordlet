@@ -5,7 +5,8 @@
 //! `approved`, else the summary text, unfenced, as JSON, else the last object that ends the text after some prose.
 //! `validate_plan` admits a bounded task DAG (1 to 12 tasks, unique identifier ids, bounded titles and prompts, an
 //! allowed harness, bounded requirements, known acyclic dependencies). `single_step` folds a plan into one step
-//! unless the project wants parallel steps or the tasks need different machines.
+//! unless the project wants parallel steps or the tasks need different machines. `resolve_machines` holds the
+//! machines a plan names to the machines that can take the project's work (PLAN-MACHINES-01).
 
 use serde_json::{Map, Value};
 
@@ -226,6 +227,163 @@ pub fn allowed_harnesses(project: &Value) -> Vec<String> {
         Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).map(str::to_string).collect(),
         Some(_) => Vec::new(),
     }
+}
+
+/// PLAN-MACHINES-01: a machine that can take a project's work, an enabled node enrolled for the project as its worker
+/// registered (`nodes::project_machines`). The planner is told of these, and a plan's `requirements.machines` must
+/// name them: a step matches a worker's machine name exactly, so any other word keeps it queued forever.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Machine {
+    /// The machine name the worker registered.
+    pub name: String,
+    /// The worker (node) id.
+    pub worker_id: String,
+    /// The system it runs on (`windows`, `macos`, `linux`), from the worker's `os:<system>` capability; `None` when
+    /// it does not say.
+    pub os: Option<String>,
+    /// The harnesses the worker offers.
+    pub harnesses: Vec<String>,
+}
+
+/// PLAN-MACHINES-01: the system words a plan may use instead of machine names, and the system (a worker's
+/// `os:<system>` capability) each stands for. A machine with that very name wins.
+pub const OS_WORDS: [(&str, &str); 6] = [
+    ("windows", "windows"),
+    ("win", "windows"),
+    ("macos", "macos"),
+    ("mac", "macos"),
+    ("linux", "linux"),
+    ("ubuntu", "linux"),
+];
+
+/// The system an OS word stands for, case ignored ([`OS_WORDS`]).
+pub fn os_word(name: &str) -> Option<&'static str> {
+    OS_WORDS
+        .iter()
+        .find(|(word, _)| word.eq_ignore_ascii_case(name))
+        .map(|(_, os)| *os)
+}
+
+/// The machines as a refusal or a queue explanation lists them: `win-box (windows), mac-mini (macos)`, or `none`.
+pub fn machine_list(machines: &[Machine]) -> String {
+    let mut listed: Vec<String> = Vec::new();
+    for machine in machines {
+        let entry = match &machine.os {
+            Some(os) => format!("{} ({os})", machine.name),
+            None => machine.name.clone(),
+        };
+        if !listed.contains(&entry) {
+            listed.push(entry);
+        }
+    }
+    if listed.is_empty() {
+        "none".to_string()
+    } else {
+        listed.join(", ")
+    }
+}
+
+/// The machine names one requested name stands for: itself when a machine has that name; the machines whose name
+/// is the same but for case; else, for an OS word, every machine of that system. Empty when none.
+fn machines_named(name: &str, machines: &[Machine]) -> Vec<String> {
+    let names = |keep: &dyn Fn(&Machine) -> bool| {
+        let mut found: Vec<String> = Vec::new();
+        for machine in machines.iter().filter(|m| keep(m)) {
+            if !found.contains(&machine.name) {
+                found.push(machine.name.clone());
+            }
+        }
+        found
+    };
+    let exact = names(&|m| m.name == name);
+    if !exact.is_empty() {
+        return exact;
+    }
+    let cased = names(&|m| m.name.eq_ignore_ascii_case(name));
+    if !cased.is_empty() {
+        return cased;
+    }
+    match os_word(name) {
+        Some(os) => names(&|m| m.os.as_deref() == Some(os)),
+        None => Vec::new(),
+    }
+}
+
+/// PLAN-MACHINES-01: the plan with every task's `requirements.machines` naming machines that can take the project's
+/// work, or why it cannot. A known machine name is kept; one that differs only in case becomes the machine's name; an
+/// OS word ([`OS_WORDS`]) that no machine is named becomes the machines of that system, when their workers report it.
+/// Any other name refuses the plan, naming it and listing the machines, so the planner can be asked again. A task
+/// whose requirements are malformed is left as it is for [`validate_plan`] to refuse.
+pub fn resolve_machines(plan: &Map<String, Value>, machines: &[Machine]) -> Result<Map<String, Value>, String> {
+    let mut out = plan.clone();
+    let Some(Value::Array(tasks)) = out.get_mut("tasks") else {
+        return Ok(out);
+    };
+    for task in tasks.iter_mut() {
+        let Value::Object(task) = task else {
+            continue;
+        };
+        let id = task.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+        let Some(Value::Object(requirements)) = task.get_mut("requirements") else {
+            continue;
+        };
+        let Some(Value::Array(wanted)) = requirements.get("machines") else {
+            continue;
+        };
+        if !wanted.iter().all(Value::is_string) {
+            continue;
+        }
+        let mut resolved: Vec<String> = Vec::new();
+        for name in wanted.iter().filter_map(Value::as_str) {
+            let found = machines_named(name, machines);
+            if found.is_empty() {
+                let system = match os_word(name) {
+                    Some(os) if machines.iter().any(|m| m.os.is_some()) => format!(" or runs {os}"),
+                    Some(_) if !machines.is_empty() => " (their workers do not report a system)".to_string(),
+                    _ => String::new(),
+                };
+                return Err(format!(
+                    "Plan task {id} needs machine '{name}', and no machine enrolled for this project has that \
+                     name{system}. Machines: {}. Set requirements.machines to names from that list, or leave \
+                     requirements out.",
+                    machine_list(machines)
+                ));
+            }
+            for name in found {
+                if !resolved.contains(&name) {
+                    resolved.push(name);
+                }
+            }
+        }
+        resolved.truncate(MAX_REQUIREMENT_VALUES);
+        requirements.insert(
+            "machines".to_string(),
+            Value::Array(resolved.into_iter().map(Value::String).collect()),
+        );
+    }
+    Ok(out)
+}
+
+/// PLAN-MACHINES-01: why a step that requires the machines `wanted` can never be placed, when none of them is the name
+/// of a machine that can take its project's work: `it needs machine 'windows', and no enrolled machine has that
+/// name (machines: …)`. `None` when it names no machine or names one that exists.
+pub fn unknown_machines(wanted: &[String], machines: &[Machine]) -> Option<String> {
+    if wanted.is_empty() || wanted.iter().any(|w| machines.iter().any(|m| &m.name == w)) {
+        return None;
+    }
+    let quoted: Vec<String> = wanted.iter().map(|w| format!("'{w}'")).collect();
+    let (needs, has) = if quoted.len() == 1 {
+        (format!("machine {}", quoted[0]), "that name")
+    } else {
+        (
+            format!("one of the machines {}", quoted.join(", ")),
+            "any of these names",
+        )
+    };
+    Some(format!(
+        "it needs {needs}, and no enrolled machine has {has} (machines: {})",
+        machine_list(machines)
+    ))
 }
 
 /// v1 `single_step` (`controller.py:132-154`) with the shape P1-01 fixed: the folded plan, or the plan unchanged
@@ -819,6 +977,109 @@ mod tests {
         );
         let folded = single_step(refused.clone(), &json!({}));
         assert_eq!(folded["tasks"].as_array().map(Vec::len), Some(1));
+    }
+
+    fn machine(name: &str, worker: &str, os: Option<&str>) -> Machine {
+        Machine {
+            name: name.into(),
+            worker_id: worker.into(),
+            os: os.map(str::to_string),
+            harnesses: vec!["codex".into()],
+        }
+    }
+
+    fn fleet() -> Vec<Machine> {
+        vec![
+            machine("mac-mini", "mac-worker", Some("macos")),
+            machine("win-box", "win-worker", Some("windows")),
+            machine("win-laptop", "laptop-worker", Some("windows")),
+        ]
+    }
+
+    fn wanting(machines: Value) -> Map<String, Value> {
+        obj(json!({"summary": "s", "tasks": [
+            {"id": "check", "title": "t", "prompt": "p", "harness": "codex", "depends_on": [],
+             "requirements": {"machines": machines}},
+            task("other", &[]),
+        ]}))
+    }
+
+    fn resolved(plan: &Map<String, Value>) -> Value {
+        plan["tasks"][0]["requirements"]["machines"].clone()
+    }
+
+    // PLAN-MACHINES-01: a machine a plan names by its exact name is kept as it is, and so is a task that names none.
+    #[test]
+    fn a_plan_naming_an_enrolled_machine_is_kept() {
+        let plan = wanting(json!(["win-box"]));
+        assert_eq!(resolve_machines(&plan, &fleet()), Ok(plan.clone()));
+        let none = obj(json!({"tasks": [task("a", &[])]}));
+        assert_eq!(resolve_machines(&none, &[]), Ok(none.clone()));
+        // A name that differs only in case is the machine's own name.
+        let cased = resolve_machines(&wanting(json!(["WIN-BOX", "win-box"])), &fleet()).unwrap();
+        assert_eq!(resolved(&cased), json!(["win-box"]));
+        // A malformed list is left for `validate_plan` to refuse.
+        let malformed = wanting(json!([5]));
+        assert_eq!(resolve_machines(&malformed, &fleet()), Ok(malformed.clone()));
+    }
+
+    // PLAN-MACHINES-01: an OS word no machine is named becomes every machine of that system, and a machine named
+    // like the word keeps the word.
+    #[test]
+    fn an_os_word_is_resolved_to_the_machines_of_that_system() {
+        for word in ["windows", "win", "Windows"] {
+            let plan = resolve_machines(&wanting(json!([word])), &fleet()).unwrap();
+            assert_eq!(resolved(&plan), json!(["win-box", "win-laptop"]), "{word}");
+        }
+        let plan = resolve_machines(&wanting(json!(["mac", "mac-mini"])), &fleet()).unwrap();
+        assert_eq!(resolved(&plan), json!(["mac-mini"]));
+        let mut named = fleet();
+        named.push(machine("windows", "odd-worker", Some("linux")));
+        let plan = resolve_machines(&wanting(json!(["windows"])), &named).unwrap();
+        assert_eq!(resolved(&plan), json!(["windows"]));
+        assert_eq!(os_word("Ubuntu"), Some("linux"));
+        assert_eq!(os_word("win-box"), None);
+    }
+
+    // PLAN-MACHINES-01: any other name refuses the plan with a reason that names it and lists the machines.
+    #[test]
+    fn an_unknown_machine_refuses_the_plan_with_the_machines_it_could_name() {
+        let refused = resolve_machines(&wanting(json!(["win-box", "gpu-rig"])), &fleet()).unwrap_err();
+        assert_eq!(
+            refused,
+            "Plan task check needs machine 'gpu-rig', and no machine enrolled for this project has that name. Machines: \
+             mac-mini (macos), win-box (windows), win-laptop (windows). Set requirements.machines to names from that \
+             list, or leave requirements out."
+        );
+        // An OS word no machine runs, or machines that do not report their system.
+        let linux = resolve_machines(&wanting(json!(["linux"])), &fleet()).unwrap_err();
+        assert!(linux.contains("'linux', and no machine enrolled for this project has that name or runs linux."));
+        let silent = vec![machine("host-a", "w1", None)];
+        let windows = resolve_machines(&wanting(json!(["windows"])), &silent).unwrap_err();
+        assert!(windows.contains("has that name (their workers do not report a system). Machines: host-a."));
+        let alone = resolve_machines(&wanting(json!(["windows"])), &[]).unwrap_err();
+        assert!(alone.contains("has that name. Machines: none."), "{alone}");
+    }
+
+    // PLAN-MACHINES-01: the queue says which machine a step waits for when none of its machines exists.
+    #[test]
+    fn a_step_naming_no_enrolled_machine_is_explained_by_its_names() {
+        let wanted = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            unknown_machines(&wanted(&["windows"]), &fleet()).as_deref(),
+            Some(
+                "it needs machine 'windows', and no enrolled machine has that name (machines: mac-mini (macos), \
+                 win-box (windows), win-laptop (windows))"
+            )
+        );
+        assert_eq!(
+            unknown_machines(&wanted(&["a", "b"]), &[]).as_deref(),
+            Some(
+                "it needs one of the machines 'a', 'b', and no enrolled machine has any of these names (machines: none)"
+            )
+        );
+        assert_eq!(unknown_machines(&wanted(&["windows", "win-box"]), &fleet()), None);
+        assert_eq!(unknown_machines(&[], &fleet()), None);
     }
 
     #[test]

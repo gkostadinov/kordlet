@@ -16,7 +16,9 @@
 //! An implement step's subagents paragraph (`kordlet_domain::pipeline::IMPLEMENT_SUBAGENTS`, IDEAS-01) is the one
 //! deliberate addition to v1's text; the comparison takes it out after checking the plan's implement steps have it.
 //! The review brief's sentence on session screenshots ([`REVIEW_SESSION_SCREENSHOTS`], COMPUTER-USE-EVIDENCE-01) is
-//! the other: every review step must carry it, and the comparison takes it out the same way.
+//! another: every review step must carry it, and the comparison takes it out the same way. The planner brief's list of
+//! the machines that can take the project's work (`kordlet_domain::pipeline::plan_machines_note`, PLAN-MACHINES-01)
+//! is the third: the plan step must carry it for the registered worker, and the comparison takes it out too.
 
 use kordlet_domain::command::{run as run_cmd, worker as worker_cmd};
 use kordlet_domain::config::Config;
@@ -155,8 +157,9 @@ impl Driver {
         None
     }
 
-    /// The scenario through the engine: every step's `{stage, prompt}` in creation order.
-    fn run(scenario: &Value) -> Vec<Value> {
+    /// The scenario through the engine: every step's `{stage, prompt}` in creation order, and the machines paragraph
+    /// the planner brief carries for the registered worker.
+    fn run(scenario: &Value) -> (Vec<Value>, String) {
         let mut driver = Driver::new(&scenario["project"]);
         let register = obj(
             json!({"id": "worker-1", "machine": "worker-1", "harnesses": ["codex", "claude"],
@@ -167,6 +170,11 @@ impl Driver {
             body: register,
         });
         assert!(registered.is_ok(), "{registered:?}");
+        let machines = kordlet_domain::pipeline::plan_machines_note(&kordlet_domain::nodes::project_machines(
+            &driver.view,
+            &driver.config,
+            "demo",
+        ));
         let body = obj(json!({"project": "demo", "idea": scenario["idea"], "idempotency_key": "parity"}));
         let run_id = match driver.decide(
             Command::Run(run_cmd::Cmd::Submit {
@@ -200,7 +208,7 @@ impl Driver {
             });
             assert!(done.is_ok(), "{stage}: {done:?}");
         }
-        driver
+        let steps = driver
             .view
             .steps_of_run(&run_id)
             .iter()
@@ -208,7 +216,8 @@ impl Driver {
                 let doc = s.to_v1();
                 json!({"stage": doc["stage"], "prompt": doc["prompt"]})
             })
-            .collect()
+            .collect();
+        (steps, machines)
     }
 }
 
@@ -285,7 +294,12 @@ fn every_prompt_of_a_whole_run_is_byte_equal_to_v1() {
     assert_eq!(expected.len(), scenarios.len());
     for (scenario, v1) in scenarios.iter().zip(&expected) {
         let name = scenario["name"].as_str().unwrap_or_default();
-        let ours = Driver::run(scenario);
+        let (ours, machines) = Driver::run(scenario);
+        // PLAN-MACHINES-01: the planner brief lists the registered worker's machine; no other step does.
+        assert!(
+            machines.contains("worker-1 (worker worker-1, codex/claude)"),
+            "{name}: {machines}"
+        );
         let v1 = v1.as_array().cloned().unwrap_or_default();
         let stages = |steps: &[Value]| -> Vec<String> {
             steps
@@ -316,7 +330,18 @@ fn every_prompt_of_a_whole_run_is_byte_equal_to_v1() {
                 mine["stage"]
             );
             assert_eq!(
-                json!(prompt.replace(subagents, "").replace(REVIEW_SESSION_SCREENSHOTS, "")),
+                mine["stage"] == "plan",
+                prompt.contains(&machines),
+                "{name}: step {i} ({}) carries the machines paragraph exactly when it is the plan",
+                mine["stage"]
+            );
+            assert_eq!(
+                json!(
+                    prompt
+                        .replace(subagents, "")
+                        .replace(REVIEW_SESSION_SCREENSHOTS, "")
+                        .replace(&machines, "")
+                ),
                 theirs["prompt"],
                 "{name}: step {i} ({}) renders v1's prompt byte for byte",
                 mine["stage"]

@@ -31,6 +31,12 @@ machine = "host-a"
 harnesses = ["claude"]
 projects = ["demo"]
 
+# PLAN-MACHINES-01: the machine the plan's tasks require is enrolled, so the plan is accepted; it never claims, so the
+# implementation steps stay queued.
+[[fixture.workers]]
+id = "elsewhere"
+projects = ["demo"]
+
 [[provider_script]]
 cli = "claude"
 stage = "plan"
