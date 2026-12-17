@@ -62,6 +62,8 @@ const UNCERTAIN: &str = "Command outcome is uncertain; inspect private receipt b
 const REJECTED: &str = "GitHub or Git rejected the operation; normal repository protection remains authoritative";
 const BOUND: usize = 2 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(60);
+/// How long a pull request that is neither clean nor visibly waiting is read again before a publication fails.
+const SETTLE: Duration = Duration::from_secs(60);
 
 /// The clock and the pause of a publication's wait loop; tests advance a manual one.
 pub trait Pacer {
@@ -858,7 +860,17 @@ impl Forge for GitHubForge {
             _ => return Err(blocked("Missing pull request identity")),
         };
         self.progress(json!({"head": spec.head, "pr_number": number, "phase": "pr_created"}))?;
-        let deadline = self.pacer.now_us() + options.wait.as_micros() as u64;
+        let started = self.pacer.now_us();
+        let deadline = started + options.wait.as_micros() as u64;
+        // A pull request that is neither clean nor visibly waiting may be GitHub catching up (the last check finished
+        // between the two reads, mergeability not recomputed yet, a required job not queued yet), so a short wait that
+        // defers pending checks reads it again for this long before calling it final. Without deferral the enrolled
+        // wait stands.
+        let settled = if options.defer_pending {
+            started + options.wait.max(SETTLE).as_micros() as u64
+        } else {
+            deadline
+        };
         let merged = loop {
             let row = self.api(&format!("/pulls/{number}"))?;
             self.checked_pr(number, &row)?;
@@ -904,7 +916,7 @@ impl Forge for GitHubForge {
                 break self.api(&format!("/pulls/{number}"))?;
             }
             let now = self.pacer.now_us();
-            if now >= deadline {
+            if now >= deadline && (waiting || now >= settled) {
                 let state = row.get("mergeable_state");
                 let state_ok = matches!(state, None | Some(Value::Null))
                     || matches!(
@@ -936,8 +948,8 @@ impl Forge for GitHubForge {
                     "PR remains pending normal checks/reviews; it has not been marked Done",
                 ));
             }
-            self.pacer
-                .pause(Duration::from_micros((deadline - now).min(10_000_000)));
+            let until = if now >= deadline { settled } else { deadline };
+            self.pacer.pause(Duration::from_micros((until - now).min(10_000_000)));
         };
         let commit_sha = text_at(&merged, &["merge_commit_sha"]).filter(|c| is_revision(c));
         let (true, Some(commit_sha)) = (is_true(at(&merged, &["merged"])), commit_sha) else {
@@ -2214,6 +2226,53 @@ mod tests {
         };
         assert_eq!(receipt.pr_number, Some(1));
         assert!(rig.receipt(PENDING_RECEIPT).is_none(), "the pending receipt is cleared");
+    }
+
+    // MANAGED-MERGE-WAIT-01: with no wait, a pull request whose checks visibly run goes back pending at once, but one
+    // that is neither clean nor visibly waiting (GitHub catching up after its last check) is read again for a minute
+    // before the publication fails.
+    #[test]
+    fn a_short_wait_reads_a_blocked_pull_request_again_before_it_fails() {
+        let rig = rig(|model, head, _| {
+            model["checks"] = json!({head: [{"id": 5, "name": "ci", "head_sha": head, "status": "queued"}]});
+            model["statuses"] = json!({head: {"state": "success", "statuses": []}});
+            model["pull_defaults"] = json!({"mergeable": false, "mergeable_state": "blocked"});
+        });
+        let defer = PublishOptions {
+            wait: Duration::ZERO,
+            defer_pending: true,
+            ..PublishOptions::default()
+        };
+        let clock: Arc<Manual> = Arc::default();
+        let Publication::Pending(_) = rig.forge_with(&[], clock.clone()).publish(defer).expect("pending") else {
+            panic!("expected a pending publication");
+        };
+        let anchored = rig.forge_with(&[("KORDLET_PUBLICATION_PR_NUMBER", "1")], clock.clone());
+        let Publication::Pending(_) = anchored.publish(defer).expect("pending") else {
+            panic!("expected a pending publication");
+        };
+        assert_eq!(
+            clock.now_us(),
+            0,
+            "visibly running checks go back to the controller without waiting"
+        );
+
+        let done = json!({"id": 5, "name": "ci", "head_sha": rig.head, "status": "completed", "conclusion": "success"});
+        let patch = json!({"repos": {REPO: {"checks": {rig.head.as_str(): [done]}}}});
+        rig.forge.patch(&patch).expect("patch");
+        let reads = || {
+            rig.forge
+                .requests()
+                .iter()
+                .filter(|r| r.method == "GET" && r.path == "/repos/acme/demo/pulls/1")
+                .count()
+        };
+        let before = reads();
+        let error = anchored.publish(defer).expect_err("still blocked");
+        assert!(error.0.contains("PR remains pending"), "{}", error.0);
+        assert_eq!(clock.now_us(), SETTLE.as_micros() as u64, "read again for a minute");
+        assert!(reads() - before > 2, "the pull request was read again while it settled");
+        assert!(rig.mutations().iter().all(|m| !m.ends_with("/merge")), "nothing merged");
     }
 
     #[test]

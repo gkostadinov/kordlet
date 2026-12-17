@@ -248,7 +248,17 @@ caps still apply; switching to Auto cannot grant publication authority.
 For a project with `github_repo`, the worker publishes through Kordlet's own
 GitHub adapter; the enrolled `merge_commands` must still match on controller and
 worker, and the adapter reads its options (`--allow-unprotected`,
-`--defer-pending`, `--wait-seconds`) from them. A project without a GitHub
+`--defer-pending`, `--wait-seconds`) from them. An `@adapter:<name>` merge
+command, such as a managed project's fixed `@adapter:github-merge`, also takes its wait
+options from the command the worker enrolls for the adapter (for a managed
+project, its publication grant), and only when that command has
+`--defer-pending`: with `--defer-pending --wait-seconds 0`, the merge opens the
+pull request and hands it to the controller, which polls it every two minutes
+for up to three hours and merges it once its checks pass, instead of the step
+waiting ten minutes for the checks and then failing. When the merge defers
+pending checks, a pull request that is neither mergeable nor visibly waiting
+is read again for at least a minute before the step fails. An idea publication keeps the adapter's own handling, and the grant
+cannot loosen the protection check. A project without a GitHub
 repository runs its enrolled commands instead, and they must leave a bounded
 merge receipt. Publication preserves normal PR protection, uses the exact
 verified head, and fails or waits when the target base changes. It never uses a

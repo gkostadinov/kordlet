@@ -28,7 +28,8 @@
 //!
 //! Differences from v1: the enrolled helper command is not executed (the native adapter replaces it, but the enrollment
 //! must still list the same commands on both sides, and the flags it carries, `--allow-unprotected`, `--defer-pending`
-//! and `--wait-seconds`, are read from it); the independent re-verification of failed check rows that
+//! and `--wait-seconds`, are read from it, and the wait options also from the command the worker's registry enrolls
+//! for an `@adapter:` merge command, see [`adapter_commands`]); the independent re-verification of failed check rows that
 //! `swarmhub/ci_recovery.py` does is limited to re-reading the exact open pull request.
 //!
 //! This file is a frozen safety surface (`frozen.d/`).
@@ -264,6 +265,21 @@ impl HelperFlags {
     }
 }
 
+/// The commands this worker's registry enrolls for the `@adapter:<name>` merge commands, such as the publication
+/// grant's command a managed project's fixed `@adapter:github-merge` stands for. Only their wait options are read, and
+/// only together (`--defer-pending`, with its `--wait-seconds`): then the merge opens the pull request and hands it to
+/// the controller, which polls it every two minutes for up to three hours, where the adapter alone waited ten minutes
+/// for its checks and then failed. An idea publication keeps the adapter's own handling, since the controller never
+/// resumes a pending one, and a grant never loosens the protection the enrollment requires or turns a merge into a dry
+/// run.
+fn adapter_commands(commands: &[Vec<String>], local: &Value) -> Vec<Vec<String>> {
+    commands
+        .iter()
+        .filter(|argv| argv.first().is_some_and(|a| a.starts_with("@adapter:")))
+        .filter_map(|argv| crate::execute::command_stage::expand_command(argv, local).ok())
+        .collect()
+}
+
 /// The enrollment checks of a merge job: the worker's enrollment and the controller's must agree.
 pub fn enforce(job: &Value, local: &Value) -> Result<Plan, Refusal> {
     let remote = job.get("project_config").unwrap_or(&Value::Null);
@@ -450,8 +466,14 @@ pub fn enforce(job: &Value, local: &Value) -> Result<Plan, Refusal> {
         && default_branch == text(remote, "default_branch")
         && Some(target) != default_branch
         && !truthy(job.get("publication_pending"));
+    let mut flags = HelperFlags::read(&commands);
+    let granted = HelperFlags::read(&adapter_commands(&commands, local));
+    if idea.is_none() && granted.defer_pending {
+        flags.defer_pending = true;
+        flags.wait_seconds = flags.wait_seconds.or(granted.wait_seconds);
+    }
     Ok(Plan {
-        flags: HelperFlags::read(&commands),
+        flags,
         commands,
         target: target.to_string(),
         head: head.to_string(),
@@ -1083,8 +1105,13 @@ mod tests {
 
     #[cfg(unix)]
     impl StageHost for TestHost {
-        fn local_enrollment(&self, _: &Job) -> Option<Value> {
-            Some(local())
+        fn local_enrollment(&self, job: &Job) -> Option<Value> {
+            // A managed enrollment (one with an adapter registry) is the one the job's project carries.
+            let managed = job
+                .spec
+                .get("project_config")
+                .filter(|c| c.get("command_adapters").is_some());
+            Some(managed.cloned().unwrap_or_else(local))
         }
         fn workspace(&self, _: &Job) -> Option<PathBuf> {
             Some(self.checkout.clone())
@@ -1400,6 +1427,125 @@ mod tests {
             .as_secs_f64();
         let observed = destination["observed_at"].as_f64().expect("seconds since the epoch");
         assert!((now - 60.0..=now).contains(&observed), "{observed} vs {now}");
+    }
+
+    // MANAGED-MERGE-WAIT-01: a managed project's fixed adapter takes its wait options from the command the worker's
+    // publication grant enrolls for it, so a pull request whose checks are still queued goes back to the controller to
+    // poll at once, instead of holding the worker ten minutes and failing; the poll after the checks pass merges it.
+    // An idea publication and the grant's other options keep what the enrollment decides.
+    #[cfg(unix)]
+    #[test]
+    fn a_managed_merge_hands_running_checks_to_the_controller() {
+        let grant = json!([
+            "@python",
+            "/opt/merge_github_pr.py",
+            "--allow-unprotected",
+            "--defer-pending",
+            "--wait-seconds",
+            "0"
+        ]);
+        let managed = json!({"merge_commands": [["@adapter:github-merge"]], "merge_policy": "pull_request",
+            "github_repo": REPO, "merge_enabled": true, "merge_branches": ["main"], "default_branch": "main",
+            "command_adapters": {"github-merge": grant}});
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let mut plain = job(&a, &b, "main", json!({}));
+        plain["project_config"] = managed.clone();
+        let plan = enforce(&plain, &managed).expect("authorized");
+        assert_eq!(
+            plan.flags,
+            HelperFlags {
+                defer_pending: true,
+                wait_seconds: Some(0),
+                ..HelperFlags::default()
+            },
+            "only the wait options come from the grant"
+        );
+        let mut finish = job(
+            &a,
+            &b,
+            "main",
+            json!({"publish_mode": "idea_pull_request", "publication_branch": "kordlet/add-login",
+                   "pull_request": {"title": "Add login", "body": "Adds the login page."}}),
+        );
+        finish["project_config"] = managed.clone();
+        finish["project_config"]["idea_branches"] = json!({"kordlet/add-login": {}});
+        let idea = enforce(&finish, &managed).expect("the finish step");
+        assert_eq!(
+            idea.flags,
+            HelperFlags::default(),
+            "an idea publication keeps its own wait"
+        );
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let spec = RepoSpec {
+            name: "demo".into(),
+            branch: "main".into(),
+            files: [("a.txt".to_string(), "one".to_string())].into(),
+            commits: Vec::new(),
+        };
+        let repo = FixtureRepo::create(dir.path(), &spec).expect("fixture repository");
+        let base = repo.head().to_string();
+        std::fs::write(repo.path().join("b.txt"), "two").expect("write");
+        vcs(repo.path(), &["add", "-A"]);
+        vcs(repo.path(), &["commit", "-q", "-m", "change"]);
+        let head = vcs(repo.path(), &["rev-parse", "HEAD"]);
+        let evidence = dir.path().join("evidence");
+        std::fs::create_dir_all(&evidence).expect("evidence");
+        let protection = json!({"required_status_checks": {"strict": true, "contexts": ["CI"]},
+            "enforce_admins": {"enabled": true}, "allow_force_pushes": {"enabled": false}});
+        let check = |status: &str, conclusion: Value| json!([{"id": 5, "name": "CI", "head_sha": head, "status": status, "conclusion": conclusion}]);
+        let model = json!({"default_branch": "main", "bare": repo.origin(), "pulls": [],
+            "branches": {"main": {"sha": base, "protected": true, "protection": protection}},
+            "pull_defaults": {"mergeable": false, "mergeable_state": "blocked"},
+            "checks": {head.clone(): check("queued", Value::Null)}});
+        let forge =
+            ForgeServer::start(&dir.path().join("forge"), &json!({"repos": {REPO: model}})).expect("forge starts");
+        let host = TestHost {
+            checkout: repo.path().to_path_buf(),
+            origin: repo.origin().to_path_buf(),
+            evidence,
+            gh: forge.gh().to_path_buf(),
+        };
+        let emit = |_: &str, _: Value| {};
+        let managed_job = |extra: Value| {
+            let mut job = job(&head, &base, "main", extra);
+            job["project_config"] = managed.clone();
+            Job::from_claim(job).expect("a claimed job")
+        };
+
+        let started = std::time::Instant::now();
+        let pending = execute(&host, &managed_job(json!({})), &emit);
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the step does not wait for the checks itself"
+        );
+        assert!(!pending.ok);
+        assert_eq!(pending.extra["error"], "publication_pending", "{}", pending.summary);
+        let data = &pending.extra["data"];
+        assert_eq!(data["publication_pending"]["phase"], "waiting_checks");
+        assert_eq!(data["publication_pending"]["pr_number"], 1);
+        // The record the controller matches against the enrolled command: the adapter, never the grant's argv.
+        assert_eq!(
+            data["commands"],
+            json!([{"argv": ["@adapter:github-merge"], "returncode": 0, "error": null}])
+        );
+        assert!(
+            forge.mutations().iter().all(|m| !m.path.ends_with("/merge")),
+            "nothing is merged yet"
+        );
+
+        let mut pulls = forge.state()["repos"][REPO]["pulls"].clone();
+        pulls[0]["mergeable"] = json!(true);
+        pulls[0]["mergeable_state"] = json!("clean");
+        forge
+            .patch(&json!({"repos": {REPO: {"pulls": pulls,
+                "checks": {head.clone(): check("completed", json!("success"))}}}}))
+            .expect("the checks pass");
+        let poll = managed_job(json!({"publication_pending": data["publication_pending"].clone()}));
+        let merged = execute(&host, &poll, &emit);
+        assert!(merged.ok, "{}", merged.summary);
+        assert_eq!(merged.extra["data"]["merge"]["pr_number"], 1);
+        assert_eq!(merged.extra["data"]["merge"]["verified_via"], "github_api");
     }
 
     // IDEAS-01: an idea publication needs GitHub in both enrollments. A card lands only in an idea branch that is no

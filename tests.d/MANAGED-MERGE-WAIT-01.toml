@@ -1,0 +1,7 @@
+# A managed project's merge hands a pull request whose checks are still running to the controller to poll, and a
+# short wait reads a blocked pull request again before it fails.
+package = "MANAGED-MERGE-WAIT-01"
+
+[added]
+kordlet-targets = 1
+kordlet-worker = 1
