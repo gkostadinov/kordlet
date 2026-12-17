@@ -67,8 +67,44 @@ export function projectPayload(existing, form, initialAllowed, publication) {
   if (!existing || form.auto_install_dependencies !== (existing.auto_install_dependencies !== false)) payload.auto_install_dependencies = form.auto_install_dependencies;
   if (!existing || !sameSet(form.worker_ids, existing.selected_workers || [])) payload.worker_ids = form.worker_ids;
   if (!sameSet(form.allowed_harnesses, initialAllowed)) payload.allowed_harnesses = form.allowed_harnesses;
+  // The step time limits are set on an existing project only, each when the owner changed it.
+  if (existing) {
+    for (const key of ['implement_timeout_s', 'timeout_s']) {
+      if (Number.isInteger(form[key]) && form[key] !== existing.step_limits?.[key]) payload[key] = form[key];
+    }
+    // An implementation with no limit of its own follows the other steps' (at least an hour): a change to those keeps
+    // the implementation limit shown, so it never moves unseen.
+    const shown = existing.step_limits?.implement_timeout_s;
+    if ('timeout_s' in payload && !('implement_timeout_s' in payload) && Number.isInteger(shown)) payload.implement_timeout_s = shown;
+  }
   if (publication) payload.publication = publication;
   return payload;
+}
+
+/** The longest and shortest step time limit, in seconds, the controller accepts. */
+export const STEP_LIMIT_RANGE = [60, 14400];
+
+/** Seconds from a number of hours or minutes typed in the form (`unit` 3600 or 60), or null when it is not a number. */
+export function limitSeconds(value, unit) {
+  const number = Number.parseFloat(String(value ?? '').trim().replace(',', '.'));
+  return Number.isFinite(number) ? Math.round(number * unit) : null;
+}
+
+/** A time limit as the owner reads it: `3 h`, `1 h 30 min`, `30 min`. */
+export function limitText(seconds) {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '';
+  const minutes = Math.round(seconds / 60);
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return [hours ? hours + ' h' : '', rest ? rest + ' min' : ''].filter(Boolean).join(' ') || '1 min';
+}
+
+/** The project's step time limits in one line, or '' when the controller sent none. */
+export function limitsText(project) {
+  const limits = project?.step_limits || {};
+  const implement = limitText(limits.implement_timeout_s);
+  const other = limitText(limits.timeout_s);
+  return [implement ? 'Implementation ' + implement : '', other ? 'other steps ' + other : ''].filter(Boolean).join(' · ');
 }
 
 /** `owner/name` of a GitHub repository typed as `owner/name` or as its address, lowercased as the controller stores it. */
@@ -168,6 +204,7 @@ export function mount(root, route, { setTitle }) {
               project.default_branch ? [h('dt', { text: project.default_target_branch ? 'GitHub default' : 'Default branch' }), h('dd', { class: 'mono', text: project.default_branch })] : null,
               ...mergeRows(project),
               project.test_command ? [h('dt', { text: 'Checks' }), h('dd', null, h('pre', { class: 'tx-pre compact', text: project.test_command }))] : null,
+              limitsText(project) ? [h('dt', { text: 'Time limits' }), h('dd', { text: limitsText(project) })] : null,
               project.selected_workers?.length ? [h('dt', { text: 'Machines' }), h('dd', null, project.selected_workers.map((id) => chip(state.nodes.list.find((n) => n.id === id)?.machine || id, 'chip-machine')))] : null));
           return panel;
         })) : emptyState('No projects yet', 'Add a GitHub repository to start giving the swarm work.'));
@@ -211,6 +248,18 @@ export function mount(root, route, { setTitle }) {
     lead.addEventListener('change', syncAgents); syncAgents();
     const checks = h('textarea', { class: 'input mono', rows: 3, value: existing?.test_command || '', placeholder: 'npm test', spellcheck: 'false' });
     const install = h('input', { type: 'checkbox', checked: existing ? existing.auto_install_dependencies !== false : true });
+    // How long one step may run: implementation in hours, every other step in minutes (an existing project only).
+    const limits = existing?.step_limits || {};
+    // A box left as it was shown sends nothing, so a limit the boxes round (4000 s shows as 1.11 h) never changes.
+    const shownHours = Number.isFinite(limits.implement_timeout_s) ? String(+(limits.implement_timeout_s / 3600).toFixed(2)) : '';
+    const shownMinutes = Number.isFinite(limits.timeout_s) ? String(Math.round(limits.timeout_s / 60)) : '';
+    const implementHours = h('input', { class: 'input', type: 'number', max: 4, step: 'any', inputmode: 'decimal', value: shownHours });
+    const otherMinutes = h('input', { class: 'input', type: 'number', min: 1, max: 240, step: 1, inputmode: 'numeric', value: shownMinutes });
+    const limitsField = existing ? h('div', { class: 'field' }, h('span', { class: 'field-label', text: 'Time limits' }),
+      h('div', { class: 'limit-fields' },
+        h('label', { class: 'field' }, h('span', { class: 'muted small', text: 'Implementation (hours)' }), implementHours),
+        h('label', { class: 'field' }, h('span', { class: 'muted small', text: 'Other steps (minutes)' }), otherMinutes)),
+      h('p', { class: 'muted small', text: 'How long one step may run: an implementation, and every other step (plan, test, review, merge). A step that runs out of time keeps its work and is retried with twice the time, up to 4 hours. New limits apply to steps that start after saving.' })) : null;
     // A new project starts in the idea branch mode (docs/v2/ideas.md); an existing one keeps its mode.
     const initialMode = existing?.publication?.mode || (existing ? (existing.completion_action === 'verify' ? 'verify' : 'manual_merge') : 'idea_branch');
     const publication = h('select', { class: 'select' }, Object.entries(PUBLICATION).filter(([id]) => id !== 'manual_merge' || initialMode === 'manual_merge').map(([id, [label]]) => h('option', { value: id, text: label })));
@@ -302,6 +351,7 @@ export function mount(root, route, { setTitle }) {
         h('p', { class: 'muted small', text: 'A machine takes a task only with an agent it runs. OMP and Paseo need a machine set up for them.' })),
       field('Verification commands', checks, h('p', { class: 'muted small', text: 'One command per line. These trusted checks run after implementation.' })),
       h('label', { class: 'check' }, install, h('span', { text: 'Install dependencies automatically before checks' })),
+      limitsField,
       field('When a task is done', publication, publicationNote),
       prefixField, autoMergeField, autoFixField, subagentsField,
       publisherField,
@@ -316,10 +366,19 @@ export function mount(root, route, { setTitle }) {
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
       if (publication.value === 'idea_branch' && branchPrefixProblem(prefix.value)) { error.textContent = 'Branch prefix: ' + branchPrefixProblem(prefix.value); prefix.focus(); return; }
+      const implementLimit = implementHours.value === shownHours ? null : limitSeconds(implementHours.value, 3600);
+      const otherLimit = otherMinutes.value === shownMinutes ? null : limitSeconds(otherMinutes.value, 60);
+      const outside = (value) => value !== null && (value < STEP_LIMIT_RANGE[0] || value > STEP_LIMIT_RANGE[1]);
+      if (existing && (outside(implementLimit) || outside(otherLimit))) {
+        error.textContent = 'Time limits: each step may run from 1 minute to 4 hours.';
+        (outside(implementLimit) ? implementHours : otherMinutes).focus();
+        return;
+      }
       const settings = { branch_prefix: prefix.value, pr_auto_merge: autoMerge.checked, auto_fix: autoFix.checked, subagents: subagents.checked };
       const publicationBody = publicationPayload({ existing, mode: publication.value, initialMode, publisher: publisher.value, initialPublisher, settings, initialSettings });
       const payload = projectPayload(existing, { name: name.value.trim(), github_repo: repo.value.trim(), planner_harness: lead.value, test_command: checks.value.trim(),
-        auto_install_dependencies: install.checked, worker_ids: tickedWorkers(), allowed_harnesses: allowedNow() }, initialAllowed, publicationBody);
+        auto_install_dependencies: install.checked, worker_ids: tickedWorkers(), allowed_harnesses: allowedNow(),
+        implement_timeout_s: implementLimit, timeout_s: otherLimit }, initialAllowed, publicationBody);
       save.disabled = true; error.textContent = '';
       try {
         const result = await saveProject(existing, payload);

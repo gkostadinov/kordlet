@@ -105,6 +105,8 @@ textarea.input { resize: vertical; line-height: 1.5; }
 .input[readonly], .input:disabled { background: var(--surface-2); color: var(--text-2); }
 .input:disabled { cursor: not-allowed; }
 .field-label { font-size: 12.5px; font-weight: 600; color: var(--text-2); }
+.limit-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 0 16px; }
+.limit-fields > .field { margin-bottom: 0; }
 .check { display: inline-flex; align-items: center; gap: 7px; font-size: 13.5px; cursor: pointer; }
 .check.sm { font-size: 12.5px; color: var(--text-2); }
 .check input, .choice input { accent-color: var(--ink); width: 15px; height: 15px; margin: 0; }

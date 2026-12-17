@@ -22,7 +22,7 @@ import {
   ideaWaiting,
   projectPublishMode,
 } from "../../../hub/model.js";
-import { ideaSettings, projectPayload, publicationPayload } from "../../../hub/view-settings.js";
+import { ideaSettings, limitSeconds, limitText, limitsText, projectPayload, publicationPayload } from "../../../hub/view-settings.js";
 import { createBrainstorm, createTask, ideaUpdate } from "../../../hub/actions.js";
 import { setMock } from "../../../hub/api.js";
 
@@ -260,4 +260,43 @@ test("a project edit sends only the fields the owner changed, so idea settings a
     projectPayload(null, { ...form, name: "", github_repo: "acme/demo", test_command: "" }, ["codex", "claude"], { mode: "idea_branch", worker_id: null }),
     { github_repo: "acme/demo", planner_harness: "claude", test_command: "", auto_install_dependencies: true, worker_ids: ["w-2", "w-1"], publication: { mode: "idea_branch", worker_id: null } },
   );
+});
+
+test("a project's step time limits are shown, read from the form and sent only when changed", () => {
+  const existing = {
+    id: "demo", name: "Demo", planner_harness: "claude", test_command: "npm test", auto_install_dependencies: true,
+    selected_workers: ["w-1"], step_limits: { timeout_s: 1800, implement_timeout_s: 3600 },
+  };
+  const form = {
+    name: "Demo", github_repo: "", planner_harness: "claude", test_command: "npm test", auto_install_dependencies: true,
+    worker_ids: ["w-1"], allowed_harnesses: ["codex", "claude"], implement_timeout_s: null, timeout_s: null,
+  };
+  const allowed = ["codex", "claude"];
+  // Boxes left as shown send nothing; the same value typed again sends nothing either.
+  assert.deepEqual(projectPayload(existing, form, allowed, null), {});
+  assert.deepEqual(projectPayload(existing, { ...form, implement_timeout_s: 3600 }, allowed, null), {});
+  // Three hours for implementation, 45 minutes for the other steps.
+  assert.deepEqual(
+    projectPayload(existing, { ...form, implement_timeout_s: limitSeconds("3", 3600), timeout_s: limitSeconds("45", 60) }, allowed, null),
+    { implement_timeout_s: 10800, timeout_s: 2700 },
+  );
+  // A new project cannot set them; the controller takes them on an edit only.
+  assert.deepEqual(
+    projectPayload(null, { ...form, github_repo: "acme/demo", implement_timeout_s: 10800 }, allowed, null),
+    { github_repo: "acme/demo", name: "Demo", planner_harness: "claude", test_command: "npm test", auto_install_dependencies: true, worker_ids: ["w-1"] },
+  );
+  // A change to the other steps' limit keeps the implementation limit shown, which would otherwise follow it.
+  assert.deepEqual(
+    projectPayload(existing, { ...form, timeout_s: 7200 }, allowed, null),
+    { timeout_s: 7200, implement_timeout_s: 3600 },
+  );
+  assert.equal(limitSeconds("1,5", 3600), 5400);
+  assert.equal(limitSeconds("", 3600), null);
+  assert.equal(limitSeconds("soon", 60), null);
+  assert.equal(limitText(10800), "3 h");
+  assert.equal(limitText(5400), "1 h 30 min");
+  assert.equal(limitText(1800), "30 min");
+  assert.equal(limitText(null), "");
+  assert.equal(limitsText({ step_limits: { timeout_s: 1800, implement_timeout_s: 10800 } }), "Implementation 3 h · other steps 30 min");
+  assert.equal(limitsText({}), "");
 });

@@ -1991,6 +1991,15 @@ pub fn public(view: &dyn View, config: &Config, now: TsUs, project_id: &str, pro
         );
     }
     out.insert("test_command".to_string(), field("test_command", json!("")));
+    // The time limits a new step gets, in seconds (`pipeline::step_timeout_s`): `null` where a stored value is not one.
+    let limit = |stage: &str| {
+        crate::pipeline::step_timeout_s(stage, project.get("timeout_s"), project.get("implement_timeout_s"))
+            .map_or(Value::Null, |s| json!(s))
+    };
+    out.insert(
+        "step_limits".to_string(),
+        json!({"timeout_s": limit("plan"), "implement_timeout_s": limit("implement")}),
+    );
     out.insert(
         "readiness".to_string(),
         json!({"status": status, "message": message, "workers": details}),
@@ -4996,17 +5005,24 @@ mod command_tests {
     #[test]
     fn an_owner_sets_a_projects_step_time_limits() {
         let mut world = world();
-        let id = create(&mut world, "npm test").expect("created")["id"]
-            .as_str()
-            .expect("an id")
-            .to_string();
+        let created = create(&mut world, "npm test").expect("created");
+        let id = created["id"].as_str().expect("an id").to_string();
+        // The listing shows the limits a new step gets: 30 minutes, and an hour for an implementation.
+        assert_eq!(
+            created["step_limits"],
+            json!({"timeout_s": 1800, "implement_timeout_s": 3600})
+        );
         let update = |world: &mut World, body: Value| {
             world.answer(Command::Project(Cmd::Update {
                 project_id: id.clone(),
                 body: obj(body),
             }))
         };
-        update(&mut world, json!({"timeout_s": 3600, "implement_timeout_s": 10800})).expect("updated");
+        let updated = update(&mut world, json!({"timeout_s": 3600, "implement_timeout_s": 10800})).expect("updated");
+        assert_eq!(
+            updated["project"]["step_limits"],
+            json!({"timeout_s": 3600, "implement_timeout_s": 10800})
+        );
         let policy = |world: &World| {
             config::effective_project(&world.view, &world.config, &id)
                 .expect("enrolled")

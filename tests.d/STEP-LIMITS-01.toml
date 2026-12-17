@@ -1,0 +1,6 @@
+# A step automatic recovery moved to another agent is still the card's active step, so the card names that agent; a
+# project's step time limits are listed and set from its settings page.
+package = "STEP-LIMITS-01"
+
+[added]
+kordlet-domain = 1

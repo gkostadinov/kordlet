@@ -191,6 +191,23 @@ pub fn int_or(map: &Map<String, Value>, key: &str, default: i64) -> i64 {
     }
 }
 
+/// The time limit, in seconds, of a new step of `stage` from its project's `timeout_s` and `implement_timeout_s`: an
+/// implementation takes `implement_timeout_s`, else the longer of `timeout_s` and an hour; every other stage takes
+/// `timeout_s`, 30 minutes by default. Both stay within 30 s and 4 h. v1 wraps both in `int(...)`
+/// (`controller.py:199-200`): truncated, numeric text accepted.
+pub fn step_timeout_s(
+    stage: &str,
+    timeout_s: Option<&Value>,
+    implement_timeout_s: Option<&Value>,
+) -> Result<i64, Rejection> {
+    let base = py_int(timeout_s.unwrap_or(&json!(1800)), "timeout_s")?;
+    if stage != "implement" {
+        return Ok(base.clamp(30, 14_400));
+    }
+    let fallback = json!(base.max(3600));
+    Ok(py_int(implement_timeout_s.unwrap_or(&fallback), "implement_timeout_s")?.clamp(30, 14_400))
+}
+
 /// Python's `int(value)` for a configuration value: integers, truncated floats, booleans and integer text.
 pub fn py_int(value: &Value, name: &str) -> Result<i64, Rejection> {
     let refuse = || Rejection::BadRequest(format!("Invalid project {name}"));
@@ -852,19 +869,7 @@ pub fn job(
         run.put(out);
     }
     let max_attempts = py_int(p.get("max_attempts").unwrap_or(&json!(2)), "max_attempts")?.clamp(1, 3);
-    let timeout = if stage == "implement" {
-        let base = py_int(p.get("timeout_s").unwrap_or(&json!(1800)), "timeout_s")?.max(3600);
-        json!(
-            py_int(
-                p.get("implement_timeout_s").unwrap_or(&json!(base)),
-                "implement_timeout_s"
-            )?
-            .clamp(30, 14_400)
-        )
-    } else {
-        // v1 wraps both branches in `int(...)` (`controller.py:199-200`): truncated, numeric text accepted.
-        json!(py_int(p.get("timeout_s").unwrap_or(&json!(1800)), "timeout_s")?.clamp(30, 14_400))
-    };
+    let timeout = json!(step_timeout_s(stage, p.get("timeout_s"), p.get("implement_timeout_s"))?);
     let id = match opts.job_id {
         Some(id) => id,
         None => uid(ctx, "job"),

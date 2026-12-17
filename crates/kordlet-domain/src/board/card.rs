@@ -1946,14 +1946,24 @@ fn timing(card: &mut Doc, run: &Doc, jobs: &[Doc], inputs: &PublicInputs) {
         "first_action_at".to_string(),
         inputs.actions.first().map_or(Value::Null, |a| json!(a.created_at)),
     );
-    let stage = match card.get("status").and_then(Value::as_str) {
-        Some("planning") => Some("plan"),
-        Some("implementing") => Some("implement"),
-        Some("testing") => Some("test"),
-        Some("reviewing") => Some("review"),
-        Some("merging") => Some("merge"),
-        Some("deploying") => Some("deploy"),
-        _ => None,
+    // An automatic retry or failover leaves a lane run in v1's plain `running`: its stages are then the card's lane's
+    // (a merge and a deploy run in the Review lane), so the step it moved, often to another agent, is still the card's
+    // active step.
+    let stages: &[&str] = match card.get("status").and_then(Value::as_str) {
+        Some("planning") => &["plan"],
+        Some("implementing") => &["implement"],
+        Some("testing") => &["test"],
+        Some("reviewing") => &["review"],
+        Some("merging") => &["merge"],
+        Some("deploying") => &["deploy"],
+        Some("running") => match text(card, "lane") {
+            Some("plan") => &["plan"],
+            Some("implement") => &["implement"],
+            Some("test") => &["test"],
+            Some("review") => &["review", "merge", "deploy"],
+            _ => &[],
+        },
+        _ => &[],
     };
     let zero = json!(0);
     let cycle = |doc: &Doc| doc.get("cycle").unwrap_or(&zero).clone();
@@ -1962,7 +1972,7 @@ fn timing(card: &mut Doc, run: &Doc, jobs: &[Doc], inputs: &PublicInputs) {
         .filter(|job| {
             matches!(text(job, "status"), Some("queued" | "running"))
                 && cycle(job) == cycle(run)
-                && stage.is_some_and(|s| text(job, "stage") == Some(s))
+                && text(job, "stage").is_some_and(|s| stages.contains(&s))
         })
         .collect();
     let shown: Vec<Value> = active
@@ -4107,6 +4117,51 @@ mod tests {
             json!({"status": "queued", "worker_id": null}),
         );
         assert!(view(&w, vec![])["current_stage_dispatched_at"].is_null());
+    }
+
+    #[test]
+    fn a_step_moved_to_another_agent_by_automatic_recovery_is_still_the_cards_active_step() {
+        let mut w = World::new();
+        let card = w
+            .create(json!({"description": "Signals", "autopilot": false, "lane": "plan"}))
+            .unwrap();
+        let id = id_of(&card);
+        let run = text(&card, "run_id").unwrap().to_string();
+        let job = w.claim().unwrap();
+        let job_id = text(&job, "id").unwrap().to_string();
+        // An implementation that timed out on Claude: the automatic failover requeues it on Codex and leaves the run
+        // in v1's plain `running` (`recovery::wrapper`), with the card still in the Implement lane.
+        w.patch(card_entity::KIND, &id, json!({"lane": "implement"}));
+        w.patch(crate::entities::run::KIND, &run, json!({"status": "running"}));
+        w.patch(
+            crate::entities::step::KIND,
+            &job_id,
+            json!({"stage": "implement", "harness": "codex", "status": "queued", "worker_id": null}),
+        );
+        let requeued = w.card(&id);
+        assert_eq!(requeued["status"], "running");
+        assert_eq!(requeued["active_jobs"].as_array().map(Vec::len), Some(1));
+        assert_eq!(requeued["active_jobs"][0]["id"], job_id.as_str());
+        assert_eq!(requeued["active_jobs"][0]["status"], "queued");
+        assert_eq!(requeued["active_jobs"][0]["harness"], "codex");
+        assert!(requeued["current_stage_dispatched_at"].is_null());
+        // Codex's attempt starts: the card names Codex and the stage is dispatched.
+        w.patch(
+            crate::entities::step::KIND,
+            &job_id,
+            json!({"status": "running", "worker_id": "worker", "started_at": now_text(w.now)}),
+        );
+        let moved = w.card(&id);
+        assert_eq!(moved["active_jobs"][0]["status"], "running");
+        assert_eq!(moved["active_jobs"][0]["harness"], "codex");
+        assert!(moved["current_stage_dispatched_at"].as_str().is_some());
+        // A merge retried by recovery runs in the Review lane.
+        w.patch(card_entity::KIND, &id, json!({"lane": "review"}));
+        w.patch(crate::entities::step::KIND, &job_id, json!({"stage": "merge"}));
+        assert_eq!(w.card(&id)["active_jobs"][0]["stage"], "merge");
+        // Outside a stage's lane a plain `running` names no stage.
+        w.patch(card_entity::KIND, &id, json!({"lane": "backlog"}));
+        assert_eq!(w.card(&id)["active_jobs"], json!([]));
     }
 
     #[test]

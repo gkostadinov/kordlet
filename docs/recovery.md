@@ -63,7 +63,8 @@ needed combining. A planner that still returns several parts gets them merged
 into one step, in dependency order. Parts that need different machines stay
 separate, and a project with `parallel_steps: true` keeps every planned step.
 Implementation steps get `implement_timeout_s` (default 3600, or the project's
-`timeout_s` when that is longer).
+`timeout_s` when that is longer). The owner sets both under Time limits on the
+project's Edit page, and the project list shows them.
 
 A destination that moves before the merge starts a linked update task. Up to 12
 updates run per original task, of which at most 4 may need an agent (to resolve
