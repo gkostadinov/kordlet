@@ -67,6 +67,8 @@ pub const V2_KEYS: &[&str] = &[
     kordlet_domain::model_call::STATE_SETTING,
     kordlet_domain::command::kit::POWER_SCOPES_SETTING,
     kordlet_domain::exec_settings::PASEO_DEFAULTS_KEY,
+    // RETRY-DISPLAY-01: the routes that just failed their sign-in or the context-only safety check.
+    kordlet_domain::sched::route::CAUTION_SETTING,
 ];
 
 /// Whether a setting key is in a namespace v1 writes, or is one of the Rust controller's own ([`V2_KEYS`]).

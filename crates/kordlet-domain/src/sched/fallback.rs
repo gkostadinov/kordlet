@@ -2,7 +2,9 @@
 //!
 //! - [`fallback_unavailable_harness`], v1 `_fallback_unavailable_harness` (`controller.py:551-589`): under the
 //!   claim, a queued step whose requested harness no matching worker offers at all moves to a failover harness one
-//!   does offer. Busy is not absent: capacity is not counted.
+//!   does offer. Busy is not absent: capacity is not counted. RETRY-DISPLAY-01: so does a step that has not run yet
+//!   whose harness the matching workers offer only through routes that just failed their sign-in or the context-only
+//!   safety check (`sched::route::caution`), onto a failover harness one of them offers through a route that did not.
 //! - [`take_free_harness`], v1 `_take_free_harness` (`controller.py:1006-1024`): under the claim, an `Auto`
 //!   implementation step whose planned harness has no free machine goes to the caller's other allowed harness.
 //! - [`rehome_unserved`], v1 `_rehome_unserved_harness` (`controller.py:1026-1059`): every tick, a queued step whose
@@ -34,6 +36,9 @@ pub const FALLBACK_HARNESSES: [&str; 5] = crate::worker_reg::HARNESSES;
 pub const DEFAULT_ALLOWED_HARNESSES: [&str; 2] = ["codex", "claude"];
 /// The reason `_fallback_unavailable_harness` records.
 pub const UNAVAILABLE_REASON: &str = "requested_harness_unavailable_on_matching_fleet";
+/// RETRY-DISPLAY-01: the reason a step that has not run yet moves off an agent whose every route on the matching
+/// machines just failed its sign-in or the context-only safety check (`sched::route::caution`).
+pub const CAUTIONED_REASON: &str = "requested_harness_cautioned_on_matching_fleet";
 
 /// A harness change made under the claim: the step as v1 holds it in memory afterwards, and the events v1 writes.
 #[derive(Debug, Clone, PartialEq)]
@@ -185,7 +190,21 @@ pub fn fallback_unavailable_harness(
         let key = if evidence { "evidence_harnesses" } else { "harnesses" };
         strs(field(worker, key)).into_iter().map(str::to_string).collect()
     };
-    if matching.iter().any(|w| available(w).iter().any(|h| h == requested)) {
+    let offers = |worker: &Value, harness: &str| available(worker).iter().any(|h| h == harness);
+    let healthy = |worker: &Value, harness: &str| {
+        crate::sched::route::caution(view, field(worker, "id").as_str().unwrap_or_default(), harness, now).is_none()
+    };
+    // RETRY-DISPLAY-01: a step that has not run yet, whose agent every matching machine offers only through a route
+    // that just failed its sign-in or the context-only safety check, moves to an allowed agent with a route that did
+    // not. A step a recovery aimed at its target keeps it.
+    let cautioned = field(&job, "attempt").as_i64().unwrap_or(0) == 0
+        && !truthy(field(&job, "recovery_target"))
+        && matching.iter().any(|w| offers(w, requested))
+        && matching
+            .iter()
+            .filter(|w| offers(w, requested))
+            .all(|w| !healthy(w, requested));
+    if !cautioned && matching.iter().any(|w| offers(w, requested)) {
         return None;
     }
     // COMPUTER-USE-REQUEST-01: a step that asks for computer use keeps its request and moves only onto an agent whose
@@ -202,15 +221,25 @@ pub fn fallback_unavailable_harness(
             && may_move_onto(&job, harness)
             && matching
                 .iter()
-                .any(|w| available(w).iter().any(|h| h == harness) && covers(w, harness))
+                .any(|w| offers(w, harness) && covers(w, harness) && (!cautioned || healthy(w, harness)))
     })?;
     let mut after = job.clone();
     let map = after.as_object_mut()?;
     if !map.contains_key("requested_harness") {
         map.insert("requested_harness".to_string(), json!(requested));
     }
-    let reason = json!({"previous_harness": requested, "next_harness": selected,
+    let mut reason = json!({"previous_harness": requested, "next_harness": selected,
         "reason": UNAVAILABLE_REASON, "at": v1_now(now)});
+    if cautioned {
+        reason["reason"] = json!(CAUTIONED_REASON);
+        // The owner's words, naming the first machine whose route was passed over.
+        let held = matching.iter().find(|w| offers(w, requested)).and_then(|w| {
+            let id = field(w, "id").as_str().unwrap_or_default();
+            crate::sched::route::caution(view, id, requested, now)
+                .map(|held| crate::sched::route::caution_reason(view, id, requested, &held, now))
+        });
+        reason["caution"] = json!(held);
+    }
     map.insert("harness".to_string(), json!(selected));
     map.insert("routing".to_string(), json!({}));
     map.insert("harness_fallback".to_string(), reason.clone());
@@ -751,6 +780,72 @@ mod tests {
         let change = fallback(&fixture::view(&s), &fixture::config(project()), "job-1").unwrap();
         assert_eq!(change.step.to_v1()["requested_harness"], json!("claude"));
         assert!(change.step.to_v1().get("routing_pending").is_none());
+    }
+
+    /// Cautions `harness` on `worker` as a failed sign-in there would (`sched::route::route_outcome`).
+    fn caution(view: &mut MemView, worker: &str, harness: &str) {
+        let mut failed = job("job-0", "answer", Some(harness));
+        failed["worker_id"] = json!(worker);
+        let result = json!({"ok": false, "summary": "x", "data": {"failure": {"category": "authentication"}}});
+        let events = crate::sched::route::route_outcome(
+            view,
+            &fixture::step(&failed),
+            result.as_object().unwrap(),
+            fixture::now(),
+        );
+        view.apply_events(&events);
+    }
+
+    // RETRY-DISPLAY-01: a step that has not run yet moves off an agent the matching machines offer only through
+    // cautioned routes, onto an allowed agent with a route that is not. It keeps its agent when a matching machine
+    // still offers it through a sound route, once it has run, when a recovery aimed it, and when every route of the
+    // other agents is cautioned too: the claim then runs it on the cautioned route rather than not at all.
+    #[test]
+    fn a_fresh_step_moves_off_an_agent_whose_only_routes_are_cautioned() {
+        let config = fixture::config(project());
+        let state = |jobs: Vec<Value>, workers: Vec<Value>| json!({"runs": [run()], "jobs": jobs, "workers": workers});
+        let fleet = || vec![worker("win", &["codex", "claude"]), worker("mac", &["claude"])];
+        let mut view = fixture::view(&state(vec![job("job-1", "plan", Some("codex"))], fleet()));
+        assert!(fallback(&view, &config, "job-1").is_none(), "nothing is cautioned yet");
+        caution(&mut view, "win", "codex");
+        let change = fallback(&view, &config, "job-1").expect("moves");
+        assert_eq!(harness(&change), json!("claude"));
+        let moved = &change.step.to_v1()["harness_fallback"];
+        assert_eq!(moved["reason"], json!(CAUTIONED_REASON));
+        assert!(
+            moved["caution"]
+                .as_str()
+                .unwrap()
+                .starts_with("Codex on win-host failed to sign in recently"),
+            "{moved}"
+        );
+        assert_eq!(v1_events(&change.events)[0].1["reason"], json!(CAUTIONED_REASON));
+        // A sound Codex route elsewhere keeps the agent: the claim prefers that machine instead.
+        let mut sound = fixture::view(&state(
+            vec![job("job-1", "plan", Some("codex"))],
+            vec![
+                worker("win", &["codex"]),
+                worker("lin", &["codex"]),
+                worker("mac", &["claude"]),
+            ],
+        ));
+        caution(&mut sound, "win", "codex");
+        assert!(fallback(&sound, &config, "job-1").is_none());
+        // A step that ran already, or one a recovery aimed at its target, keeps its agent.
+        for (key, value) in [
+            ("attempt", json!(1)),
+            ("recovery_target", json!({"worker_id": "win", "harness": "codex"})),
+        ] {
+            let mut step = job("job-1", "plan", Some("codex"));
+            step[key] = value;
+            let mut aimed = fixture::view(&state(vec![step], fleet()));
+            caution(&mut aimed, "win", "codex");
+            assert!(fallback(&aimed, &config, "job-1").is_none(), "{key}");
+        }
+        // With every Claude route cautioned too, nothing is better: the step keeps Codex.
+        caution(&mut view, "win", "claude");
+        caution(&mut view, "mac", "claude");
+        assert!(fallback(&view, &config, "job-1").is_none());
     }
 
     // A Paseo step falls back to an allowed agent the fleet offers, and a step moves to Paseo only when the project

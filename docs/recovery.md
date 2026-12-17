@@ -27,6 +27,7 @@ and is reconsidered when eligible workers or other facts change.
 | An implementation step runs out of time | Retry it with twice the time. Work the step finished is committed and handed to the retry, unless conflicts were left unresolved. |
 | A fresh follow-up fails temporarily | Retry only that question; historical project results stay unchanged. |
 | An exact published PR is waiting for normal GitHub checks or reviews | Release the worker and poll the same merge job and PR within a separate bounded publication wait. |
+| An agent on a machine fails its sign-in, or a context-only answer fails the safety check | Retry as for any agent failure, and pass that route over for later steps for up to 30 minutes ([Route cautions](#route-cautions)). |
 
 Every candidate still has to satisfy project enrollment, enabled node status,
 stage and machine restrictions, capacity, harness policy and private-history
@@ -41,6 +42,35 @@ cost receipts can enforce an observed-cost limit. Missing cost data remains
 unknown, rather than being reported as zero or as an accurate spending cap. Only pay-per-use
 charges count: Claude prices every session at API rates, but a subscription sign-in is not
 billed per token, so those estimates are shown and never stop a task.
+
+## Route cautions
+
+A route is one agent (harness) on one worker. When a step fails on a route because
+the agent could not sign in (failure category or reason `authentication`, or the
+provider's `authentication_error`) or because the context-only safety check
+rejected the session (failure source `isolation`: the agent exposed or attempted a
+tool in a context-only answer), the completion cautions that route. No other
+failure does: a quota, model, network or code failure keeps its own handling.
+
+While a route is cautioned, the claim and the lane scheduler give every step for
+that agent to another eligible worker that offers it first, and a step that has
+not run yet whose agent only cautioned routes offer moves to another allowed agent
+(`job.harness_fallback` with reason
+`requested_harness_cautioned_on_matching_fleet`; never a step whose agent the owner
+chose, nor one a recovery aimed at its target). A caution never leaves a step
+unplaceable: when the cautioned route is the only one that can take a step, for
+example a step pinned to that machine, it still takes it. `route.selected` lists
+the routes a claim passed over in `passed_over`, each with the reason in plain
+words, and the step's `routing.route` keeps the same list.
+
+A caution lasts 30 minutes from the latest failure, long enough for the next
+questions and steps to go elsewhere while the agent is signed in again or its
+configuration fixed, short enough that a machine fixed without telling Kordlet gets
+work again by itself. A success on the route ends it sooner: any success ends a
+sign-in caution, and the success of a context-only answer ends a safety-check
+caution (no other step goes through that check). The cautions are kept in the
+controller's `route_cautions` setting; a handback carries it to v1, which keeps it
+and never reads it.
 
 ## Source and evidence
 
@@ -117,6 +147,16 @@ The web board, run detail and native clients use the same server-owned status:
 queued, running, waiting, recovered or needs attention. The summary includes the
 stage and bounded attempt count. Duplicate Retry buttons are hidden while an
 automatic recovery is already active.
+
+The task page's timeline shows a failed attempt that Kordlet retries by itself
+(a failover, a recovery retry, a screen or computer-use requeue, or the next
+attempt of the same step) as one line in the attention tone, not as a red failure:
+who failed, why in a few words and who retries, for example "Codex on desk
+couldn't answer (safety check) — retrying with Claude on laptop". The full summary
+stays as the line's detail. A restart on the current settings reads as a restart.
+Only a failure nothing retries, or one the owner retried by hand, stays a red
+"failed" line. A claim that passed over a cautioned route adds a muted "Skipped"
+line that says why.
 
 ## Runtime scope
 

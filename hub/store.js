@@ -97,9 +97,11 @@ export function jobInfo(jobId) {
   const merged = { ...(runJob || {}), ...(transcript || {}), ...(live || {}) };
   if (runJob && transcript && !live) {
     // The run record is refreshed by events; prefer the newest terminal status, and a retry's
-    // "queued" over the stopped status the transcript was loaded with.
+    // "queued" (or its later attempt's "running") over the stopped status the transcript was loaded with.
     const terminal = ['succeeded', 'failed', 'cancelled', 'blocked', 'lost'];
-    if (terminal.includes(runJob.status) || runJob.status === 'queued' && terminal.includes(transcript.status)) merged.status = runJob.status;
+    const retried = runJob.status === 'running' && Number(runJob.attempt || 0) > Number(transcript.attempt || 0);
+    if (terminal.includes(runJob.status) || (runJob.status === 'queued' || retried) && terminal.includes(transcript.status)) merged.status = runJob.status;
+    if (retried) Object.assign(merged, { attempt: runJob.attempt, worker_id: runJob.worker_id, harness: runJob.harness, machine: runJob.machine });
   }
   merged.machine = merged.machine || workerMachine(merged.worker_id);
   merged.runJob = runJob;

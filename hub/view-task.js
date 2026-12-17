@@ -7,7 +7,7 @@ import { h, icon, pill, chip, markdown, elapsed, emptyState, loadingState, error
 import { state, on, loadCard, loadRun, watchRun, jobInfo, projectName, workerMachine } from './store.js';
 import { apiBlob } from './api.js';
 import { cardState, transitionLabel, primaryTransition, laneLabel, stageLabel, jobTone, jobStatusLabel, isExternal, isHistory,
-  TERMINAL_RUN, deploymentChips, completionText, cardAttention, canStopRun } from './model.js';
+  TERMINAL_RUN, deploymentChips, completionText, cardAttention, canStopRun, timelineRetries, passedOverLine } from './model.js';
 import { stepper, ideaChip } from './cards.js';
 import { createAgentPanel } from './agent.js';
 import { messageView, pendingView } from './chat.js';
@@ -20,7 +20,10 @@ const TABS = [['chat', 'Chat', 'Activity'], ['agents', 'Agents'], ['plan', 'Plan
 const STAGE_ORDER = ['plan', 'implement', 'test', 'review', 'merge', 'deploy', 'answer'];
 
 // ---------------------------------------------------------------- timeline events
-function eventLine(event, run) {
+// `retries` (model.js `timelineRetries`) replaces a failed attempt that was retried automatically with one calm line,
+// and drops the retry events that line already tells.
+function eventLine(event, run, retries = new Map()) {
+  if (retries.has(event.id)) return retries.get(event.id);
   const data = event.data || {};
   const job = data.job_id ? run.jobs?.find((item) => item.id === data.job_id) : null;
   const stage = data.stage || job?.stage;
@@ -48,6 +51,11 @@ function eventLine(event, run) {
     case 'run.cancelled': return { tone: 'muted', text: 'Cancelled' };
     case 'recovery.repair': return { tone: 'running', text: 'Automatic repair' + (data.target ? ' → ' + harnessLabel(data.target.harness) + ' on ' + (data.target.worker_id || '') : '') };
     case 'recovery.retry': return { tone: 'running', text: 'Retrying automatically' };
+    case 'route.selected': return passedOverLine(data, workerMachine);
+    case 'job.harness_fallback':
+      // RETRY-DISPLAY-01: a step that had not run yet moved off an agent whose routes just failed.
+      if (data.reason !== 'requested_harness_cautioned_on_matching_fleet') return null;
+      return { tone: 'muted', text: stageLabel(stage) + ' moved from ' + harnessLabel(data.previous_harness) + ' to ' + harnessLabel(data.next_harness), detail: data.caution };
     case 'recovery.stop': return { tone: 'attention', text: 'Automatic recovery stopped' };
     case 'recovery.recovered': return { tone: 'success', text: 'Recovered automatically' };
     case 'deploy.requested': case 'deployment.requested': return { tone: 'running', text: 'Deploy to ' + (data.environment || 'environment') + ' requested' };
@@ -345,8 +353,9 @@ export function mount(root, route, { setTitle }) {
     input.disabled = sendBtn.disabled = false;
     const items = [];
     for (const message of run.messages || []) items.push({ at: epochMs(message.created_at) || 0, order: 1, message });
+    const retries = timelineRetries(run.events || [], run, workerMachine);
     for (const event of run.events || []) {
-      const line = eventLine(event, run);
+      const line = eventLine(event, run, retries);
       if (line) items.push({ at: epochMs(event.created_at) || 0, order: 0, line: { ...line, time: new Date(epochMs(event.created_at)).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) }, id: event.id });
     }
     items.sort((a, b) => a.at - b.at || a.order - b.order);

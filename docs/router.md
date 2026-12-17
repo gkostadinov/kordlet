@@ -5,6 +5,9 @@ Kordlet accepts a TypeSafe System One HTTP endpoint. Jev and Laya use the same
 filters worker eligibility before routing; the model can only select a supplied
 worker/harness option. Planning and implementation still run through Codex or
 Claude. A routing model does not grant execution or deployment authorization.
+A worker whose route for the step's agent just failed its sign-in or the
+context-only safety check is left out of the options while another worker can
+take the step ([route cautions](recovery.md#route-cautions)).
 
 ## Model and reasoning effort
 

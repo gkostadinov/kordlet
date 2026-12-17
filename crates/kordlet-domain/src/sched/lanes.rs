@@ -14,7 +14,9 @@
 //! check). A placement reserves its share of the account's windows for the rest of the pass, so two steps never both
 //! take the last headroom. The interactive slot is reserved: batch work never takes it. Among feasible nodes the
 //! [`score`] decides (warm-worktree affinity ignored where an expired attempt's end is unconfirmed), ties on a stable
-//! hash. Every ready step left unassigned gets an [`Explain`] with the binding constraint.
+//! hash; a node whose route for the step's agent is cautioned (RETRY-DISPLAY-01, `sched::route::caution`) takes it
+//! only when no other node is feasible. Every ready step left unassigned gets an [`Explain`] with the binding
+//! constraint.
 //!
 //! With `Slots` on the claim follows the pass (`claim::scan` through [`admits`]): the scan goes in lane order, and a
 //! step's candidates are the eligible workers with a free slot of its class once the steps placed on them ahead of it
@@ -539,6 +541,7 @@ pub fn schedule(
             candidates
         };
         let mut best: Option<(f64, u64, String)> = None;
+        let mut cautioned: Option<(f64, u64, String)> = None;
         let mut binding: Option<Explain> = None;
         for worker in &candidates {
             let wid = worker.id().to_string();
@@ -620,15 +623,23 @@ pub fn schedule(
             };
             let s = score(&card_id, wdoc, l, &policy.weights);
             let h = stable_hash(&step_id, &wid);
-            let better = match &best {
+            // RETRY-DISPLAY-01: a route that just failed its sign-in or the context-only safety check takes the step
+            // only when no other feasible node can (`sched::route::prefer_uncautioned`, as the claim decides).
+            let harness = step.harness.as_deref().unwrap_or_default();
+            let slot = if crate::sched::route::caution(view, &wid, harness, now).is_some() {
+                &mut cautioned
+            } else {
+                &mut best
+            };
+            let better = match &*slot {
                 None => true,
                 Some((bs, bh, _)) => s > *bs || (s == *bs && h < *bh),
             };
             if better {
-                best = Some((s, h, wid));
+                *slot = Some((s, h, wid));
             }
         }
-        match best {
+        match best.or(cautioned) {
             Some((s, _, wid)) => {
                 // The placement holds its share of the account's windows for the rest of the pass.
                 if let Some(worker) = candidates.iter().find(|w| w.id() == wid)
@@ -828,6 +839,36 @@ mod tests {
             "{}",
             explained[0].detail
         );
+    }
+
+    // RETRY-DISPLAY-01: the pass places a step on a node whose route for its agent is cautioned only when no other node
+    // can take it, as the claim decides.
+    #[test]
+    fn a_cautioned_route_takes_a_step_only_when_no_other_node_can() {
+        let jobs = vec![queued("ask", "answer", Some("codex"), NOW)];
+        let workers = vec![worker("a-win", &["codex"]), worker("b-mac", &["codex"])];
+        let mut view = fixture::view(&json!({"runs": [run()], "jobs": jobs, "workers": workers}));
+        let mut failed = job("job-0", "answer", Some("codex"));
+        failed["worker_id"] = json!("a-win");
+        failed["evidence_only"] = json!(true);
+        let result = json!({"ok": false, "summary": "x", "data": {"failure": {"source": "isolation"}}});
+        let events = crate::sched::route::route_outcome(
+            &view,
+            &fixture::step(&failed),
+            result.as_object().unwrap(),
+            fixture::now(),
+        );
+        view.apply_events(&events);
+        let (assigned, _) = pass_on(&view);
+        assert_eq!(assigned[0].worker_id, "b-mac");
+        // With b-mac gone, the cautioned node still takes it.
+        let mut alone = view.clone();
+        let mut gone = alone.worker("b-mac").unwrap().to_v1();
+        gone["last_seen"] = json!(NOW - 3600);
+        alone.put(&Worker::from_v1(&gone).unwrap());
+        let (assigned, explained) = pass_on(&alone);
+        assert_eq!(assigned[0].worker_id, "a-win");
+        assert!(explained.is_empty());
     }
 
     #[test]

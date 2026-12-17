@@ -507,6 +507,117 @@ export function eventActivity(event) {
   }
 }
 
+// ---------------------------------------------------------------- automatic retries (RETRY-DISPLAY-01)
+// A failed attempt that Kordlet retries by itself is one calm line in the timeline, naming who failed, why in a few
+// words and who retries; only a failure nothing retries stays red.
+
+const FAILURE_WORDS = {
+  authentication: 'sign-in failed', authentication_error: 'sign-in failed', permission_error: 'permission denied',
+  quota: 'usage limit reached', rate_limit_error: 'usage limit reached', overloaded_error: 'provider overloaded',
+  model: 'model not available', model_not_found: 'model not available',
+  network: 'network problem', transport: 'network problem', transport_unavailable: 'network problem',
+  fetch_unavailable: 'network problem', controller_unavailable: 'network problem', timeout: 'timed out',
+  sandbox: 'blocked by the sandbox', runtime: 'agent error', agent_failed: 'agent error',
+  api_error: 'provider error', server_error: 'provider error', incomplete_agent_stream: 'agent stopped mid-way',
+  process_start_failed: 'agent did not start', dependency: 'dependency setup failed', context: 'missing context',
+  context_missing: 'missing context', lease: 'lost contact with the worker', lease_expired: 'lost contact with the worker',
+  worker_unavailable: 'worker went away', disk_full: 'disk full', screen_unavailable: 'screen not available',
+};
+const RETRY_VERB = { answer: 'couldn’t answer', plan: 'couldn’t finish the plan', implement: 'couldn’t finish the implementation',
+  test: 'couldn’t run the tests', review: 'couldn’t finish the review', merge: 'couldn’t merge', deploy: 'couldn’t deploy',
+  brainstorm: 'couldn’t finish brainstorming' };
+// Events that requeue the same step by themselves after a failure.
+const RETRY_KINDS = new Set(['job.failover_queued', 'recovery.failover', 'recovery.retry', 'job.restart_queued', 'job.screen_requeued',
+  'job.computer_use_requeued']);
+const JOB_ENDS = new Set(['job.failed', 'job.succeeded', 'job.cancelled']);
+
+/** A failure in a few plain words ("safety check", "sign-in failed"), from its `data.failure` and summary; '' when unknown. */
+export function failureWords(failure, summary = '') {
+  const f = failure && typeof failure === 'object' ? failure : {};
+  const text = String(summary || '');
+  if (f.source === 'isolation' || /context-only harness/i.test(text)) return 'safety check';
+  const named = /^Agent failed \(([a-z_]+)\)/.exec(text)?.[1];
+  for (const key of [f.category, f.provider_code, f.reason, f.error, named]) if (key && FAILURE_WORDS[key]) return FAILURE_WORDS[key];
+  if (/\bunauthori[sz]ed\b|\(401\)|\bnot logged in\b/i.test(text)) return 'sign-in failed';
+  return '';
+}
+
+/** "Codex on desk", "Codex" or "desk"; '' when neither is known. */
+export const routeLabel = (harness, machine) => [harness ? harnessLabel(harness) : '', machine || ''].filter(Boolean).join(' on ');
+
+/**
+ * The timeline lines for failed attempts that were retried automatically: a Map from event id to the line that
+ * replaces it (`{tone, text, detail}`) or to null for a retry event the line already tells. A failure with no
+ * automatic retry after it is not in the map and keeps its red line. `machineOf(workerId)` names a worker's machine.
+ */
+export function timelineRetries(events = [], run = {}, machineOf = () => '') {
+  const out = new Map();
+  const list = [...events].map((event, index) => ({ event, index }))
+    .sort((a, b) => (epochMs(a.event.created_at) || 0) - (epochMs(b.event.created_at) || 0) || a.index - b.index).map((x) => x.event);
+  list.forEach((failed, at) => {
+    if (failed.kind !== 'job.failed' || !failed.data?.job_id) return;
+    const data = failed.data;
+    const jobId = data.job_id;
+    const job = (run.jobs || []).find((item) => item.id === jobId) || {};
+    const attempt = Number(data.attempt ?? 0);
+    const mine = (event) => event.data?.job_id === jobId;
+    let started = null, ended = false;
+    const merged = [];
+    for (const event of list.slice(at + 1)) {
+      if (!mine(event)) continue;
+      if (event.kind === 'job.started' && Number(event.data?.attempt ?? 0) > attempt) { started = event; break; }
+      if (JOB_ENDS.has(event.kind)) { ended = true; break; }
+      // A retry the owner asked for follows a failure that needed them: that failure keeps its red line.
+      if (event.kind === 'job.failover_queued' && event.data?.previous?.reason === 'operator_retry') return;
+      if (RETRY_KINDS.has(event.kind)) merged.push(event);
+    }
+    // The run's step itself shows a retry the loaded events do not: queued again, or running a later attempt.
+    const requeued = job.status === 'queued' && Number(job.attempt ?? 0) === attempt || job.status === 'running' && Number(job.attempt ?? 0) > attempt;
+    if (!merged.length && !started && (ended || !requeued)) return;
+    for (const event of merged) out.set(event.id, null);
+    const stage = data.stage || job.stage;
+    const previous = merged.find((event) => event.kind === 'job.failover_queued')?.data?.previous || null;
+    const recovery = merged.find((event) => event.kind.startsWith('recovery.'))?.data || {};
+    // Who failed: the harness the failure names, on the machine its attempt started on.
+    const before = list.slice(0, at).reverse().find((event) => mine(event) && event.kind === 'job.started' && Number(event.data?.attempt ?? 0) === attempt);
+    const prevHarness = data.harness || previous?.harness || '';
+    const prevMachine = before?.data?.machine || previous?.machine || machineOf(previous?.worker_id || before?.data?.worker_id) || '';
+    // Who retries: the harness the retry names, on the machine the next attempt started on (or the recovery's target).
+    const later = Number(job.attempt ?? 0) > attempt;
+    const nextHarness = merged.find((event) => event.data?.next_harness)?.data.next_harness || recovery.target?.harness
+      || (later || job.status === 'queued' ? job.harness : '') || prevHarness;
+    const nextMachine = started?.data?.machine || machineOf(started?.data?.worker_id || recovery.target?.worker_id)
+      || (later && job.status === 'running' ? job.machine || machineOf(job.worker_id) : '') || '';
+    if (merged.some((event) => event.kind === 'job.restart_queued')) {
+      const now = nextMachine ? ' · ' + routeLabel(nextHarness, nextMachine) : '';
+      out.set(failed.id, { tone: 'running', text: stageLabel(stage) + ' restarted on the current settings' + now });
+      return;
+    }
+    const failure = previous?.result?.data?.failure
+      || (job.attempt_history || []).find((item) => Number(item.attempt) === attempt)?.result?.data?.failure
+      || (Number(job.attempt ?? 0) === attempt ? job.result?.data?.failure : null)
+      || { category: recovery.category, reason: recovery.reason };
+    const words = failureWords(failure, data.summary) || failureWords({ reason: merged.find((event) => event.data?.reason)?.data.reason });
+    const who = routeLabel(prevHarness, prevMachine) || 'The agent';
+    const then = nextMachine ? 'retrying with ' + routeLabel(nextHarness, nextMachine)
+      : nextHarness && nextHarness !== prevHarness ? 'retrying with ' + harnessLabel(nextHarness) : 'retrying automatically';
+    const verb = RETRY_VERB[stage] || 'couldn’t finish ' + stageLabel(stage).toLowerCase();
+    const title = stage === 'implement' && job.title ? ' · ' + job.title : '';
+    out.set(failed.id, { tone: 'attention', text: who + ' ' + verb + (words ? ' (' + words + ')' : '') + ' — ' + then + title, detail: data.summary });
+  });
+  return out;
+}
+
+/** The timeline line for a claim that passed over routes which just failed their sign-in or the safety check. */
+export function passedOverLine(data, machineOf = () => '') {
+  const passed = (data?.passed_over || []).filter((item) => item?.worker_id);
+  if (!passed.length) return null;
+  const names = passed.map((item) => routeLabel(item.harness, item.machine || machineOf(item.worker_id) || item.worker_id)).join(', ');
+  const why = passed.every((item) => item.cause === 'isolation') ? 'failed the safety check recently'
+    : passed.every((item) => item.cause === 'authentication') ? 'failed to sign in recently' : 'failed recently';
+  return { tone: 'muted', text: 'Skipped ' + names + ' (' + why + ')', detail: passed[0].reason };
+}
+
 // ---------------------------------------------------------------- jobs
 export function jobTone(status) {
   return { running: 'running', succeeded: 'success', failed: 'failed', lost: 'failed', blocked: 'attention', cancelled: 'muted', queued: 'queued', skipped: 'muted' }[status] || 'queued';

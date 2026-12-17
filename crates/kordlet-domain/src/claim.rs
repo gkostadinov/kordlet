@@ -16,6 +16,10 @@
 //! candidates, so neither the claim nor the router hands the step to a binding without headroom, and the grant
 //! reserves the new attempt's share of its account's windows in the same decision. Off, the ledger admits every worker
 //! and reserves nothing: the claim is v1's.
+//!
+//! RETRY-DISPLAY-01: a candidate whose route for the step's harness is cautioned (it just failed a step at the agent's
+//! sign-in or at the context-only safety check, `sched::route::route_outcome`) is passed over while another candidate
+//! can take the step, and `route.selected` names it with the reason; alone, it still takes the step.
 
 use kordlet_types::NewEvent;
 use serde_json::{Map, Value};
@@ -401,6 +405,9 @@ fn scan(
                     .collect()
             });
         }
+        // RETRY-DISPLAY-01: a route that just failed its sign-in or the context-only safety check is passed over while
+        // another candidate can take the step; when it is the only one left, it still takes it.
+        let found = work.with(|c| crate::sched::route::prefer_uncautioned(c.view, &step, found, c.now));
         if !found.iter().any(|w| w.id() == worker_id) {
             continue;
         }
@@ -645,6 +652,12 @@ fn grant(
         return Ok(no_job(std::mem::take(&mut work.events)));
     };
     if ticket.is_some() {
+        // RETRY-DISPLAY-01: the record names the cautioned routes the claim passed over, and why.
+        let passed = work.with(|c| crate::sched::route::passed_over(c.view, &step, &fresh, valid.id(), c.now));
+        let mut route = route.clone();
+        if !passed.is_empty() {
+            route.insert("passed_over".into(), Value::Array(passed));
+        }
         job.insert(
             "routing".into(),
             Value::Object(obj([
@@ -654,7 +667,7 @@ fn grant(
             ])),
         );
         let mut selected = obj([("job_id", Value::from(id))]);
-        selected.extend(route.clone());
+        selected.extend(route);
         if let Value::Object(selected) = redact_v1(&Value::Object(selected)) {
             work.event("route.selected", selected, Some(run.id()));
         }
@@ -2108,5 +2121,146 @@ mod tests {
             job.get(crate::lease::SUSPEND_LIMIT_FIELD).is_none(),
             "worker-2 does not measure its sleep"
         );
+    }
+
+    /// A queued context-only answer of `run-1` on `harness`.
+    fn question(w: &mut World, id: &str, harness: &str) {
+        queued(w, id, "answer", json!(harness));
+        let mut step = dict(&w.view.step(id).unwrap());
+        step.insert("evidence_only".into(), json!(true));
+        w.put_step(Value::Object(step));
+    }
+
+    /// Completes `job`, held by `worker` with the token its claim handed out, with `result`.
+    fn complete(w: &mut World, worker: &str, job: &Value, result: Value, fake: &Fake) {
+        let body = body(json!({"job_id": job["id"], "lease_token": job["lease_token"], "result": result}));
+        let decision = crate::complete::complete_with(&mut w.ctx(), worker, &body, fake).expect("completed");
+        w.commit(&decision);
+    }
+
+    fn selected(decision: &Decision) -> Value {
+        decision
+            .events
+            .iter()
+            .find(|e| e.event.kind_name() == "route.selected")
+            .map(|e| e.event.payload()["data"].clone())
+            .expect("route.selected")
+    }
+
+    fn isolation_failure() -> Value {
+        json!({"ok": false, "summary": "Agent failed (runtime): Context-only harness exposed or attempted a tool",
+            "error": "agent_failed", "data": {"failure": {"category": "runtime", "source": "isolation",
+            "message": "Context-only harness exposed or attempted a tool; answer rejected"}}})
+    }
+
+    // RETRY-DISPLAY-01: an answer whose Codex session failed the context-only safety check on worker-1 cautions that
+    // route, so the next question goes to Codex on worker-2 instead, and its route record says what was passed over.
+    #[test]
+    fn the_next_answer_avoids_a_route_that_failed_its_safety_check() {
+        let mut w = world();
+        let fake = Fake::default();
+        question(&mut w, "job-1", "codex");
+        let first = take(&mut w, "worker-1", &fake);
+        let job = job_of(&first).expect("worker-1 is the first by id");
+        assert_eq!(selected(&first)["reason"], "instant_answer_dispatch");
+        complete(&mut w, "worker-1", &job, isolation_failure(), &fake);
+        let held = crate::sched::route::caution(&w.view, "worker-1", "codex", w.now).expect("cautioned");
+        assert_eq!(held["cause"], "isolation");
+        assert_eq!(held["step_id"], "job-1");
+        question(&mut w, "job-2", "codex");
+        assert_eq!(
+            job_of(&take(&mut w, "worker-1", &fake)),
+            None,
+            "worker-1 is passed over"
+        );
+        let second = take(&mut w, "worker-2", &fake);
+        assert_eq!(job_of(&second).expect("worker-2 answers")["id"], "job-2");
+        let route = selected(&second);
+        assert_eq!(route["worker_id"], "worker-2");
+        let passed = &route["passed_over"][0];
+        assert_eq!(passed["worker_id"], "worker-1");
+        assert_eq!(passed["machine"], "host-a");
+        assert_eq!(passed["harness"], "codex");
+        assert_eq!(passed["cause"], "isolation");
+        assert!(
+            passed["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("Codex on host-a failed the context-only safety check recently"),
+            "{passed}"
+        );
+        // Another agent on worker-1 is another route: a Claude question may still go there.
+        question(&mut w, "job-3", "claude");
+        let third = take(&mut w, "worker-1", &fake);
+        assert_eq!(job_of(&third).expect("Claude on worker-1")["id"], "job-3");
+        assert!(selected(&third).get("passed_over").is_none());
+    }
+
+    // RETRY-DISPLAY-01: a caution never leaves a step unplaceable. When the cautioned route is the only one that can
+    // take the step, it still takes it, and nothing is said to be passed over.
+    #[test]
+    fn a_cautioned_route_that_is_the_only_one_still_takes_the_step() {
+        let mut w = world();
+        let fake = Fake::default();
+        let mut claude_only = dict(&w.view.worker("worker-2").unwrap());
+        claude_only.insert("harnesses".into(), json!(["claude"]));
+        w.view.put(&crate::lease::typed::<Worker>(&claude_only));
+        let auth = json!({"ok": false, "summary": "Agent failed (authentication): unauthorized (401)",
+            "error": "agent_failed", "data": {"failure": {"category": "authentication", "source": "stream"}}});
+        let failed = json!({"id": "job-0", "run_id": "run-1", "stage": "plan", "harness": "codex",
+            "worker_id": "worker-1"});
+        let events = crate::sched::route::route_outcome(
+            &w.view,
+            &crate::lease::typed::<Step>(failed.as_object().unwrap()),
+            auth.as_object().unwrap(),
+            w.now,
+        );
+        w.view.apply_events(&events);
+        assert!(crate::sched::route::caution(&w.view, "worker-1", "codex", w.now).is_some());
+        question(&mut w, "job-1", "codex");
+        assert_eq!(job_of(&take(&mut w, "worker-2", &fake)), None, "worker-2 runs no Codex");
+        let decision = take(&mut w, "worker-1", &fake);
+        assert_eq!(job_of(&decision).expect("the only route")["worker_id"], "worker-1");
+        assert!(selected(&decision).get("passed_over").is_none());
+    }
+
+    // RETRY-DISPLAY-01: a cautioned route gets work again once it succeeds again, or once the caution's 30 minutes
+    // pass.
+    #[test]
+    fn a_cautioned_route_is_trusted_again_after_a_success_or_the_cooldown() {
+        let mut w = world();
+        let fake = Fake::default();
+        question(&mut w, "job-1", "codex");
+        let job = job_of(&take(&mut w, "worker-1", &fake)).expect("granted");
+        complete(&mut w, "worker-1", &job, isolation_failure(), &fake);
+        // worker-2 is away: worker-1 is the only route, takes the next question and answers it.
+        w.view.seen.remove("worker-2");
+        question(&mut w, "job-2", "codex");
+        let job = job_of(&take(&mut w, "worker-1", &fake)).expect("the only route");
+        complete(
+            &mut w,
+            "worker-1",
+            &job,
+            json!({"ok": true, "summary": "The answer"}),
+            &fake,
+        );
+        assert!(
+            crate::sched::route::caution(&w.view, "worker-1", "codex", w.now).is_none(),
+            "cleared"
+        );
+        // With worker-2 back, worker-1 is no longer passed over.
+        w.view.seen.insert("worker-2".into(), w.now);
+        question(&mut w, "job-3", "codex");
+        let job = job_of(&take(&mut w, "worker-1", &fake)).expect("trusted again");
+        assert_eq!(job["id"], "job-3");
+        // A new caution, then the cooldown: worker-1 gets work again once 30 minutes have passed.
+        complete(&mut w, "worker-1", &job, isolation_failure(), &fake);
+        question(&mut w, "job-4", "codex");
+        assert_eq!(job_of(&take(&mut w, "worker-1", &fake)), None, "passed over again");
+        w.advance(crate::sched::route::CAUTION_S as f64);
+        w.put_worker("worker-1");
+        w.put_worker("worker-2");
+        let job = job_of(&take(&mut w, "worker-1", &fake)).expect("the cooldown passed");
+        assert_eq!(job["id"], "job-4");
     }
 }

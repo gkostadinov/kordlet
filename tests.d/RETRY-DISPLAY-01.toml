@@ -1,0 +1,7 @@
+# Rust tests added by work package RETRY-DISPLAY-01 (a route that just failed its sign-in or the context-only safety
+# check is passed over for up to 30 minutes while another eligible route can take the step, and is trusted again once
+# it succeeds; the hub shows an automatically retried failure as one calm line instead of a red failure), per crate.
+package = "RETRY-DISPLAY-01"
+
+[added]
+kordlet-domain = 7

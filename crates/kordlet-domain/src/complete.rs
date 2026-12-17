@@ -637,6 +637,9 @@ pub(crate) fn complete_with(
         settle_steering(&mut job);
     }
     work.put::<Step>(step.id(), &job);
+    // RETRY-DISPLAY-01: a route that failed the step at the agent's sign-in or at the context-only safety check is
+    // passed over for a while; one that succeeds again is trusted again.
+    work.part(|c| crate::sched::route::route_outcome(c.view, &step, &result, c.now));
     // NEW-TARGET-BRANCH-01: a target branch the merge created, or merged into, is recorded on its project, so runs into
     // it start from it; a receipt that proves nothing is dropped and never fails the merge.
     if step.stage() == "merge" {

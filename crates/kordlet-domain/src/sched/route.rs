@@ -11,8 +11,15 @@
 //! A route is v1's dict: `worker_id`, `harness`, `source`, `reason`, `usage`, and for a router choice `confidence`,
 //! the trace (`requested_model`, `returned_model`, `backend`, `distribution`, `confidence_metric`,
 //! `raw_confidence`, `max_probability`, `checkpoint`, `truncated`, `candidates`) and `latency_ms`.
+//!
+//! Route cautions (RETRY-DISPLAY-01): a step that fails on a route at the agent's sign-in or at the context-only
+//! safety check cautions that route ([`route_outcome`], written with the completion). For [`CAUTION_S`], or until the
+//! route succeeds again, the claim and the lane scheduler give a step to another eligible route first
+//! ([`prefer_uncautioned`]), a step whose agent only cautioned routes offer moves to another allowed agent before its
+//! first attempt (`sched::fallback`), and `route.selected` names what was passed over and why ([`passed_over`]). A
+//! cautioned route that is the only one left still takes the step.
 
-use kordlet_types::{Entropy, TsUs};
+use kordlet_types::{Entropy, NewEvent, TsUs};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -22,6 +29,7 @@ use crate::entities::step::Step;
 use crate::entities::worker::Worker;
 use crate::sched::eligible::interactive_job;
 use crate::sched::eligible::py::{field, is_true, map_of, py_str};
+use crate::view::View;
 
 /// How long a route stays valid for the same candidates (`controller.py:757`).
 pub const ROUTE_CACHE_S: f64 = 30.0;
@@ -1165,6 +1173,189 @@ pub fn with_auto_choice(profile: &mut Value, auto: Option<&Value>, harness: &str
     (!applied.is_empty()).then_some(Value::Object(applied))
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Route cautions (RETRY-DISPLAY-01)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// RETRY-DISPLAY-01: the setting that holds the routes (a worker and a harness) that just failed a step at the agent's
+/// sign-in or at the context-only safety check: `{<worker id>: {<harness>: {cause, at, until, step_id, run_id, stage,
+/// evidence_only}}}`, times in microseconds. A setting rather than a document kind of its own, so a handback carries it
+/// to v1's `settings` table, which v1 keeps and never reads, and a flip gives it back to the deciders. Every write drops
+/// the cautions that ran out.
+pub const CAUTION_SETTING: &str = "route_cautions";
+
+/// How long a cautioned route is passed over at most, in seconds: 30 minutes. Long enough that the next questions and
+/// steps go to another route while the owner signs the agent in again or fixes its configuration; short enough that a
+/// machine fixed without telling Kordlet gets work again on its own.
+pub const CAUTION_S: i64 = 1800;
+
+/// The cause of a caution: the context-only safety check rejected the session (`data.failure.source: isolation`).
+pub const CAUSE_ISOLATION: &str = "isolation";
+/// The cause of a caution: the agent could not sign in (`data.failure.category` or `reason` `authentication`, or the
+/// provider's `authentication_error`).
+pub const CAUSE_AUTHENTICATION: &str = "authentication";
+
+/// The cause a failed result gives its route ([`CAUSE_ISOLATION`], [`CAUSE_AUTHENTICATION`]), or `None`. A quota,
+/// model, network, sandbox or code failure says nothing about the route's sign-in or isolation, and keeps its own
+/// handling.
+pub fn caution_cause(result: &Map<String, Value>) -> Option<&'static str> {
+    if result.get("ok") == Some(&Value::Bool(true)) {
+        return None;
+    }
+    let failure = result
+        .get("data")
+        .and_then(|d| d.get("failure"))
+        .and_then(Value::as_object)?;
+    let is = |key: &str, value: &str| failure.get(key).and_then(Value::as_str) == Some(value);
+    if is("source", CAUSE_ISOLATION) {
+        Some(CAUSE_ISOLATION)
+    } else if is("category", CAUSE_AUTHENTICATION)
+        || is("reason", CAUSE_AUTHENTICATION)
+        || is("provider_code", "authentication_error")
+    {
+        Some(CAUSE_AUTHENTICATION)
+    } else {
+        None
+    }
+}
+
+/// The caution changes a step's completion makes on its route, its `worker_id` and `harness` (RETRY-DISPLAY-01). A
+/// failure with a [`caution_cause`] cautions the route for [`CAUTION_S`] from now (again, from now, if it was
+/// cautioned already). A success clears the route's caution: any success clears a sign-in caution; only a
+/// context-only answer's success clears a safety-check caution, as no other step goes through that check. A command
+/// stage (no harness) changes nothing.
+pub fn route_outcome(view: &dyn View, step: &Step, result: &Map<String, Value>, now: TsUs) -> Vec<NewEvent> {
+    let doc = step.to_v1();
+    let worker = field(&doc, "worker_id").as_str().unwrap_or_default();
+    let harness = field(&doc, "harness").as_str().unwrap_or_default();
+    if worker.is_empty() || harness.is_empty() {
+        return Vec::new();
+    }
+    let evidence = is_true(field(&doc, "evidence_only"));
+    let mut all = cautions(view);
+    if result.get("ok") == Some(&Value::Bool(true)) {
+        let Some(routes) = all.get_mut(worker).and_then(Value::as_object_mut) else {
+            return Vec::new();
+        };
+        let Some(held) = routes.get(harness) else {
+            return Vec::new();
+        };
+        if held.get("cause").and_then(Value::as_str) == Some(CAUSE_ISOLATION) && !evidence {
+            return Vec::new();
+        }
+        routes.remove(harness);
+        return vec![store(all, now)];
+    }
+    let Some(cause) = caution_cause(result) else {
+        return Vec::new();
+    };
+    let routes = all.entry(worker.to_string()).or_insert_with(|| json!({}));
+    if !routes.is_object() {
+        *routes = json!({});
+    }
+    routes[harness] = json!({"cause": cause, "at": now.0, "until": now.0 + CAUTION_S * TsUs::SECOND,
+        "step_id": step.id(), "run_id": step.run_id(), "stage": step.stage(), "evidence_only": evidence});
+    vec![store(all, now)]
+}
+
+/// Every caution the setting holds, run out or not.
+fn cautions(view: &dyn View) -> Map<String, Value> {
+    match view.setting(CAUTION_SETTING) {
+        Some(Value::Object(all)) => all,
+        _ => Map::new(),
+    }
+}
+
+/// The write of `all` without the cautions that ran out by `now`.
+fn store(mut all: Map<String, Value>, now: TsUs) -> NewEvent {
+    for routes in all.values_mut() {
+        if let Some(routes) = routes.as_object_mut() {
+            routes.retain(|_, held| in_force(held, now));
+        }
+    }
+    all.retain(|_, routes| routes.as_object().is_some_and(|r| !r.is_empty()));
+    crate::entities::settings::put(CAUTION_SETTING, Value::Object(all))
+}
+
+fn in_force(held: &Value, now: TsUs) -> bool {
+    held.get("until")
+        .and_then(Value::as_i64)
+        .is_some_and(|until| until > now.0)
+}
+
+/// The caution on `harness` at `worker_id` still in force at `now` ([`route_outcome`]), or `None`.
+pub fn caution(view: &dyn View, worker_id: &str, harness: &str, now: TsUs) -> Option<Value> {
+    if harness.is_empty() {
+        return None;
+    }
+    held_in(&cautions(view), worker_id, harness, now)
+}
+
+fn held_in(all: &Map<String, Value>, worker_id: &str, harness: &str, now: TsUs) -> Option<Value> {
+    let held = all.get(worker_id)?.get(harness)?;
+    in_force(held, now).then(|| held.clone())
+}
+
+/// The owner's words for why a cautioned route is passed over: `Codex on desk failed the context-only safety check
+/// recently; other eligible routes go first for up to 25 more minutes, or until it succeeds again`.
+pub fn caution_reason(view: &dyn View, worker_id: &str, harness: &str, caution: &Value, now: TsUs) -> String {
+    let agent = crate::sched::fallback::agent_label(harness);
+    let machine = crate::failure_routing::machine_label(view, worker_id);
+    let what = if caution.get("cause").and_then(Value::as_str) == Some(CAUSE_ISOLATION) {
+        "failed the context-only safety check"
+    } else {
+        "failed to sign in"
+    };
+    let until = caution.get("until").and_then(Value::as_i64).unwrap_or(now.0);
+    let minute = 60 * TsUs::SECOND;
+    let minutes = ((until - now.0).max(0) + minute - 1) / minute;
+    let minutes = minutes.max(1);
+    let unit = if minutes == 1 { "minute" } else { "minutes" };
+    format!(
+        "{agent} on {machine} {what} recently; other eligible routes go first for up to {minutes} more {unit}, or \
+         until it succeeds again"
+    )
+}
+
+/// A step's candidates (`found`) without the workers whose route for the step's harness is cautioned, while at least
+/// one candidate is not (RETRY-DISPLAY-01). When every candidate is cautioned they are kept, so a caution never leaves
+/// a step unplaceable: a step pinned to the machine, or one only that route can run, still runs there. A step without
+/// a harness (a command stage) keeps every candidate.
+pub fn prefer_uncautioned(view: &dyn View, step: &Step, found: Vec<Worker>, now: TsUs) -> Vec<Worker> {
+    let harness = step.harness.as_deref().unwrap_or_default();
+    let all = cautions(view);
+    let held = |w: &Worker| held_in(&all, w.id(), harness, now).is_some();
+    if harness.is_empty() || !found.iter().any(held) {
+        return found;
+    }
+    let healthy: Vec<Worker> = found.iter().filter(|w| !held(w)).cloned().collect();
+    if healthy.is_empty() { found } else { healthy }
+}
+
+/// The cautioned routes a claim passed over for `chosen`, each `{worker_id, machine, harness, cause, until, reason}`,
+/// for the `route.selected` record: the step's other candidates whose route for its harness is cautioned. Empty when
+/// `chosen` is cautioned itself (it was the only route left, so nothing was passed over).
+pub fn passed_over(view: &dyn View, step: &Step, candidates: &[Worker], chosen: &str, now: TsUs) -> Vec<Value> {
+    let harness = step.harness.as_deref().unwrap_or_default();
+    let all = cautions(view);
+    if harness.is_empty() || held_in(&all, chosen, harness, now).is_some() {
+        return Vec::new();
+    }
+    candidates
+        .iter()
+        .filter(|w| w.id() != chosen)
+        .filter_map(|w| {
+            let held = held_in(&all, w.id(), harness, now)?;
+            let machine = crate::failure_routing::machine_label(view, w.id());
+            let reason = caution_reason(view, w.id(), harness, &held, now);
+            Some(
+                json!({"worker_id": w.id(), "machine": machine, "harness": harness, "cause": held.get("cause"),
+                "until": held.get("until"), "reason": reason}),
+            )
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
@@ -1768,5 +1959,113 @@ mod tests {
         assert!(!chooses_profile(&config(json!({"enabled": false}))));
         assert!(!chooses_profile(&Config::from_v1(&json!({}))));
         assert!(chooses_profile(&Config::from_v1(&json!({"jev": {"enabled": true}}))));
+    }
+
+    fn failed(failure: Value) -> Map<String, Value> {
+        json!({"ok": false, "summary": "Agent failed", "data": {"failure": failure}})
+            .as_object()
+            .cloned()
+            .unwrap()
+    }
+
+    // RETRY-DISPLAY-01: only a session the context-only check rejected, or an agent that could not sign in, cautions
+    // its route; a quota, model, network or code failure does not, and neither does a success.
+    #[test]
+    fn only_a_failed_sign_in_or_safety_check_cautions_a_route() {
+        let isolation = json!({"category": "runtime", "source": "isolation",
+            "message": "Context-only harness exposed or attempted a tool; answer rejected"});
+        assert_eq!(caution_cause(&failed(isolation)), Some(CAUSE_ISOLATION));
+        for auth in [
+            json!({"category": "authentication", "source": "stream"}),
+            json!({"category": "runtime", "reason": "authentication"}),
+            json!({"category": "provider", "provider_code": "authentication_error"}),
+        ] {
+            assert_eq!(
+                caution_cause(&failed(auth.clone())),
+                Some(CAUSE_AUTHENTICATION),
+                "{auth}"
+            );
+        }
+        for other in [
+            json!({"category": "quota", "source": "stream"}),
+            json!({"category": "model"}),
+            json!({"category": "network", "reason": "timeout"}),
+            json!({"category": "runtime", "source": "stderr"}),
+            json!({"category": "code"}),
+        ] {
+            assert_eq!(caution_cause(&failed(other.clone())), None, "{other}");
+        }
+        let mut ok = failed(json!({"source": "isolation"}));
+        ok.insert("ok".into(), json!(true));
+        assert_eq!(caution_cause(&ok), None);
+        assert_eq!(caution_cause(&Map::new()), None);
+    }
+
+    // RETRY-DISPLAY-01: a caution holds for 30 minutes from the failure; a later success on the route clears a sign-in
+    // caution, and only a context-only answer's success clears a safety-check one. A command stage cautions nothing.
+    #[test]
+    fn a_caution_lasts_until_the_route_succeeds_again_or_its_time_runs_out() {
+        let mut view = fixture::view(&json!({"workers": [fixture::worker("win", &["codex", "claude"])]}));
+        let now = fixture::now();
+        let mut answer = job("job-a", "answer", Some("codex"));
+        answer["worker_id"] = json!("win");
+        answer["evidence_only"] = json!(true);
+        let answer = fixture::step(&answer);
+        let events = route_outcome(&view, &answer, &failed(json!({"source": "isolation"})), now);
+        view.apply_events(&events);
+        let held = caution(&view, "win", "codex", now).expect("cautioned");
+        assert_eq!(held["cause"], CAUSE_ISOLATION);
+        assert_eq!(held["step_id"], "job-a");
+        assert_eq!(held["until"], json!(now.0 + CAUTION_S * TsUs::SECOND));
+        assert!(
+            caution(&view, "win", "claude", now).is_none(),
+            "only the failed harness"
+        );
+        assert_eq!(
+            caution_reason(&view, "win", "codex", &held, now),
+            "Codex on win-host failed the context-only safety check recently; other eligible routes go first for up \
+             to 30 more minutes, or until it succeeds again"
+        );
+        let later = TsUs(now.0 + (CAUTION_S - 30) * TsUs::SECOND);
+        assert!(
+            caution_reason(&view, "win", "codex", &held, later).contains("for up to 1 more minute,"),
+            "the time left rounds up"
+        );
+        assert!(
+            caution(&view, "win", "codex", TsUs(now.0 + CAUTION_S * TsUs::SECOND)).is_none(),
+            "it runs out"
+        );
+        // An implementation that succeeds on the route went through no context-only check: the caution stays.
+        let mut implement = job("job-i", "implement", Some("codex"));
+        implement["worker_id"] = json!("win");
+        let implement = fixture::step(&implement);
+        let ok = json!({"ok": true, "summary": "done"}).as_object().cloned().unwrap();
+        assert!(route_outcome(&view, &implement, &ok, now).is_empty());
+        // A context-only answer that succeeds there clears it.
+        view.apply_events(&route_outcome(&view, &answer, &ok, now));
+        assert!(caution(&view, "win", "codex", now).is_none());
+        // A sign-in caution is cleared by any success on the route.
+        let auth = failed(json!({"category": "authentication"}));
+        view.apply_events(&route_outcome(&view, &implement, &auth, now));
+        assert_eq!(
+            caution(&view, "win", "codex", now).unwrap()["cause"],
+            CAUSE_AUTHENTICATION
+        );
+        view.apply_events(&route_outcome(&view, &implement, &ok, now));
+        assert!(caution(&view, "win", "codex", now).is_none());
+        // Nothing for a command stage or a step no worker held.
+        let mut test = job("job-t", "test", None);
+        test["worker_id"] = json!("win");
+        assert!(route_outcome(&view, &fixture::step(&test), &auth, now).is_empty());
+        let unheld = fixture::step(&job("job-u", "plan", Some("codex")));
+        assert!(route_outcome(&view, &unheld, &auth, now).is_empty());
+        // The setting keeps only the cautions in force: a write drops those that ran out.
+        view.apply_events(&route_outcome(&view, &implement, &auth, now));
+        let mut claude = job("job-c", "plan", Some("claude"));
+        claude["worker_id"] = json!("win");
+        let later = TsUs(now.0 + (CAUTION_S + 1) * TsUs::SECOND);
+        view.apply_events(&route_outcome(&view, &fixture::step(&claude), &auth, later));
+        let kept = view.setting(CAUTION_SETTING).unwrap();
+        assert_eq!(kept["win"].as_object().unwrap().keys().collect::<Vec<_>>(), ["claude"]);
     }
 }
