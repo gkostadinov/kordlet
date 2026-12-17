@@ -1,0 +1,5 @@
+# Stopping a session stops every process it started, also after hours of short-lived ones and when one outlived its parent.
+package = "ORPHAN-STOP-01"
+
+[added]
+kordlet-proc = 1

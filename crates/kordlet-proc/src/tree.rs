@@ -108,8 +108,16 @@ pub fn alive(id: &ProcIdentity) -> bool {
 /// The descendants of `root` in a table: its children, their children, and so on, bounded as v1 bounds them.
 /// Pure; the root itself is not included.
 pub fn descendants(root: u32, rows: &[ProcRow]) -> Vec<ProcRow> {
+    let mut found = descendants_of(&std::collections::BTreeSet::from([root]), rows);
+    found.truncate(MAX_TRACKED);
+    found
+}
+
+/// The descendants of every process in `roots`, as [`descendants`] walks them but not cut to `MAX_TRACKED` (the walk
+/// stops growing past it); the roots themselves are not included.
+fn descendants_of(roots: &std::collections::BTreeSet<u32>, rows: &[ProcRow]) -> Vec<ProcRow> {
     let by_pid: BTreeMap<u32, &ProcRow> = rows.iter().map(|r| (r.pid, r)).collect();
-    let mut owned: std::collections::BTreeSet<u32> = std::collections::BTreeSet::from([root]);
+    let mut owned = roots.clone();
     for _ in 0..MAX_DEPTH {
         let before = owned.len();
         for row in rows {
@@ -125,12 +133,36 @@ pub fn descendants(root: u32, rows: &[ProcRow]) -> Vec<ProcRow> {
             break;
         }
     }
-    owned.remove(&root);
     owned
         .iter()
-        .take(MAX_TRACKED)
+        .filter(|pid| !roots.contains(pid))
         .filter_map(|pid| by_pid.get(pid).map(|r| **r))
         .collect()
+}
+
+/// Updates `known`, a tree's recorded descendants, from the process table `rows`. It forgets those that exited (or
+/// whose pid now names another process), so a tree that starts many short-lived processes over hours keeps room for
+/// new ones, then records every live descendant of `leader` and of each process still recorded, so one whose parent
+/// exited (an orphan in its own session) is still followed. Pure. False when a live descendant could not be recorded
+/// (more than `MAX_TRACKED` at once).
+#[cfg(any(unix, test))]
+fn record(known: &mut BTreeMap<u32, ProcRow>, leader: u32, rows: &[ProcRow]) -> bool {
+    let live: BTreeMap<u32, &ProcRow> = rows.iter().filter(|r| !r.zombie).map(|r| (r.pid, r)).collect();
+    known.retain(|pid, row| live.get(pid).is_some_and(|now| now.start == row.start));
+    let mut roots: std::collections::BTreeSet<u32> = known.keys().copied().collect();
+    roots.insert(leader);
+    let mut complete = true;
+    for row in descendants_of(&roots, rows) {
+        if row.zombie || known.contains_key(&row.pid) {
+            continue;
+        }
+        if known.len() < MAX_TRACKED {
+            known.insert(row.pid, row);
+        } else {
+            complete = false;
+        }
+    }
+    complete
 }
 
 /// Whether `pid` is `root` itself or one of its descendants, by walking parents in a table. Pure. The root must be
@@ -373,6 +405,9 @@ pub struct Spawned {
     known: BTreeMap<u32, ProcRow>,
     #[cfg(unix)]
     identity_ok: bool,
+    /// `track` once found more live descendants than it records (warned once).
+    #[cfg(unix)]
+    crowded: bool,
     exited: bool,
     /// `stop` has run at least once.
     stopped: bool,
@@ -403,6 +438,7 @@ impl Spawned {
                 child,
                 known: BTreeMap::new(),
                 identity_ok: true,
+                crowded: false,
                 exited: false,
                 stopped: false,
                 finished: false,
@@ -460,19 +496,22 @@ impl Spawned {
         &mut self.child
     }
 
-    /// Records the leader's current descendants, so those that later leave the group can still be stopped.
+    /// Records the tree's live descendants (see [`record`]), so those that leave the group, or outlive their parent
+    /// in a session of their own, can still be stopped; also after the leader exited, whose unreaped pid stays its own.
     pub fn track(&mut self) {
         #[cfg(unix)]
         {
-            if self.exited {
-                return;
-            }
+            let pid = self.pid();
             match (self.table)() {
                 Some(rows) => {
-                    for row in descendants(self.pid(), &rows) {
-                        if self.known.len() < MAX_TRACKED {
-                            self.known.entry(row.pid).or_insert(row);
-                        }
+                    if !record(&mut self.known, pid, &rows) && !self.crowded {
+                        self.crowded = true;
+                        tracing::warn!(
+                            pid,
+                            limit = MAX_TRACKED,
+                            "a process tree has more live descendants than are tracked; a stop may miss one that \
+                             leaves its group"
+                        );
                     }
                 }
                 None => self.identity_ok = false,
@@ -704,6 +743,52 @@ mod tests {
         let found: Vec<u32> = descendants(10, &rows).iter().map(|r| r.pid).collect();
         // 14 claims parent 10 but was born before it: the parent pid was reused, so it is not ours.
         assert_eq!(found, vec![11, 12]);
+    }
+
+    // ORPHAN-STOP-01: recorded processes that exited are forgotten, so a long tree that has started far more than
+    // MAX_TRACKED short-lived processes still records a new one (an agent's shell started after hours of builds);
+    // a recorded process whose parent exited is still followed, and so are its children; a pid now naming another
+    // process is dropped; a tree with more live descendants than the bound says it could not record them all.
+    #[test]
+    fn a_long_tree_keeps_recording_new_descendants_and_follows_orphans() {
+        let mut known = BTreeMap::new();
+        for pid in 1000..1000 + MAX_TRACKED as u32 {
+            assert!(record(
+                &mut known,
+                10,
+                &[row(1, 0, 0), row(10, 1, 100), row(pid, 10, pid as u64)]
+            ));
+        }
+        assert_eq!(known.len(), 1);
+
+        // The shell of a tool call, in its own session, then its parent (the agent) exits and it is reparented.
+        let shell = row(50_000, 10, 60_000);
+        assert!(record(&mut known, 10, &[row(1, 0, 0), row(10, 1, 100), shell]));
+        assert!(known.contains_key(&50_000));
+        let orphaned = row(50_000, 1, 60_000);
+        let test = row(50_001, 50_000, 60_001);
+        let grandchild = row(50_002, 50_001, 60_002);
+        assert!(record(&mut known, 10, &[row(1, 0, 0), orphaned, test, grandchild]));
+        assert_eq!(known.keys().copied().collect::<Vec<_>>(), [50_000, 50_001, 50_002]);
+
+        // 50_001 exited and its pid went to an unrelated process; 50_000 became a zombie.
+        let stranger = row(50_001, 1, 70_000);
+        let zombie = ProcRow {
+            zombie: true,
+            ..orphaned
+        };
+        assert!(record(
+            &mut known,
+            10,
+            &[row(1, 0, 0), zombie, stranger, row(50_002, 1, 60_002)]
+        ));
+        assert_eq!(known.keys().copied().collect::<Vec<_>>(), [50_002]);
+
+        let mut crowded = BTreeMap::new();
+        let mut rows = vec![row(1, 0, 0), row(10, 1, 100)];
+        rows.extend((0..=MAX_TRACKED as u32).map(|i| row(2000 + i, 10, 2000 + i as u64)));
+        assert!(!record(&mut crowded, 10, &rows));
+        assert_eq!(crowded.len(), MAX_TRACKED);
     }
 
     #[test]

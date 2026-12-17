@@ -251,7 +251,9 @@ they do not establish an independent capture, passing tests or correctness.
   `--ignore-submodules=dirty` for every worktree and checks a filled submodule's own work without its configuration.
   Every other in-job Git command, an unconfined read-only stage's check included, keeps v1's submodule handling. The
   worker stops a session's whole process tree when it ends: its process group, and every descendant it saw while
-  tracking the tree (every quarter second), wherever it moved to. On Linux the session's first process is also a child
+  tracking the tree (every quarter second), wherever it moved to, with the descendants of those it saw. Tracking
+  forgets a process once it exits, so a session that has started thousands of short-lived ones over hours still
+  records a new one (up to 1024 live at once; the worker logs a warning past that). On Linux the session's first process is also a child
   subreaper (`PR_SET_CHILD_SUBREAPER`), so a process its tools orphan or detach into a session of their own
   (`setsid`) stays below it while it runs and is seen and stopped with it. What survives is a process that left the
   tree within the last tracking interval before the session's first process exited (on Linux), or left it by
