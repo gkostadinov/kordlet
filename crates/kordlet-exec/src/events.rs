@@ -340,24 +340,56 @@ impl std::fmt::Debug for SessionScreenshot {
 pub const SESSION_SCREENSHOT_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const SESSION_SCREENSHOT_LINE_BYTES: usize = SESSION_SCREENSHOT_MAX_BYTES * 4 / 3 + 64 * 1024;
 
-/// Extracts inline image blocks only from a known computer/browser tool result. It never follows a URL or reads a
-/// tool-supplied path. The grant check precedes traversal and decoding; ordinary sessions collect nothing.
-pub fn session_screenshots(content: &Value, ts: f64, tool: &str, granted: bool) -> Vec<ExecEvent> {
-    // Composite tool containers return the nested browser/computer tool's image directly on their own result.
+/// Whole words of a tool name that mark a computer-use or browser tool.
+const SCREEN_TOOL_WORDS: [&str; 3] = ["browser", "computer", "screenshot"];
+
+/// Whole words of a tool name that mark a tool that runs code or reads or makes files and images. Such a tool can
+/// return any local image, so its result is never screen evidence, even inside a browser or computer-use server
+/// (`playwright.browser_evaluate`, `mcp__Claude_Browser__javascript_tool`, Codex's `cua_repl.js`).
+const NOT_SCREEN_TOOL_WORDS: [&str; 21] = [
+    "eval",
+    "evaluate",
+    "exec",
+    "execute",
+    "repl",
+    "js",
+    "javascript",
+    "script",
+    "code",
+    "shell",
+    "bash",
+    "python",
+    "node",
+    "terminal",
+    "command",
+    "file",
+    "files",
+    "upload",
+    "download",
+    "image",
+    "imagegen",
+];
+
+/// Whether `tool` is a computer-use or browser tool whose images are screen evidence. The name is split into whole
+/// words at every character that is not an ASCII letter or digit (so `__`, `.`, `/`, `-` and `_` all separate):
+/// one word must be a screen word (`mcp__playwright__browser_take_screenshot`, `mcp__computer-use__app_screenshot`,
+/// `mcp__claude-in-chrome__computer`) and none may mark a code-running or file tool. Substrings never count:
+/// `mcp__retrieval__search` and `evaluate_script` are not screen tools, and neither are `eval`, `node_repl`, `exec` or
+/// `exec_command`.
+pub(crate) fn is_screen_tool(tool: &str) -> bool {
     let name = tool.to_ascii_lowercase();
-    let composite = name == "exec" || name.ends_with(".exec") || name.ends_with("__exec");
-    let computer_tool = [
-        "browser",
-        "computer",
-        "playwright",
-        "cua",
-        "screenshot",
-        "node_repl",
-        "eval",
-    ]
-    .iter()
-    .any(|part| name.contains(part));
-    if !granted || name.contains("imagegen") || !(composite || computer_tool) {
+    let words = || {
+        name.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+    };
+    words().any(|w| SCREEN_TOOL_WORDS.contains(&w)) && !words().any(|w| NOT_SCREEN_TOOL_WORDS.contains(&w))
+}
+
+/// Extracts inline image blocks only from a computer-use or browser tool's result ([`is_screen_tool`]). It never
+/// follows a URL or reads a tool-supplied path. The grant check precedes traversal and decoding; ordinary sessions
+/// collect nothing.
+pub fn session_screenshots(content: &Value, ts: f64, tool: &str, granted: bool) -> Vec<ExecEvent> {
+    if !granted || !is_screen_tool(tool) {
         return Vec::new();
     }
     fn visit(value: &Value, depth: usize, ts: f64, tool: &str, out: &mut Vec<ExecEvent>) {
@@ -1536,8 +1568,7 @@ mod session_screenshot_tests {
         ]);
         assert!(session_screenshots(&blocks, 2.0, "browser", false).is_empty());
         assert!(session_screenshots(&blocks, 2.0, "imagegen", true).is_empty());
-        assert_eq!(session_screenshots(&blocks, 2.0, "functions.exec", true).len(), 2);
-        assert!(session_screenshots(&blocks, 2.0, "functions.exec", false).is_empty());
+        assert!(session_screenshots(&blocks, 2.0, "functions.exec", true).is_empty());
         let out = session_screenshots(&blocks, 2.0, "browser", true);
         assert_eq!(out.len(), 2);
         let ExecEvent::SessionScreenshot(first) = &out[0] else {
@@ -1554,6 +1585,93 @@ mod session_screenshot_tests {
         };
         assert_eq!(second.bytes, b"hi");
         assert_eq!(second.mime_type, "image/jpeg");
+    }
+
+    fn image() -> Value {
+        json!([{"type":"image","data":"c2Vzc2lvbi1pbWFnZQ==","mimeType":"image/png"}])
+    }
+
+    fn collected(tool: &str) -> usize {
+        session_screenshots(&image(), 1.0, tool, true).len()
+    }
+
+    #[test]
+    fn session_screenshots_ignore_eval_tools() {
+        for tool in [
+            "eval",
+            "evaluate_script",
+            "mcp__chrome-devtools__evaluate_script",
+            "playwright.browser_evaluate",
+            "mcp__playwright__browser_run_code",
+        ] {
+            assert_eq!(collected(tool), 0, "{tool}");
+        }
+    }
+
+    #[test]
+    fn session_screenshots_ignore_node_repl_tools() {
+        // Codex's browser and unified computer-use plugins run JavaScript in a Node REPL (`node_repl`, `cua_repl`)
+        // that can return any local image; their results are not screen evidence.
+        for tool in [
+            "node_repl",
+            "node_repl.js",
+            "cua_repl.js",
+            "mcp__node_repl__js",
+            "mcp__cua_repl__js",
+            "mcp__node_repl_js",
+        ] {
+            assert_eq!(collected(tool), 0, "{tool}");
+        }
+    }
+
+    #[test]
+    fn session_screenshots_ignore_exec_tools() {
+        for tool in [
+            "exec",
+            "functions.exec",
+            "mcp__code_mode__exec",
+            "exec_command",
+            "functions.exec_command",
+            "shell",
+            "bash",
+        ] {
+            assert_eq!(collected(tool), 0, "{tool}");
+        }
+    }
+
+    #[test]
+    fn session_screenshots_ignore_names_that_only_contain_a_screen_word() {
+        for tool in [
+            "mcp__retrieval__search",
+            "evaluate_report",
+            "mcp__screenshotter__read",
+            "mcp__browser__upload_image",
+            "mcp__browser__read_file",
+            "imagegen",
+        ] {
+            assert_eq!(collected(tool), 0, "{tool}");
+        }
+    }
+
+    #[test]
+    fn session_screenshots_keep_each_drivers_screen_tools() {
+        for tool in [
+            "browser",
+            "computer",
+            // Claude Code's MCP servers (its browser servers are in tests/p2_05_claude.rs).
+            "mcp__computer__screenshot",
+            "mcp__computer-use__computer_batch",
+            "mcp__computer-use__app_screenshot",
+            // Codex: an MCP browser server's tools, named `server.tool`.
+            "playwright.browser_screenshot",
+            "playwright.browser_take_screenshot",
+            "chrome-devtools.take_screenshot",
+            // omp: MCP tools are named `mcp__<server>_<tool>`.
+            "mcp__playwright_browser_take_screenshot",
+            "mcp__playwright__browser_take_screenshot",
+        ] {
+            assert_eq!(collected(tool), 1, "{tool}");
+        }
     }
 
     #[test]

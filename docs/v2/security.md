@@ -24,20 +24,36 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
 images returned by its own computer-use or browser tools. Codex app-server, Claude stream-json and omp extract
 these bytes before transcript normalization replaces images with `[image]`. Kordlet never takes a screenshot for
 this collection, follows an image URL, or reads a tool-supplied image path. Ordinary sessions collect nothing.
+A tool counts as a computer-use or browser tool only by whole words of its name (split at every character that is not
+an ASCII letter or digit): one word must be `browser`, `computer` or `screenshot`, and no word may name code, a shell
+or files (`eval`, `exec`, `repl`, `js`, `javascript`, `script`, `code`, `shell`, `node`, `file`, `upload`, `image` and
+the like). Substrings never count, so `mcp__retrieval__search` or `evaluate_report` are not screen tools. A
+code-running tool can return any local image, so its result is never collected, even when it drives a browser or the
+desktop: Codex's REPL-based browser and computer-use plugins (`node_repl`, `cua_repl`) and omp's `eval` yield no
+session screenshots; their MCP browser tools (`playwright.browser_take_screenshot`, `mcp__<server>_<tool>`) do.
 
-The worker judges each image with the existing screenshot judge, dropping blank, corrupt or unsupported images.
+Only PNG session images are kept: the worker decodes no other format, so a JPEG, WebP, GIF or other non-PNG image
+(by its bytes' signature or its media type) is skipped as `unsupported_format` before any judging and never written
+to disk. The worker judges each PNG with the existing screenshot judge, dropping blank or corrupt images.
 It accepts at most 8 MiB per image and keeps at most 24 images and 96 MiB per step attempt. A bounded private disk
 spool selects the first, last and evenly spaced intermediate observations; when the spool reaches 96 MiB or 4,096
 files it progressively thins observations across the session, preserving the first and newest. No session-long
 collection of image bytes is held in memory. Seen, kept and skipped counts include rejected images and upload
-failures. Collection errors or no images do not fail the step.
+failures, with one `skipped_reasons` entry per skipped image. Collection errors or no images do not fail the step,
+and never change its outcome: a cancel stays a cancel when its head cannot be read, and a session whose result is
+rejected afterwards (a read-only stage that changed its checkout, a nested repository) still uploads what it kept.
 
 As with other evidence, session privacy restrictions remain in force. Tool metadata passes the session's secret
 redactor; image payloads containing recognizable textual secrets are withheld, and PNG ancillary metadata is
 removed before storage. This is not OCR or pixel masking: secrets visibly rendered in pixels cannot be reliably
 identified by the textual redactor. Screenshots remain private evidence under the existing artifact access and
 retention rules; no second image store, transcript copy, shared-hub upload or public export is created. The private
-spool is removed when its attempt finishes.
+spool lives in the worker's own state directory (`<state>/session-screenshots/<attempt>-<nonce>`), which a confined
+session's profile denies, never in the attempt's evidence directory, which an implement session may write. It is
+created 0700, and before every write, read and removal the worker checks it is still that directory (not a symlink,
+the same device and inode, owned by the worker, 0700) and reaches its files without following a link, so a spool
+replaced by a symlink is refused and never written through or deleted. The spool is removed when its attempt
+finishes.
 
 Each stored image has a content-addressed `screenshot` receipt labelled `live_capture`, identifying its session
 time, tool, requested computer-use level, attempt and resulting source head. Later heads make it stale. Owner

@@ -27,6 +27,7 @@ pub const STATE_DIRS: &[&str] = &[
     "context-inputs",
     "integration-inputs",
     "evidence",
+    crate::evidence::SESSION_SPOOL_DIR,
     "projects",
     "receipts",
     "spool",

@@ -57,12 +57,21 @@ export function sessionScreenshotEvidence(run: RunDetail) {
     if (seen.has(identity)) return [];
     seen.add(identity);
     const images = receipts.flatMap(receipt => (Array.isArray(receipt.artifacts) ? receipt.artifacts : []).flatMap(hash => {
-      const artifact = run.artifacts?.find(item => item.job_id === job.id && item.sha256 === hash && item.kind === "image" && (typeof receipt.observed.file !== "string" || item.name === receipt.observed.file));
+      // An earlier attempt's kept image is listed with its `attempt`; it belongs to that attempt only.
+      const candidates = (Array.isArray(run.artifacts) ? run.artifacts : []).filter(item => item?.job_id === job.id && item.sha256 === hash && item.kind === "image" && (typeof receipt.observed.file !== "string" || item.name === receipt.observed.file));
+      const artifact = candidates.find(item => item.attempt != null && item.attempt === job.attempt) ?? candidates.find(item => item.attempt == null);
       return artifact ? [{ artifact, receipt, stale: !!head && receipt.scope?.commit !== head }] : [];
     })).sort((a, b) => a.receipt.at_us - b.receipt.at_us || a.artifact.name.localeCompare(b.artifact.name));
-    return [{ job, ...collection, seen: Number.isSafeInteger(collection.seen) && collection.seen >= 0 ? collection.seen : 0, kept: Number.isSafeInteger(collection.kept) && collection.kept >= 0 ? collection.kept : 0, skipped: Number.isSafeInteger(collection.skipped) && collection.skipped >= 0 ? collection.skipped : 0, images }];
+    const kept = Number.isSafeInteger(collection.kept) && collection.kept >= 0 ? collection.kept : 0;
+    // The counts are the step's record; `missing` says how many kept images this view cannot show beside them.
+    return [{ job, ...collection, seen: Number.isSafeInteger(collection.seen) && collection.seen >= 0 ? collection.seen : 0, kept, skipped: Number.isSafeInteger(collection.skipped) && collection.skipped >= 0 ? collection.skipped : 0, images, missing: Math.max(0, kept - images.length) }];
   });
   return collections.sort((a, b) => (a.images[0]?.receipt.at_us ?? Infinity) - (b.images[0]?.receipt.at_us ?? Infinity));
+}
+
+/** What the view says when the step's record counts kept images it cannot list. */
+export function missingScreenshotsText(missing: number): string {
+  return `${missing} kept ${missing === 1 ? "screenshot is" : "screenshots are"} not available in this view. Screenshots are optional.`;
 }
 
 export function screenshotReceiptText(receipt: EvidenceReceipt): string {

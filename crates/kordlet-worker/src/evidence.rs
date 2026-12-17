@@ -186,6 +186,9 @@ pub fn gather_evidence(
             return Err(StageError::config("Invalid enrolled evidence pattern"));
         };
         for path in glob(&root, pattern) {
+            // The session image spool lives in the worker's own state (`SESSION_SPOOL_DIR`), never here; a spool an
+            // earlier worker left in the evidence directory (`.session-screenshots-*`) is still never uploaded as
+            // ordinary evidence.
             if path
                 .strip_prefix(&root)
                 .ok()
@@ -247,6 +250,42 @@ pub const MAX_SESSION_SCREENSHOTS: usize = 24;
 pub const MAX_SESSION_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_SESSION_SCREENSHOT_BYTES: usize = 96 * 1024 * 1024;
 const MAX_SESSION_SPOOL_FILES: usize = 4096;
+/// The worker-private directory of the session image spools, `<state>/session-screenshots`: inside the worker's
+/// state directory, which a confined session's profile denies as a whole, and never the attempt's evidence directory,
+/// which an implement session may write.
+pub const SESSION_SPOOL_DIR: &str = "session-screenshots";
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+/// Why a returned image was not kept, as counted in `skipped_reasons`; each skipped image has exactly one.
+mod skip {
+    /// An empty, unreadable, blank or corrupt PNG (the existing screenshot judge), or one without a session time.
+    pub const INVALID: &str = "invalid";
+    /// Over the per-image bound, or larger than the step's byte budget leaves room for.
+    pub const OVERSIZED: &str = "oversized";
+    /// Not a PNG (JPEG, WebP, GIF, ...): the worker decodes and stores PNG only.
+    pub const UNSUPPORTED_FORMAT: &str = "unsupported_format";
+    /// The payload holds a session secret.
+    pub const PRIVACY: &str = "privacy";
+    /// The worker-private spool refused or lost it.
+    pub const SPOOL_UNAVAILABLE: &str = "spool_unavailable";
+    /// Left out by the sampling to 24 images or the thinning of a long session.
+    pub const SAMPLED: &str = "sampled";
+    /// Changed in the spool, or not uploaded and confirmed.
+    pub const UPLOAD_FAILED: &str = "upload_failed";
+}
+
+/// Whether bytes that are not a PNG are an image of another format, by their media type or their own signature.
+fn other_image_format(mime: &str, raw: &[u8]) -> bool {
+    matches!(mime, "image/jpeg" | "image/webp" | "image/gif")
+        || raw.starts_with(b"\xff\xd8\xff")
+        || (raw.starts_with(b"RIFF") && raw.get(8..12) == Some(b"WEBP"))
+        || raw.starts_with(b"GIF87a")
+        || raw.starts_with(b"GIF89a")
+        || raw.starts_with(b"BM")
+        || raw.starts_with(b"II*\0")
+        || raw.starts_with(b"MM\0*")
+        || raw.get(4..8) == Some(b"ftyp")
+}
 
 #[derive(Debug)]
 struct SessionImage {
@@ -260,68 +299,183 @@ struct SessionImage {
 }
 
 /// Private bounded spool, never serialized into a transcript or result. Pixels are never captured by the worker.
+///
+/// The spool is a directory of its own, `<state>/session-screenshots/<attempt>-<nonce>`, made 0700 by the worker. Every
+/// write, read and removal first checks it is still that directory (not a link, the same device and inode, owned by
+/// this user, 0700) and then reaches its file from the spool root's descriptor without following a link
+/// (`kordlet_proc::fs::*_beneath`), so a spool swapped for a link is refused, never followed.
 #[derive(Debug)]
 pub struct SessionScreenshots {
+    root: PathBuf,
+    name: String,
     dir: PathBuf,
+    identity: Option<(u64, u64)>,
     pub seen: u64,
     eligible: u64,
     images: Vec<SessionImage>,
     bytes: usize,
     byte_cap: usize,
     image_cap: usize,
+    reasons: std::collections::BTreeMap<&'static str, u64>,
     pub requested_level: String,
     pub session_id: Option<String>,
 }
 
 impl Drop for SessionScreenshots {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        // Only the directory the worker made; a link in its place is left alone, its target untouched.
+        if self.spool_intact() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
 impl SessionScreenshots {
     pub fn new(state: &Path, job: &Value, requested_level: &str) -> Result<Self, StageError> {
-        let parent = evidence_dir(state, job)?;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unavailable = || StageError::config("Session evidence directory is unavailable");
+        let attempt = attempt_name(job)?;
+        let root = state.join(SESSION_SPOOL_DIR);
+        // A link in place of the spool root is refused; an existing root is tightened to 0700.
+        kordlet_proc::private_dir(&root).map_err(|_| unavailable())?;
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = parent.join(format!(".session-screenshots-{nonce}"));
-        std::fs::create_dir(&dir).map_err(|_| StageError::config("Session evidence directory is unavailable"))?;
-        kordlet_proc::private_dir(&dir).map_err(|_| StageError::config("Session evidence directory is unavailable"))?;
-        Ok(Self {
+        let name = format!(
+            "{attempt}-{nonce}-{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let dir = root.join(&name);
+        // Exclusive: anything already at the name, a link included, is refused and never followed.
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir).map_err(|_| unavailable())?;
+        kordlet_proc::private_dir(&dir).map_err(|_| unavailable())?;
+        let identity = Self::identity(&dir);
+        let shots = Self {
+            root,
+            name,
             dir,
+            identity,
             seen: 0,
             eligible: 0,
             images: Vec::new(),
             bytes: 0,
             byte_cap: MAX_SESSION_SCREENSHOT_BYTES,
             image_cap: MAX_SESSION_IMAGE_BYTES,
+            reasons: std::collections::BTreeMap::new(),
             requested_level: requested_level.to_string(),
             session_id: None,
-        })
+        };
+        if !shots.spool_intact() {
+            return Err(unavailable());
+        }
+        Ok(shots)
+    }
+
+    /// The device and inode of a real directory (never through a link).
+    fn identity(dir: &Path) -> Option<(u64, u64)> {
+        let meta = std::fs::symlink_metadata(dir).ok()?;
+        if !meta.file_type().is_dir() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some((meta.dev(), meta.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            Some((0, 0))
+        }
+    }
+
+    /// Whether the spool is still the directory the worker made: a real directory (not a link), the same one, owned by
+    /// this user and 0700, under a spool root that is no link either.
+    fn spool_intact(&self) -> bool {
+        if is_symlink(&self.root) || self.identity.is_none() || Self::identity(&self.dir) != self.identity {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(meta) = std::fs::symlink_metadata(&self.dir) else {
+                return false;
+            };
+            if meta.uid() != kordlet_proc::posix::euid() || meta.mode() & 0o777 != 0o700 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The spool file `path` relative to the spool root, a plain `<spool>/<file>`.
+    fn relative(&self, path: &Path) -> Option<PathBuf> {
+        Some(Path::new(&self.name).join(path.file_name()?))
+    }
+
+    fn write(&self, path: &Path, raw: &[u8]) -> bool {
+        let Some(rel) = self.relative(path) else { return false };
+        self.spool_intact()
+            && kordlet_proc::fs::write_beneath(&self.root, &rel, raw, MAX_SESSION_IMAGE_BYTES as u64, false).is_ok()
+    }
+
+    fn read(&self, path: &Path, expected: usize) -> Option<Vec<u8>> {
+        if expected > MAX_SESSION_IMAGE_BYTES || !self.spool_intact() {
+            return None;
+        }
+        let raw = kordlet_proc::fs::read_beneath(&self.root, &self.relative(path)?, expected as u64).ok()?;
+        (raw.len() == expected).then_some(raw)
+    }
+
+    fn unlink(&self, path: &Path) {
+        if self.spool_intact()
+            && let Some(rel) = self.relative(path)
+        {
+            let _ = kordlet_proc::fs::remove_beneath(&self.root, &rel);
+        }
+    }
+
+    fn skip(&mut self, reason: &'static str) {
+        *self.reasons.entry(reason).or_default() += 1;
     }
 
     /// Judge before accepting, strip PNG ancillary metadata, and withhold a payload containing a session secret.
-    /// Existing evidence redaction is textual; this does not claim OCR-based masking of rendered pixels.
+    /// Existing evidence redaction is textual; this does not claim OCR-based masking of rendered pixels. Only PNG is
+    /// kept: an image of another format is counted as `unsupported_format` before any judging.
     pub fn collect(&mut self, shot: kordlet_exec::events::SessionScreenshot, secrets: &[&str]) {
         self.seen = self.seen.saturating_add(1);
-        if shot.bytes.is_empty() || shot.bytes.len() > self.image_cap || !shot.ts.is_finite() {
-            return;
+        if shot.bytes.is_empty() || !shot.ts.is_finite() {
+            return self.skip(skip::INVALID);
+        }
+        if shot.bytes.len() > self.image_cap {
+            return self.skip(skip::OVERSIZED);
+        }
+        if !shot.bytes.starts_with(PNG_SIGNATURE) {
+            return self.skip(if other_image_format(&shot.mime_type, &shot.bytes) {
+                skip::UNSUPPORTED_FORMAT
+            } else {
+                skip::INVALID
+            });
         }
         let text = String::from_utf8_lossy(&shot.bytes);
         if redact_with(&text, secrets) != text {
-            return;
+            return self.skip(skip::PRIVACY);
         }
-        // Validate in memory before reserving disk space, then use the existing file judge on the private spool.
+        // Validate in memory before reserving disk space, then judge again what the private spool holds.
         if crate::execute::capture::judge_screenshot(&shot.bytes).is_err() {
-            return;
+            return self.skip(skip::INVALID);
         }
         let Some(raw) = strip_png_metadata(&shot.bytes) else {
-            return;
+            return self.skip(skip::INVALID);
         };
         if raw.len() > self.byte_cap {
-            return;
+            return self.skip(skip::OVERSIZED);
         }
         if self.bytes.saturating_add(raw.len()) > self.byte_cap || self.images.len() >= MAX_SESSION_SPOOL_FILES {
             self.prune(MAX_SESSION_SCREENSHOTS);
@@ -336,16 +490,20 @@ impl SessionScreenshots {
             self.remove(index);
         }
         if self.bytes.saturating_add(raw.len()) > self.byte_cap {
-            return;
+            return self.skip(skip::OVERSIZED);
         }
-        // Exclusive filenames are worker-generated, not supplied by the tool. A symlink cannot be followed.
+        // Worker-generated filenames, not supplied by the tool, written only into the intact spool.
         let path = self.dir.join(format!("{:012}.png", self.seen));
-        if write_new_private(&path, &raw).is_err() {
-            return;
+        if !self.write(&path, &raw) {
+            self.unlink(&path);
+            return self.skip(skip::SPOOL_UNAVAILABLE);
         }
-        if crate::execute::capture::judge_screenshot_file(&path).is_err() {
-            let _ = std::fs::remove_file(path);
-            return;
+        let stored = self.read(&path, raw.len());
+        if stored.as_deref() != Some(raw.as_slice())
+            || crate::execute::capture::judge_screenshot(stored.as_deref().unwrap_or_default()).is_err()
+        {
+            self.unlink(&path);
+            return self.skip(skip::SPOOL_UNAVAILABLE);
         }
         self.eligible = self.eligible.saturating_add(1);
         self.bytes += raw.len();
@@ -365,11 +523,13 @@ impl SessionScreenshots {
     }
 
     /// Additional turns resolving parallel changes belong to the same step and share its evidence cap.
-    pub fn append(&mut self, other: Self) {
+    pub fn append(&mut self, mut other: Self) {
         let seen = self.seen.saturating_add(other.seen);
         let base = self.eligible;
-        for image in &other.images {
-            let Some(bytes) = read_session_image(&other.dir, &image.path, image.bytes) else {
+        let images = std::mem::take(&mut other.images);
+        for image in &images {
+            let Some(bytes) = other.read(&image.path, image.bytes) else {
+                self.skip(skip::SPOOL_UNAVAILABLE);
                 continue;
             };
             let before = self.eligible;
@@ -390,6 +550,9 @@ impl SessionScreenshots {
                 self.eligible = base.saturating_add(image.sequence);
             }
         }
+        for (reason, count) in &other.reasons {
+            *self.reasons.entry(reason).or_default() += count;
+        }
         self.seen = seen;
         self.eligible = base.saturating_add(other.eligible);
     }
@@ -404,7 +567,8 @@ impl SessionScreenshots {
     fn remove(&mut self, index: usize) {
         let old = self.images.remove(index);
         self.bytes = self.bytes.saturating_sub(old.bytes);
-        let _ = std::fs::remove_file(old.path);
+        self.skip(skip::SAMPLED);
+        self.unlink(&old.path);
     }
 
     fn prune(&mut self, count: usize) {
@@ -447,20 +611,27 @@ impl SessionScreenshots {
         self.prune(MAX_SESSION_SCREENSHOTS);
         let mut artifacts = Vec::new();
         let mut receipts = Vec::new();
+        let mut failed = 0;
         self.images
             .sort_by(|a, b| a.ts.total_cmp(&b.ts).then(a.sequence.cmp(&b.sequence)));
         for image in &self.images {
-            let Some(raw) = read_session_image(&self.dir, &image.path, image.bytes) else {
+            let Some(raw) = self.read(&image.path, image.bytes) else {
+                failed += 1;
                 continue;
             };
             if raw.len() != image.bytes || hex::encode(Sha256::digest(&raw)) != image.sha256 {
+                failed += 1;
                 continue;
             }
             let name = format!("session-screenshot-{:012}.png", image.sequence);
-            let Ok(artifact) = upload(&name, &raw) else { continue };
+            let Ok(artifact) = upload(&name, &raw) else {
+                failed += 1;
+                continue;
+            };
             if artifact.get("sha256").and_then(Value::as_str) != Some(image.sha256.as_str())
                 || artifact.get("job_id") != job.get("id")
             {
+                failed += 1;
                 continue;
             }
             let at_us = (image.ts * 1_000_000.0).clamp(0.0, i64::MAX as f64) as i64;
@@ -477,42 +648,20 @@ impl SessionScreenshots {
             receipts.push(receipt);
             artifacts.push(artifact);
         }
+        for _ in 0..failed {
+            self.skip(skip::UPLOAD_FAILED);
+        }
         let kept = artifacts.len() as u64;
         (
-            json!({"seen":self.seen, "kept":kept, "skipped":self.seen.saturating_sub(kept), "receipts":receipts}),
+            json!({"seen":self.seen, "kept":kept, "skipped":self.seen.saturating_sub(kept),
+                "skipped_reasons":self.reasons, "receipts":receipts}),
             artifacts,
         )
     }
 }
 
-fn read_session_image(dir: &Path, path: &Path, expected: usize) -> Option<Vec<u8>> {
-    use std::io::Read;
-    if is_symlink(dir) || is_symlink(path) || expected > MAX_SESSION_IMAGE_BYTES {
-        return None;
-    }
-    let before = std::fs::symlink_metadata(path).ok()?;
-    if !before.is_file() || before.len() != expected as u64 {
-        return None;
-    }
-    let file = std::fs::File::open(path).ok()?;
-    let opened = file.metadata().ok()?;
-    if !opened.is_file() || opened.len() != expected as u64 {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if before.dev() != opened.dev() || before.ino() != opened.ino() {
-            return None;
-        }
-    }
-    let mut raw = Vec::new();
-    file.take(expected as u64 + 1).read_to_end(&mut raw).ok()?;
-    (raw.len() == expected).then_some(raw)
-}
-
 fn strip_png_metadata(raw: &[u8]) -> Option<Vec<u8>> {
-    if !raw.starts_with(b"\x89PNG\r\n\x1a\n") {
+    if !raw.starts_with(PNG_SIGNATURE) {
         return None;
     }
     let mut out = raw[..8].to_vec();
@@ -1311,6 +1460,7 @@ mod tests {
             .collect();
         let expected: Vec<u64> = (0..24).map(|i| 1 + (99 * i + 11) / 23).collect();
         assert_eq!(positions, expected);
+        assert_eq!(summary["skipped_reasons"], json!({"sampled": 76}));
         assert_eq!(std::fs::read_dir(&shots.dir).unwrap().count(), 24);
     }
 
@@ -1423,6 +1573,100 @@ mod tests {
         assert_eq!(summary["kept"], 0);
         assert_eq!(summary["skipped"], 2);
         assert!(artifacts.is_empty());
+    }
+
+    // A session's browser may return JPEG or WebP. The worker keeps only PNG (it decodes no other format), so those
+    // are counted under their own reason before any judging, never as blank or corrupt images; every skip has a reason.
+    #[test]
+    fn session_images_in_another_format_are_skipped_as_unsupported_before_judging() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut shots = SessionScreenshots::new(tmp.path(), &job(), "browser").unwrap();
+        let mut jpeg = session_shot(1);
+        jpeg.mime_type = "image/jpeg".into();
+        jpeg.bytes = [b"\xff\xd8\xff\xe0\x00\x10JFIF\x00".as_slice(), &[7u8; 4096]].concat();
+        let mut webp = session_shot(2);
+        webp.mime_type = "image/webp".into();
+        webp.bytes = [b"RIFF\x00\x10\x00\x00WEBPVP8 ".as_slice(), &[7u8; 4096]].concat();
+        // Labelled PNG, though its bytes are WebP's: the bytes decide.
+        let mut mislabelled = webp.clone();
+        mislabelled.mime_type = "image/png".into();
+        let mut corrupt = session_shot(3);
+        corrupt.bytes = vec![42; 100];
+        for shot in [jpeg, webp, mislabelled, corrupt, session_shot(4)] {
+            shots.collect(shot, &[]);
+        }
+        assert_eq!(
+            std::fs::read_dir(&shots.dir).unwrap().count(),
+            1,
+            "only the PNG is spooled"
+        );
+        let (summary, artifacts) = upload_session(&mut shots, &job(), "head");
+        assert_eq!(artifacts.len(), 1);
+        assert_eq!(
+            (&summary["seen"], &summary["kept"], &summary["skipped"]),
+            (&json!(5), &json!(1), &json!(4))
+        );
+        assert_eq!(
+            summary["skipped_reasons"],
+            json!({"unsupported_format": 3, "invalid": 1}),
+            "{summary}"
+        );
+    }
+
+    // The spool is the worker's own: outside the attempt's evidence directory, which an implement session may write,
+    // and 0700. Should its directory still be swapped for a link, nothing is written or removed through the link.
+    #[cfg(unix)]
+    #[test]
+    fn the_session_spool_is_worker_private_and_a_linked_spool_is_never_followed() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut shots = SessionScreenshots::new(tmp.path(), &job(), "browser").unwrap();
+        let session_writable = evidence_dir(tmp.path(), &job()).unwrap();
+        assert!(!shots.dir.starts_with(&session_writable), "{:?}", shots.dir);
+        assert!(!shots.dir.starts_with(tmp.path().join("evidence")), "{:?}", shots.dir);
+        assert_eq!(
+            std::fs::symlink_metadata(&shots.dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        shots.collect(session_shot(1), &[]);
+        shots.collect(session_shot(2), &[]);
+        assert_eq!(shots.images.len(), 2);
+        let outside = tempfile::tempdir().unwrap();
+        for n in 1..=2 {
+            std::fs::write(outside.path().join(format!("{n:012}.png")), b"not the worker's").unwrap();
+        }
+        let listing = |dir: &Path| {
+            let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|e| {
+                    (
+                        e.file_name().to_string_lossy().into_owned(),
+                        std::fs::read(e.path()).unwrap(),
+                    )
+                })
+                .collect();
+            files.sort();
+            files
+        };
+        let before = listing(outside.path());
+        std::fs::rename(&shots.dir, tmp.path().join("moved-spool")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &shots.dir).unwrap();
+        // A third image makes room by removing one, then writes itself; a fourth again.
+        shots.byte_cap = shots.images[0].bytes * 2;
+        shots.collect(session_shot(3), &[]);
+        shots.collect(session_shot(4), &[]);
+        let (summary, artifacts) = upload_session(&mut shots, &job(), "head");
+        assert_eq!(summary["kept"], 0, "{summary}");
+        assert!(artifacts.is_empty());
+        let link = shots.dir.clone();
+        drop(shots);
+        assert_eq!(
+            listing(outside.path()),
+            before,
+            "nothing written or removed through the link"
+        );
+        assert!(std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { fetchEvidenceImage, sessionScreenshotEvidence } from "./evidence.js";
+import { fetchEvidenceImage, missingText, sessionScreenshotEvidence } from "./evidence.js";
 const head = "a".repeat(40), sha = "b".repeat(64);
 const receipt = (at, commit = head) => ({ id: String(at), kind: "screenshot", observed: { label: "live_capture" }, scope: { commit }, at_us: at, artifacts: [sha] });
 const artifact = { id: "artifact-" + "1".repeat(32), run_id: "run-1", job_id: "job-1", kind: "image", mime: "image/png", size: 3, sha256: sha, name: "session.png" };
@@ -43,4 +43,31 @@ test("owner-stop attempt history retains its receipts without duplicating a carr
   assert.deepEqual(collection.images.map(image => image.artifact.name), ["first.png", "last.png"]);
   assert.equal(sessionScreenshotEvidence({ jobs: [{ id: "job-1", attempt: 2, result, attempt_history: [{ attempt: 1, result }] }] }).length, 1);
   assert.deepEqual(sessionScreenshotEvidence({ jobs: [{ result: { data: { session_screenshots: { receipts: [null, { kind: "screenshot", observed: { label: "live_capture" }, artifacts: null }] } } } }] })[0].images, []);
+});
+test("a cancelled attempt's kept screenshots are shown with the counts the server records, and kept images it cannot list are counted beside them", () => {
+  const receipts = [{ ...receipt(10), id: "receipt-1", observed: { label: "live_capture", file: "session-screenshot-1.png" } }, { ...receipt(20), id: "receipt-2", observed: { label: "live_capture", file: "session-screenshot-2.png" } }];
+  const result = { ok: false, summary: "Session cancelled; advisory screenshots retained", data: { git: { head }, session_screenshots: { seen: 4, kept: 2, skipped: 2, receipts } } };
+  const listed = receipts.map((r, i) => ({ ...artifact, id: "artifact-" + String(i + 1).repeat(32), name: r.observed.file, source: "agent_session", receipt_id: r.id }));
+  const run = kinds => ({ jobs: [{ id: "job-1", attempt: 1, status: "cancelled", result: { ...result, artifacts: kinds } }], artifacts: kinds });
+  const [fixed] = sessionScreenshotEvidence(run(listed));
+  assert.equal(fixed.kept, 2); assert.equal(fixed.images.length, 2); assert.equal(fixed.missing, 0);
+  // As a cancel stored them before its artifacts kept their kind and mime: the counts never claim images the view shows none of.
+  const [before] = sessionScreenshotEvidence(run(listed.map(({ kind, mime, ...rest }) => rest)));
+  assert.equal(before.images.length, 0); assert.equal(before.missing, 2);
+  assert.equal(missingText(2), "2 kept screenshots are not available in this view. Screenshots are optional.");
+  assert.equal(missingText(1), "1 kept screenshot is not available in this view. Screenshots are optional.");
+});
+test("an owner-stopped attempt's kept screenshots, listed with their attempt after a retry, belong to that attempt only", () => {
+  const shot = { ...receipt(10), id: "receipt-shot", observed: { label: "live_capture", file: "session-screenshot-1.png" } };
+  const stopped = { ok: false, data: { git: { head }, session_screenshots: { seen: 3, kept: 1, skipped: 2, receipts: [shot] } } };
+  const retried = { ok: true, data: { git: { head }, session_screenshots: { seen: 1, kept: 1, skipped: 0, receipts: [{ ...shot, id: "receipt-retry", at_us: 30 }] } } };
+  const current = { ...artifact, id: "artifact-" + "2".repeat(32), name: "session-screenshot-1.png" };
+  const earlier = { ...current, id: "artifact-" + "1".repeat(32), attempt: 1 };
+  const job = { id: "job-1", stage: "implement", attempt: 2, result: retried, attempt_history: [{ attempt: 1, reason: "owner_stop", result: stopped }] };
+  const [first, second] = sessionScreenshotEvidence({ jobs: [job], artifacts: [current, earlier] });
+  assert.equal(first.job.attempt, 1); assert.deepEqual(first.images.map(i => i.artifact.id), [earlier.id]); assert.equal(first.missing, 0);
+  assert.equal(second.job.attempt, 2); assert.deepEqual(second.images.map(i => i.artifact.id), [current.id]); assert.equal(second.missing, 0);
+  // Without the earlier attempt's listing its image is not borrowed from another attempt's, and the count says so.
+  const alone = sessionScreenshotEvidence({ jobs: [job], artifacts: [{ ...current, attempt: 2 }] }).find(c => c.job.attempt === 1);
+  assert.equal(alone.job.attempt, 1); assert.equal(alone.images.length, 0); assert.equal(alone.missing, 1);
 });

@@ -580,14 +580,18 @@ exit 0
     assert!(record.failure.is_none(), "{record:?}");
 }
 
-// COMPUTER-USE-EVIDENCE-01: recorded synthetic RPC tool frames, including a forged end-frame name.
+// COMPUTER-USE-EVIDENCE-01: recorded synthetic RPC tool frames, including a forged end-frame name. omp drives its
+// browser and the desktop from JavaScript or Python inside its `eval` tool, which can return any local image, so an
+// `eval` result is never collected; an MCP browser tool (`mcp__<server>_<tool>`) is.
 #[tokio::test]
 async fn session_screenshots_omp_records_only_granted_real_tool_results() {
     for granted in [false, true] {
         let mut frames = turn("Inspected");
         frames.splice(7..7, [
-            json!({"type":"tool_execution_start","toolCallId":"screen-1","toolName":"eval","args":{}}),
-            json!({"type":"tool_execution_end","toolCallId":"screen-1","toolName":"eval","result":{"content":[{"type":"image","mimeType":"image/png","data":"c2Vzc2lvbi1pbWFnZQ=="}]}}),
+            json!({"type":"tool_execution_start","toolCallId":"eval-1","toolName":"eval","args":{}}),
+            json!({"type":"tool_execution_end","toolCallId":"eval-1","toolName":"eval","result":{"content":[{"type":"image","mimeType":"image/png","data":"ZXZhbC1pbWFnZQ=="}]}}),
+            json!({"type":"tool_execution_start","toolCallId":"screen-1","toolName":"mcp__playwright_browser_take_screenshot","args":{}}),
+            json!({"type":"tool_execution_end","toolCallId":"screen-1","toolName":"mcp__playwright_browser_take_screenshot","result":{"content":[{"type":"image","mimeType":"image/png","data":"c2Vzc2lvbi1pbWFnZQ=="}]}}),
             json!({"type":"tool_execution_start","toolCallId":"shell-1","toolName":"bash","args":{}}),
             json!({"type":"tool_execution_end","toolCallId":"shell-1","toolName":"browser","result":{"content":[{"type":"image","data":"c2Vzc2lvbi1pbWFnZQ=="}]}}),
         ]);
@@ -610,7 +614,7 @@ async fn session_screenshots_omp_records_only_granted_real_tool_results() {
         assert_eq!(images.len(), usize::from(granted));
         if granted {
             assert_eq!(images[0].bytes, b"session-image");
-            assert_eq!(images[0].tool, "eval");
+            assert_eq!(images[0].tool, "mcp__playwright_browser_take_screenshot");
         }
     }
 }

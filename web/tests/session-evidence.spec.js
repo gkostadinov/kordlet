@@ -11,7 +11,7 @@ export async function fixtureRoute(route) {
     return route.fulfill({ contentType: file.endsWith(".js") ? "text/javascript" : file.endsWith(".css") ? "text/css" : "text/html", body: fs.readFileSync(file) });
   }
   if (p === "/api/v2/stream") return;
-  const image = /^\/api\/v1\/artifacts\/artifact-([123])\1{31}\/file$/.exec(p);
+  const image = /^\/api\/v1\/artifacts\/artifact-([1-8])\1{31}\/file$/.exec(p);
   if (image) { const bytes = images[Number(image[1]) - 1]; return route.fulfill({ contentType: "image/png", headers: { "cache-control": "no-store", "content-length": String(bytes.length) }, body: bytes }); }
   return route.fulfill({ contentType: "application/json", body: JSON.stringify(fixtureJSON(p) ?? { items: [], entries: [], next: null }) });
 }
@@ -32,4 +32,23 @@ test("fixture card shows chronological advisory session images, original receipt
   await expect(evidence).toContainText("0 seen · 0 kept · 0 skipped");
   await expect(evidence).toContainText("Screenshots are optional");
   await expect(evidence.getByRole("img")).toHaveCount(0);
+});
+test("fixture cards keep a cancelled attempt's and an owner-stopped, retried attempt's screenshots visible with counts that match them", async ({ context, page }) => {
+  await context.route("http://localhost:43999/**", fixtureRoute);
+  const evidence = page.getByRole("region", { name: "Session screenshots", exact: true });
+  for (const [state, groups] of Object.entries({ cancelled: [["implement · attempt 1", "6 seen · 2 kept · 4 skipped", 2]], stopped: [["implement · attempt 1", "3 seen · 2 kept · 1 skipped", 2], ["implement · attempt 2", "2 seen · 1 kept · 1 skipped", 1]] })) {
+    await page.goto(`http://localhost:43999/app/#card/card-evidence-${state}`);
+    await page.getByRole("tab", { name: "Evidence", exact: true }).click();
+    const steps = evidence.locator(".session-evidence-step");
+    await expect(steps).toHaveCount(groups.length);
+    for (const [i, [heading, counts, images]] of groups.entries()) {
+      await expect(steps.nth(i).locator("h4")).toHaveText(heading);
+      await expect(steps.nth(i).locator(".session-evidence-counts")).toHaveText(counts);
+      await expect(steps.nth(i).locator("h5")).toHaveCount(images);
+    }
+    await expect(evidence).not.toContainText("No session screenshots kept");
+    await expect(evidence).not.toContainText("not available in this view");
+    await steps.first().getByRole("button", { name: /^View / }).first().click();
+    await expect(steps.first().getByRole("img")).toBeVisible();
+  }
 });

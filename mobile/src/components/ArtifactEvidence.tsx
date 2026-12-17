@@ -5,7 +5,7 @@ import { useFocusEffect } from "expo-router";
 import * as Crypto from "expo-crypto";
 import { useSession } from "../lib/session";
 import { imageDataURI, MAX_ARTIFACT_PREVIEW_BYTES } from "../lib/images";
-import { sessionScreenshotEvidence, screenshotReceiptText } from "../lib/evidence";
+import { missingScreenshotsText, sessionScreenshotEvidence, screenshotReceiptText } from "../lib/evidence";
 import type { Artifact, RunDetail } from "../lib/types";
 import { Button, colors, Loading, Note, s, SectionTitle } from "./ui";
 
@@ -72,7 +72,8 @@ export function ArtifactEvidence({ run }: { run: RunDetail }) {
       {collections.map(collection => <View key={`${collection.job.id}-${collection.job.attempt}`} style={{ gap: 12 }}>
         <Text style={s.cardTitle}>{collection.job.stage} · attempt {collection.job.attempt}</Text>
         <Text style={s.body}>{collection.seen} seen · {collection.kept} kept · {collection.skipped} skipped</Text>
-        {!collection.images.length && <Text style={s.bodyMuted}>No session screenshots kept. Screenshots are optional.</Text>}
+        {collection.missing > 0 ? <Text style={s.bodyMuted}>{missingScreenshotsText(collection.missing)}</Text>
+          : !collection.images.length && <Text style={s.bodyMuted}>No session screenshots kept. Screenshots are optional.</Text>}
         {collection.images.map(({ artifact, receipt, stale }) => <View key={`${receipt.id}-${artifact.id}`} style={[s.card, { gap: 10 }]}>
           <Text style={s.cardTitle}>{artifact.name}</Text>
           <Text style={s.bodyMuted}>{screenshotReceiptText(receipt)}</Text>

@@ -46,12 +46,19 @@ pub fn run_view(
         .iter()
         .map(|step| pipeline::public_step(view, config, step, now))
         .collect();
-    let artifacts: Vec<Value> = jobs
+    let mut artifacts: Vec<Value> = jobs
         .iter()
         .filter_map(|job| job.get("result")?.get("artifacts")?.as_array())
         .flatten()
         .cloned()
         .collect();
+    let mut listed: Vec<String> = artifacts
+        .iter()
+        .filter_map(|a| a.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    for job in &jobs {
+        artifacts.extend(earlier_session_images(view, run_id, job, &mut listed));
+    }
     out.insert("jobs".into(), Value::Array(jobs));
     out.insert("events".into(), Value::Array(events.iter().map(event_json).collect()));
     out.insert("events_truncated".into(), Value::Bool(total_events > EVENT_LIMIT));
@@ -59,6 +66,85 @@ pub fn run_view(
     out.insert("messages".into(), Value::Array(messages));
     out.insert("artifacts".into(), Value::Array(artifacts));
     Ok(Value::Object(out))
+}
+
+/// The most earlier attempts of one step whose session images a run view lists, as the review context reads them.
+const EARLIER_ATTEMPTS: usize = 24;
+/// The most session images one earlier attempt lists (the worker keeps at most 24).
+const EARLIER_IMAGES: usize = 24;
+
+/// COMPUTER-USE-EVIDENCE-01: the session images an earlier attempt of a step kept (an attempt stopped for the owner
+/// and retried, whose result is now only in `attempt_history`), so the card's evidence views show the images its
+/// recorded counts name. Each is the stored metadata of an image the attempt's result reports, checked against it
+/// (same step and run, same digest, an image type exactly as an upload stores it), labelled with its `attempt`; an
+/// artifact already listed is not listed again.
+fn earlier_session_images(view: &dyn View, run_id: &str, job: &Value, listed: &mut Vec<String>) -> Vec<Value> {
+    let Some(step_id) = job.get("id").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let history = job
+        .get("attempt_history")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let mut out = Vec::new();
+    for prior in &history[history.len().saturating_sub(EARLIER_ATTEMPTS)..] {
+        let Some(result) = prior
+            .get("result")
+            .filter(|r| r.pointer("/data/session_screenshots").is_some())
+        else {
+            continue;
+        };
+        let attempt = prior
+            .get("attempt")
+            .filter(|a| a.is_i64())
+            .cloned()
+            .unwrap_or(Value::Null);
+        for reference in result
+            .get("artifacts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .take(EARLIER_IMAGES)
+        {
+            let Some(id) = reference.get("id").filter(|id| id.is_string()) else {
+                continue;
+            };
+            let Ok(meta) = kordlet_domain::complete::artifact_meta(view, id) else {
+                continue;
+            };
+            let id = id.as_str().unwrap_or_default();
+            let same = meta.get("job_id").and_then(Value::as_str) == Some(step_id)
+                && meta.get("run_id").and_then(Value::as_str) == Some(run_id)
+                && meta.get("sha256").is_some_and(Value::is_string)
+                && meta.get("sha256") == reference.get("sha256");
+            let image = kordlet_domain::complete::stored_artifact_type(&meta).is_some_and(|(kind, _)| kind == "image");
+            if !same || !image || listed.iter().any(|seen| seen == id) {
+                continue;
+            }
+            let mut shown: Map<String, Value> = [
+                "id",
+                "name",
+                "sha256",
+                "job_id",
+                "run_id",
+                "project",
+                "suffix",
+                "size",
+                "machine",
+                "worker_id",
+                "created_at",
+                "kind",
+                "mime",
+            ]
+            .iter()
+            .filter_map(|k| meta.get(*k).map(|v| ((*k).to_string(), v.clone())))
+            .collect();
+            shown.insert("attempt".into(), attempt.clone());
+            listed.push(id.to_string());
+            out.push(Value::Object(shown));
+        }
+    }
+    out
 }
 
 /// The lists a snapshot is built from, as the live state holds them.
@@ -342,6 +428,94 @@ mod tests {
         scope_snapshot(&Config::default(), &lists.steps, &mut shown, &["demo".to_string()]);
         assert_eq!(shown["queue"], json!({"queued": 1, "running": 1, "blocked": 0}));
         assert_eq!(shown["runs"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_run_view_lists_the_session_images_an_owner_stopped_attempt_kept_after_its_retry() {
+        use kordlet_domain::complete::ARTIFACT_KIND;
+        use kordlet_domain::view::fields_set;
+        let mut view = MemView::new();
+        view.put(
+            &Run::from_v1(&json!({"id": "run-1", "project": "demo", "status": "implementing",
+                "created_at": "2027-01-01"}))
+            .unwrap(),
+        );
+        let meta = |id: &str, name: &str, job: &str, run: &str, mime: &str| {
+            json!({"id": id, "name": name, "sha256": format!("{:064}", id.len()), "job_id": job, "run_id": run,
+                "project": "demo", "suffix": ".png", "size": 10, "kind": "image", "mime": mime,
+                "storage_suffix": ".png", "worker_id": "w"})
+        };
+        let stored = [
+            meta(
+                "artifact-a",
+                "session-screenshot-000000000001.png",
+                "job-1",
+                "run-1",
+                "image/png",
+            ),
+            meta(
+                "artifact-bb",
+                "session-screenshot-000000000002.png",
+                "job-1",
+                "run-1",
+                "image/png",
+            ),
+            meta(
+                "artifact-ccc",
+                "session-screenshot-000000000003.png",
+                "job-1",
+                "run-1",
+                "text/html",
+            ),
+            meta(
+                "artifact-dddd",
+                "session-screenshot-000000000004.png",
+                "job-2",
+                "run-1",
+                "image/png",
+            ),
+            meta("artifact-eeeee", "now.png", "job-1", "run-1", "image/png"),
+        ];
+        for doc in &stored {
+            let Value::Object(map) = doc.clone() else {
+                unreachable!()
+            };
+            view.apply_events(&[fields_set(ARTIFACT_KIND, doc["id"].as_str().unwrap(), map, Vec::new())]);
+        }
+        let reference = |doc: &Value| json!({"id": doc["id"], "sha256": doc["sha256"], "kind": "image"});
+        let stopped = json!({"ok": false, "summary": "stopped for the owner",
+            "artifacts": stored[..4].iter().map(reference).collect::<Vec<_>>(),
+            "data": {"session_screenshots": {"seen": 4, "kept": 2, "skipped": 2, "receipts": []}}});
+        let current = json!({"ok": true, "summary": "done", "artifacts": [stored[4].clone()],
+            "data": {"session_screenshots": {"seen": 1, "kept": 1, "skipped": 0, "receipts": []}}});
+        view.put(
+            &Step::from_v1(
+                &json!({"id": "job-1", "run_id": "run-1", "project": "demo", "stage": "implement",
+                "status": "succeeded", "attempt": 2, "result": current,
+                "attempt_history": [{"attempt": 1, "reason": "owner_stop", "result": stopped},
+                    {"attempt": 0, "reason": "no session images", "result": {"artifacts": [reference(&stored[0])]}}]}),
+            )
+            .unwrap(),
+        );
+        let shown = run_view(&view, &Config::default(), TsUs(0), "run-1", &[], 0).unwrap();
+        let artifacts = shown["artifacts"].as_array().unwrap();
+        let ids: Vec<&str> = artifacts.iter().map(|a| a["id"].as_str().unwrap()).collect();
+        assert_eq!(
+            ids,
+            ["artifact-eeeee", "artifact-a", "artifact-bb"],
+            "the current result first, then the kept images"
+        );
+        assert!(
+            artifacts[0].get("attempt").is_none(),
+            "the current result's artifacts are listed as v1 lists them"
+        );
+        for earlier in &artifacts[1..] {
+            assert_eq!(earlier["attempt"], 1);
+            assert_eq!(earlier["kind"], "image");
+            assert_eq!(earlier["mime"], "image/png");
+            assert_eq!(earlier["run_id"], "run-1");
+            assert!(earlier.get("storage_suffix").is_none());
+        }
     }
 
     #[test]

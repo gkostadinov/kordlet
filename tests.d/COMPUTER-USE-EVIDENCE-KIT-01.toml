@@ -1,0 +1,5 @@
+# The rendered review brief says the agent's own session screenshots are advisory.
+package = "COMPUTER-USE-EVIDENCE-KIT-01"
+
+[added]
+kordlet-kit = 1

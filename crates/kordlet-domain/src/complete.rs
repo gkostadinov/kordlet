@@ -834,7 +834,28 @@ fn cancel_acknowledged(
             .and_then(|v| v.first())
         {
             let mut session = context.get("session_screenshots").cloned().unwrap_or(json!({}));
-            let artifacts = context.get("artifacts").cloned().unwrap_or(json!([]));
+            // The review context keeps v1's artifact fields only; the step's result also carries each stored
+            // image's validated kind and mime, which the card's evidence views need to show it.
+            let artifacts: Vec<Value> = context
+                .get("artifacts")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|artifact| {
+                    let mut artifact = artifact.clone();
+                    let stored = artifact
+                        .get("id")
+                        .and_then(|id| artifact_meta(work.ctx.view, id).ok())
+                        .filter(|meta| meta.get("sha256").is_some() && meta.get("sha256") == artifact.get("sha256"));
+                    if let (Some((kind, mime)), Value::Object(map)) =
+                        (stored.as_ref().and_then(stored_artifact_type), &mut artifact)
+                    {
+                        map.insert("kind".into(), json!(kind));
+                        map.insert("mime".into(), json!(mime));
+                    }
+                    artifact
+                })
+                .collect();
             if let Some(seen) = session.get("seen").and_then(Value::as_u64) {
                 let kept = session.get("receipts").and_then(Value::as_array).map_or(0, Vec::len) as u64;
                 session["kept"] = json!(kept);
@@ -962,6 +983,28 @@ fn suffix_of(name: &str) -> String {
     }
 }
 
+/// The `kind` and `mime` an upload stores for a lowercase name suffix; `None` for a type no upload accepts.
+pub fn artifact_type(suffix: &str) -> Option<(&'static str, &'static str)> {
+    Some(match suffix {
+        ".bundle" => ("git_bundle", "application/octet-stream"),
+        ".png" => ("image", "image/png"),
+        ".jpg" | ".jpeg" => ("image", "image/jpeg"),
+        ".webp" => ("image", "image/webp"),
+        ".txt" => ("text", "text/plain; charset=utf-8"),
+        ".json" => ("text", "application/json"),
+        _ => return None,
+    })
+}
+
+/// The `kind` and `mime` of a stored artifact's metadata, only when they are exactly what an upload of its suffix
+/// stores (so a view never takes a forged or unbounded type from it).
+pub fn stored_artifact_type(meta: &Map<String, Value>) -> Option<(&'static str, &'static str)> {
+    let suffix = meta.get("suffix").and_then(Value::as_str)?;
+    let (kind, mime) = artifact_type(suffix)?;
+    (meta.get("kind").and_then(Value::as_str) == Some(kind) && meta.get("mime").and_then(Value::as_str) == Some(mime))
+        .then_some((kind, mime))
+}
+
 /// v1 `upload_artifact` (`controller.py:2933-2984`): the metadata of an artifact whose bytes are stored.
 /// COMPUTER-USE-EVIDENCE-01: after cancellation only the same attempt's bounded session PNGs may still arrive.
 pub fn check_artifact_lease(
@@ -1030,14 +1073,8 @@ pub fn upload_artifact(ctx: &mut Ctx<'_>, worker_id: &str, body: &Map<String, Va
         return Err(bad("Invalid artifact name"));
     }
     let suffix = suffix_of(&name).to_lowercase();
-    let (kind, mime) = match suffix.as_str() {
-        ".bundle" => ("git_bundle", "application/octet-stream"),
-        ".png" => ("image", "image/png"),
-        ".jpg" | ".jpeg" => ("image", "image/jpeg"),
-        ".webp" => ("image", "image/webp"),
-        ".txt" => ("text", "text/plain; charset=utf-8"),
-        ".json" => ("text", "application/json"),
-        _ => return Err(bad("Unsupported artifact type")),
+    let Some((kind, mime)) = artifact_type(&suffix) else {
+        return Err(bad("Unsupported artifact type"));
     };
     let head = hex::decode(text(&facts, "head")).unwrap_or_default();
     let mismatch = match suffix.as_str() {
@@ -2067,6 +2104,53 @@ mod tests {
                 "finalization closes uploads"
             );
         }
+    }
+
+    #[test]
+    fn a_cancelled_attempt_keeps_the_validated_kind_and_mime_of_its_session_images() {
+        let mut w = world();
+        let result = session_evidence(&mut w, 3);
+        // As an upload stores them; the second image's metadata carries a type no upload of a PNG stores.
+        for (i, mime) in [(0, "image/png"), (1, "text/html"), (2, "image/png")] {
+            let id = format!("artifact-session-{i:032x}");
+            w.view.apply_events(&[fields_set(
+                ARTIFACT_KIND,
+                &id,
+                body(json!({"kind": "image", "mime": mime})),
+                Vec::new(),
+            )]);
+        }
+        let mut step = w.view.step("job-1").unwrap();
+        step.status.set(crate::entities::step::StepStatus::Cancelled);
+        step.ext.insert("computer_use".into(), json!(true));
+        step.ext
+            .insert("computer_use_request".into(), json!({"level":"browser"}));
+        w.view.put(&step);
+        let before = Step::from_v1(
+            &json!({"id":"job-1","run_id":"run-1","project":"demo","stage":"implement","attempt":1,
+                "computer_use_request":{"level":"browser"},"status":"succeeded","result":result.clone()}),
+        )
+        .unwrap();
+        let context = recorded_context(&w.view, &[before]);
+        finish(&mut w, &done(result), &Fake::default()).unwrap();
+        let kept = w.view.step("job-1").unwrap().to_v1();
+        let artifacts = kept["result"]["artifacts"].as_array().unwrap();
+        assert_eq!(artifacts.len(), 3);
+        assert_eq!(kept["result"]["data"]["session_screenshots"]["kept"], 3);
+        for i in [0, 2] {
+            assert_eq!(artifacts[i]["kind"], "image");
+            assert_eq!(artifacts[i]["mime"], "image/png");
+            assert_eq!(artifacts[i]["source"], "agent_session");
+        }
+        assert!(artifacts[1].get("kind").is_none() && artifacts[1].get("mime").is_none());
+        // The review context keeps v1's artifact fields only.
+        assert!(
+            context[0]["artifacts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|a| a.get("kind").is_none())
+        );
     }
 
     #[test]

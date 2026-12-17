@@ -15,6 +15,8 @@
 //!
 //! An implement step's subagents paragraph (`kordlet_domain::pipeline::IMPLEMENT_SUBAGENTS`, IDEAS-01) is the one
 //! deliberate addition to v1's text; the comparison takes it out after checking the plan's implement steps have it.
+//! The review brief's sentence on session screenshots ([`REVIEW_SESSION_SCREENSHOTS`], COMPUTER-USE-EVIDENCE-01) is
+//! the other: every review step must carry it, and the comparison takes it out the same way.
 
 use kordlet_domain::command::{run as run_cmd, worker as worker_cmd};
 use kordlet_domain::config::Config;
@@ -24,6 +26,12 @@ use kordlet_domain::{Actor, Command, Ctx, Rejection, Reply, Submission, View};
 use kordlet_kit::Kit;
 use kordlet_types::{Entropy, Flags, TsUs};
 use serde_json::{Map, Value, json};
+
+/// The review brief's sentence that the agent's own session screenshots are advisory (`review.md`), which v1 never
+/// wrote.
+const REVIEW_SESSION_SCREENSHOTS: &str = "Screenshots marked agent_session / live_capture come from the agent's own \
+computer-use or browser session, not an independent capture. They are advisory; their absence is not an evidence \
+failure and they do not prove tests passed. ";
 
 const BASE: &str = "1111111111111111111111111111111111111111";
 const START_S: i64 = 1_800_000_000;
@@ -302,7 +310,13 @@ fn every_prompt_of_a_whole_run_is_byte_equal_to_v1() {
                 mine["stage"]
             );
             assert_eq!(
-                json!(prompt.replace(subagents, "")),
+                mine["stage"] == "review",
+                prompt.contains(REVIEW_SESSION_SCREENSHOTS),
+                "{name}: step {i} ({}) carries the session screenshot sentence exactly when it is a review",
+                mine["stage"]
+            );
+            assert_eq!(
+                json!(prompt.replace(subagents, "").replace(REVIEW_SESSION_SCREENSHOTS, "")),
                 theirs["prompt"],
                 "{name}: step {i} ({}) renders v1's prompt byte for byte",
                 mine["stage"]

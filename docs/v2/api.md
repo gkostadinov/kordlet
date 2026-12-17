@@ -95,7 +95,7 @@ route. Detailed run results (`GET /api/v1/runs/<id>`, also used by the web and p
 `step.result.data.session_screenshots`:
 
 ```json
-{"seen": 30, "kept": 24, "skipped": 6, "receipts": []}
+{"seen": 30, "kept": 24, "skipped": 6, "skipped_reasons": {"sampled": 4, "unsupported_format": 2}, "receipts": []}
 ```
 
 `receipts` contains the existing `EvidenceReceipt` objects with `kind: "screenshot"`, `status: "captured"` and
@@ -107,14 +107,23 @@ SHA-256, and `at_us` is its session observation time. `observed` includes `sourc
 when `scope.commit` differs from the current head. The receipt explicitly does not establish an independent
 capture or correctness. Empty receipts are valid and advisory; absence never creates an evidence failure.
 
-Only computer-use grants collect images. Limits are 24 images, 8 MiB per image and 96 MiB per attempt, with blank
-or corrupt images skipped. The worker preserves the first and last eligible observations and samples intermediate
-observations across the session; bounded-spool thinning applies to long sessions. `seen` counts returned image
-blocks; `kept` counts verified uploads; `skipped = seen - kept`, including privacy, size, validation and upload
-rejections. See [security.md](security.md) for redaction and privacy limits.
+Only computer-use grants collect images. Only PNG is kept: an image of another format (JPEG, WebP, GIF, ...) is
+skipped as `unsupported_format` before any judging, as the worker decodes no other format. Limits are 24 images,
+8 MiB per image and 96 MiB per attempt, with blank or corrupt images skipped. The worker preserves the first and last
+eligible observations and samples intermediate observations across the session; bounded-spool thinning applies to
+long sessions. `seen` counts returned image blocks; `kept` counts verified uploads; `skipped = seen - kept`.
+`skipped_reasons` counts each skipped image under exactly one reason (absent from results recorded before it, and
+from a cancelled step's finalized counts): `invalid` (empty, unreadable, blank or corrupt), `oversized`,
+`unsupported_format`, `privacy` (the payload holds a session secret), `spool_unavailable` (the worker's private spool
+refused or lost it), `sampled` (left out by the sampling or thinning) and `upload_failed` (changed in the spool, or
+not uploaded and confirmed). See [security.md](security.md) for redaction and privacy limits.
 
 Owner-input stops retain their results in `attempt_history[].result`. A cancelled step remains cancelled and
-retains its verified screenshot result. The existing worker artifact upload permits the same fenced worker and
+retains its verified screenshot result, with each kept image's validated `kind` and `mime`. The run view's
+`artifacts` lists the current results' artifacts and then the kept session images of earlier attempts that a stop
+moved to `attempt_history`, each labelled with its `attempt` and checked against its stored metadata (same step and
+run, same digest, an image type as an upload stores it), so the counts each attempt records match the images shown.
+The existing worker artifact upload permits the same fenced worker and
 lease to finish `session-screenshot-*.png` uploads after cancellation only for a computer-use step; ordinary
 artifact uploads remain refused after cancellation. This cleanup ends 120 seconds after the lease's existing
 deadline/grace or when that attempt's screenshot result is finalized, whichever comes first; cancelled uploads

@@ -15,12 +15,21 @@ export function sessionScreenshotEvidence(run) {
     if (seen.has(identity)) return [];
     seen.add(identity);
     const images = receipts.flatMap((/** @type {any} */ receipt) => (Array.isArray(receipt.artifacts) ? receipt.artifacts : []).flatMap((/** @type {string} */ hash) => {
-      const artifact = run.artifacts?.find((/** @type {any} */ a) => a.job_id === job.id && a.sha256 === hash && a.kind === "image" && (typeof receipt.observed.file !== "string" || a.name === receipt.observed.file));
+      // An earlier attempt's kept image is listed with its `attempt`; it belongs to that attempt only.
+      const candidates = (Array.isArray(run.artifacts) ? run.artifacts : []).filter((/** @type {any} */ a) => a?.job_id === job.id && a.sha256 === hash && a.kind === "image" && (typeof receipt.observed.file !== "string" || a.name === receipt.observed.file));
+      const artifact = candidates.find((/** @type {any} */ a) => a.attempt != null && a.attempt === job.attempt) ?? candidates.find((/** @type {any} */ a) => a.attempt == null);
       return artifact ? [{ artifact, receipt, stale: !!head && receipt.scope?.commit !== head }] : [];
     })).sort((/** @type {any} */ a, /** @type {any} */ b) => a.receipt.at_us - b.receipt.at_us || a.artifact.name.localeCompare(b.artifact.name));
-    return [{ job, ...collection, seen: Number.isSafeInteger(collection.seen) && collection.seen >= 0 ? collection.seen : 0, kept: Number.isSafeInteger(collection.kept) && collection.kept >= 0 ? collection.kept : 0, skipped: Number.isSafeInteger(collection.skipped) && collection.skipped >= 0 ? collection.skipped : 0, images }];
+    const kept = Number.isSafeInteger(collection.kept) && collection.kept >= 0 ? collection.kept : 0;
+    // The counts are the step's record; `missing` says how many kept images this view cannot show beside them.
+    return [{ job, ...collection, seen: Number.isSafeInteger(collection.seen) && collection.seen >= 0 ? collection.seen : 0, kept, skipped: Number.isSafeInteger(collection.skipped) && collection.skipped >= 0 ? collection.skipped : 0, images, missing: Math.max(0, kept - images.length) }];
   });
   return collections.sort((/** @type {any} */ a, /** @type {any} */ b) => (a.images[0]?.receipt.at_us ?? Infinity) - (b.images[0]?.receipt.at_us ?? Infinity));
+}
+
+/** What the view says when the step's record counts kept images it cannot list. @param {number} missing */
+export function missingText(missing) {
+  return `${missing} kept ${missing === 1 ? "screenshot is" : "screenshots are"} not available in this view. Screenshots are optional.`;
 }
 
 /** Bounded, authenticated same-origin evidence reads; image URLs never carry a credential. @param {any} artifact @param {string} runId @param {typeof fetch} [get] @param {AbortSignal} [signal] */
@@ -71,7 +80,8 @@ export function evidencePanel(app) {
     if (!collections.length) box.append(el("p", { class: "muted", text: "No session screenshots recorded. Screenshots are optional." }));
     for (const collection of collections) {
       const group = el("section", { class: "session-evidence-step" }, [el("h4", { text: `${collection.job.stage} · attempt ${collection.job.attempt}` }), el("p", { class: "session-evidence-counts", text: `${collection.seen} seen · ${collection.kept} kept · ${collection.skipped} skipped` })]);
-      if (!collection.images.length) group.append(el("p", { class: "muted", text: "No session screenshots kept. Screenshots are optional." }));
+      if (collection.missing) group.append(el("p", { class: "muted session-evidence-missing", text: missingText(collection.missing) }));
+      else if (!collection.images.length) group.append(el("p", { class: "muted", text: "No session screenshots kept. Screenshots are optional." }));
       const list = el("ol", { class: "session-evidence-images", "aria-label": "Screenshots in session time order" });
       for (const { artifact, receipt, stale } of collection.images) {
         const date = new Date(receipt.at_us / 1000);

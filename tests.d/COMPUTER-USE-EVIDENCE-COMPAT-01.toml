@@ -1,0 +1,5 @@
+# The run view lists the session images an owner-stopped attempt kept, so the shown images match its counts.
+package = "COMPUTER-USE-EVIDENCE-COMPAT-01"
+
+[added]
+kordlet-compat-v1 = 1

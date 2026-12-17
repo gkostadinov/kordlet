@@ -1598,3 +1598,26 @@ async fn session_screenshots_claude_records_only_granted_fresh_tool_results() {
         );
     }
 }
+
+// COMPUTER-USE-EVIDENCE-01: Claude's browser and computer-use servers' screen tools are collected by whole name
+// words, and the code-running tool of the same browser server is not.
+#[test]
+fn session_screenshots_keep_claudes_screen_tools_and_drop_its_code_tools() {
+    let image = serde_json::json!([{"type":"image","data":"c2Vzc2lvbi1pbWFnZQ==","mimeType":"image/png"}]);
+    let collected = |tool: &str| kordlet_exec::events::session_screenshots(&image, 1.0, tool, true).len();
+    for tool in [
+        "mcp__claude-in-chrome__computer",
+        "mcp__claude-in-chrome__browser_batch",
+        "mcp__Claude_Browser__computer",
+        "mcp__computer-use__app_screenshot",
+    ] {
+        assert_eq!(collected(tool), 1, "{tool}");
+    }
+    for tool in [
+        "mcp__Claude_Browser__javascript_tool",
+        "mcp__claude-in-chrome__javascript_tool",
+        "mcp__claude-in-chrome__upload_image",
+    ] {
+        assert_eq!(collected(tool), 0, "{tool}");
+    }
+}

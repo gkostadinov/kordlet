@@ -230,6 +230,8 @@ export interface Artifact {
   job_id: string;
   worker_id?: string;
   machine?: string;
+  /** Set on an earlier attempt's kept session image, which belongs to that attempt only. */
+  attempt?: number | null;
 }
 export interface Worker {
   id: string;

@@ -1739,210 +1739,227 @@ impl WorkerHost {
                 }
             },
         };
-        let dependencies_ready = data(&mut result).contains_key("dependencies");
-        if let Some(rt) = &runtime {
-            data(&mut result).insert("runtime".into(), rt.public());
-        }
-        if ctx.cancelled() {
-            if session_screenshots.is_some() {
-                let resulting_head = match recorded_head(&result) {
-                    Some(head) => head.to_string(),
-                    None => {
-                        let head = head(&cwd).map_err(|e| self.failure(&e))?;
-                        data(&mut result).insert("git".into(), json!({"base_commit":base,"head":head}));
-                        head
+        // Optional evidence never changes a stage's outcome: the images of a session that ended are stored however
+        // the stage then ends, a rejection or failure of its checkout included, and their upload cannot fail it.
+        let mut outcome = (|| -> Result<JobResult, JobResult> {
+            let dependencies_ready = data(&mut result).contains_key("dependencies");
+            if let Some(rt) = &runtime {
+                data(&mut result).insert("runtime".into(), rt.public());
+            }
+            if ctx.cancelled() {
+                if session_screenshots.is_some() {
+                    // Optional evidence never turns a cancel into a failure: without a readable head nothing is stored.
+                    let resulting_head = match recorded_head(&result) {
+                        Some(head) => Some(head.to_string()),
+                        None => head(&cwd).ok().inspect(|head| {
+                            data(&mut result).insert("git".into(), json!({"base_commit":base,"head":head}));
+                        }),
+                    };
+                    match resulting_head {
+                        Some(resulting_head) => {
+                            self.store_session_screenshots(job, &mut result, &mut session_screenshots, &resulting_head)
+                        }
+                        None => session_screenshots = None,
                     }
-                };
-                self.store_session_screenshots(job, &mut result, &mut session_screenshots, &resulting_head);
-            }
-            return Ok(cancelled_after_stage(stage, result));
-        }
-        // A timed-out implementation, or one the screen guard stopped (SCREEN-GUARD-01), keeps its unfinished work.
-        if stage == "implement"
-            && (result.extra.get("error") == Some(&json!("timeout"))
-                || result.extra.get("error") == Some(&json!(SCREEN_UNAVAILABLE)))
-        {
-            match checkout.keep_unfinished(&self.patient(ctx)) {
-                Ok(Some(kept)) => {
-                    data(&mut result).insert("git".into(), json!(kept));
                 }
-                Ok(None) => {}
-                Err(e) => tracing::warn!(code = %e.full_code(), "unfinished work was not kept"),
+                return Ok(cancelled_after_stage(stage, result));
             }
-        }
-        if result.ok && stage == "implement" {
-            checkout.check_merge_resolution(false).map_err(|e| self.failure(&e))?;
-            let mut add = vec!["add", "--all", "--", "."];
-            if dependencies_ready {
-                add.extend(DEPENDENCY_EXCLUDES);
+            // A timed-out implementation, or one the screen guard stopped (SCREEN-GUARD-01), keeps its unfinished work.
+            if stage == "implement"
+                && (result.extra.get("error") == Some(&json!("timeout"))
+                    || result.extra.get("error") == Some(&json!(SCREEN_UNAVAILABLE)))
+            {
+                match checkout.keep_unfinished(&self.patient(ctx)) {
+                    Ok(Some(kept)) => {
+                        data(&mut result).insert("git".into(), json!(kept));
+                    }
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!(code = %e.full_code(), "unfinished work was not kept"),
+                }
             }
-            // A confined session's worktree runs pinned to its checked Git directory (`confined_pin`), and a nested
-            // repository it left is never recorded as a submodule entry the base did not have; an unconfined one keeps
-            // v1's commands.
-            git.git(&cwd, &add).map_err(|e| self.failure(&e))?;
-            if confined_pin.is_some() {
-                let added = new_gitlinks(git, &cwd, &base).map_err(|e| self.failure(&e))?;
-                if !added.is_empty() {
-                    return Ok(marker_changed(
-                        &format!(
-                            "Agent left a nested repository that would be recorded as a submodule entry: {}",
-                            added.join(", ")
-                        ),
-                        "source_mismatch",
+            if result.ok && stage == "implement" {
+                checkout.check_merge_resolution(false).map_err(|e| self.failure(&e))?;
+                let mut add = vec!["add", "--all", "--", "."];
+                if dependencies_ready {
+                    add.extend(DEPENDENCY_EXCLUDES);
+                }
+                // A confined session's worktree runs pinned to its checked Git directory (`confined_pin`), and a
+                // nested repository it left is never recorded as a submodule entry the base did not have; an unconfined
+                // one keeps v1's commands.
+                git.git(&cwd, &add).map_err(|e| self.failure(&e))?;
+                if confined_pin.is_some() {
+                    let added = new_gitlinks(git, &cwd, &base).map_err(|e| self.failure(&e))?;
+                    if !added.is_empty() {
+                        return Ok(marker_changed(
+                            &format!(
+                                "Agent left a nested repository that would be recorded as a submodule entry: {}",
+                                added.join(", ")
+                            ),
+                            "source_mismatch",
+                        ));
+                    }
+                }
+                let merging = git
+                    .try_git(&cwd, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+                    .is_ok_and(|o| o.ok());
+                let staged = git
+                    .try_git(&cwd, &["diff", "--cached", "--quiet"])
+                    .is_ok_and(|o| !o.ok());
+                if merging || staged {
+                    let message = format!("Kordlet: {}", job.id);
+                    git.git(&cwd, &["commit", "-m", &message])
+                        .map_err(|e| self.failure(&e))?;
+                }
+                checkout.check_merge_resolution(true).map_err(|e| self.failure(&e))?;
+                // An implementation session that exited 0, left its source tree its base's and says in its final
+                // message that it was blocked did not finish its step. One that changed the tree goes on to test and
+                // review, which judge the change whatever its message says.
+                if let Some(kind) = blocked
+                    && tree_unchanged(git, &cwd, &base).map_err(|e| self.failure(&e))?
+                {
+                    blocked_failure(&mut result, kind);
+                }
+            } else if matches!(stage, "plan" | "review" | "answer" | "brainstorm") {
+                // After a confined session, `--ignore-submodules=dirty`: nothing runs inside a nested repository or
+                // submodule the session filled (its own configuration could name a filter); a submodule moved to
+                // another commit still shows. An unconfined session's check is exactly v1's.
+                let status: &[&str] = if confined_pin.is_some() {
+                    &["status", "--porcelain", "--ignore-submodules=dirty"]
+                } else {
+                    &["status", "--porcelain"]
+                };
+                let dirty = git
+                    .git(&cwd, status)
+                    .map(|o| !o.text().trim().is_empty())
+                    .map_err(|e| self.failure(&e))?;
+                let moved = match &brainstorm_head {
+                    Some(before) => head(&cwd).map_err(|e| self.failure(&e))? != *before,
+                    None => false,
+                };
+                if dirty || moved {
+                    return Ok(JobResult::failure(
+                        "Read-only agent job modified its checkout; result was rejected.",
+                        "readonly_modified",
                     ));
                 }
             }
-            let merging = git
-                .try_git(&cwd, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
-                .is_ok_and(|o| o.ok());
-            let staged = git
-                .try_git(&cwd, &["diff", "--cached", "--quiet"])
-                .is_ok_and(|o| !o.ok());
-            if merging || staged {
-                let message = format!("Kordlet: {}", job.id);
-                git.git(&cwd, &["commit", "-m", &message])
+            if result.ok && stage == "implement" {
+                // Persist source before anything optional can fail.
+                let uploaded = checkout
+                    .upload_bundle(&self.patient(ctx))
                     .map_err(|e| self.failure(&e))?;
+                data(&mut result).insert("git".into(), json!(uploaded));
+                if session_screenshots.is_some()
+                    && let Some(resulting_head) = recorded_head(&result).map(str::to_string)
+                {
+                    self.store_session_screenshots(job, &mut result, &mut session_screenshots, &resulting_head);
+                }
+                if let Some(start) = ci_starting_tree {
+                    let fin = head(&cwd)
+                        .and_then(|_| git.git(&cwd, &["rev-parse", "HEAD^{tree}"]))
+                        .map(|o| o.text().trim().to_string())
+                        .map_err(|e| self.failure(&e))?;
+                    let changed = start != fin;
+                    data(&mut result).insert(
+                        "ci_source_progress".into(),
+                        json!({"starting_tree": start, "final_tree": fin, "changed": changed}),
+                    );
+                    if !changed {
+                        result.ok = false;
+                        result.extra.insert("error".into(), json!("ci_no_source_progress"));
+                        result.summary =
+                            "The CI repair made no source-tree change; automatic recovery stopped without \
+                                          publishing another identical result."
+                                .into();
+                        data(&mut result).insert(
+                            "failure".into(),
+                            json!({"category": "authority", "reason": "ci_no_source_progress"}),
+                        );
+                        return Ok(result);
+                    }
+                }
+                // `ChangeRequired`: an implementation whose source tree is still its base's is not a completed change,
+                // so it is never tested and reviewed as one. An integration of a prior change is the integration's to
+                // judge.
+                if spec.get(CHANGE_REQUIRED_KEY) == Some(&json!(true)) && integration.is_none() {
+                    let unchanged = tree_unchanged(git, &cwd, &base).map_err(|e| self.failure(&e))?;
+                    if unchanged {
+                        no_source_change(&mut result, &base);
+                        return Ok(result);
+                    }
+                }
+                if let Some(early) = self.evidence_commands(
+                    job,
+                    ctx,
+                    local,
+                    &cwd,
+                    &mut result,
+                    runtime.as_ref(),
+                    dependency_python.as_deref(),
+                    &commands,
+                    &cancelled_fn,
+                )? {
+                    return Ok(early);
+                }
             }
-            checkout.check_merge_resolution(true).map_err(|e| self.failure(&e))?;
-            // An implementation session that exited 0, left its source tree its base's and says in its final message
-            // that it was blocked did not finish its step. One that changed the tree goes on to test and review, which
-            // judge the change whatever its message says.
-            if let Some(kind) = blocked
-                && tree_unchanged(git, &cwd, &base).map_err(|e| self.failure(&e))?
-            {
-                blocked_failure(&mut result, kind);
+            if let Some((_, inputs)) = test_inputs {
+                let omitted = spec.get("attachments_omitted").and_then(Value::as_u64).unwrap_or(0);
+                data(&mut result).insert(
+                    "owner_reference_context".into(),
+                    json!(evidence::card_inputs_section(&inputs, omitted)),
+                );
+                data(&mut result).insert("owner_reference_files".into(), json!(inputs));
             }
-        } else if matches!(stage, "plan" | "review" | "answer" | "brainstorm") {
-            // After a confined session, `--ignore-submodules=dirty`: nothing runs inside a nested repository or
-            // submodule the session filled (its own configuration could name a filter); a submodule moved to another
-            // commit still shows. An unconfined session's check is exactly v1's.
-            let status: &[&str] = if confined_pin.is_some() {
-                &["status", "--porcelain", "--ignore-submodules=dirty"]
+            let git_data = if stage == "implement" && data(&mut result).contains_key("git") {
+                None
+            } else if stage == "test" {
+                Some(json!(
+                    checkout
+                        .upload_bundle(&self.patient(ctx))
+                        .map_err(|e| self.failure(&e))?
+                ))
             } else {
-                &["status", "--porcelain"]
+                Some(json!({"base_commit": base, "head": head(&cwd).map_err(|e| self.failure(&e))?}))
             };
-            let dirty = git
-                .git(&cwd, status)
-                .map(|o| !o.text().trim().is_empty())
-                .map_err(|e| self.failure(&e))?;
-            let moved = match &brainstorm_head {
-                Some(before) => head(&cwd).map_err(|e| self.failure(&e))? != *before,
-                None => false,
-            };
-            if dirty || moved {
-                return Ok(JobResult::failure(
-                    "Read-only agent job modified its checkout; result was rejected.",
-                    "readonly_modified",
-                ));
+            if let Some(g) = git_data {
+                data(&mut result).insert("git".into(), g);
             }
-        }
-        if result.ok && stage == "implement" {
-            // Persist source before anything optional can fail.
-            let uploaded = checkout
-                .upload_bundle(&self.patient(ctx))
-                .map_err(|e| self.failure(&e))?;
-            data(&mut result).insert("git".into(), json!(uploaded));
+            if let Some(rt) = &runtime {
+                data(&mut result).insert("runtime".into(), rt.public());
+            }
             if session_screenshots.is_some()
                 && let Some(resulting_head) = recorded_head(&result).map(str::to_string)
             {
                 self.store_session_screenshots(job, &mut result, &mut session_screenshots, &resulting_head);
             }
-            if let Some(start) = ci_starting_tree {
-                let fin = head(&cwd)
-                    .and_then(|_| git.git(&cwd, &["rev-parse", "HEAD^{tree}"]))
-                    .map(|o| o.text().trim().to_string())
-                    .map_err(|e| self.failure(&e))?;
-                let changed = start != fin;
-                data(&mut result).insert(
-                    "ci_source_progress".into(),
-                    json!({"starting_tree": start, "final_tree": fin, "changed": changed}),
-                );
-                if !changed {
-                    result.ok = false;
-                    result.extra.insert("error".into(), json!("ci_no_source_progress"));
-                    result.summary = "The CI repair made no source-tree change; automatic recovery stopped without \
-                                      publishing another identical result."
-                        .into();
-                    data(&mut result).insert(
-                        "failure".into(),
-                        json!({"category": "authority", "reason": "ci_no_source_progress"}),
-                    );
-                    return Ok(result);
+            if stage != "brainstorm" && truthy(local.get("evidence_globs")) {
+                let dir = evidence::evidence_dir(&self.state, &job.spec).map_err(|e| e.to_result(None, &refs))?;
+                let mut upload = |name: &str, raw: &[u8]| -> Result<Value, StageError> {
+                    let body = evidence::artifact_body(&job.spec, name, raw);
+                    (self.upload_evidence)(&body).map_err(|_| StageError::config("Controller transport is unavailable"))
+                };
+                let (uploaded, skipped) = evidence::gather_evidence(&job.spec, local, &dir, &mut upload)
+                    .map_err(|e| e.to_result(runtime.as_ref(), &refs))?;
+                // A capture's stored screenshots come first and stay: its receipts name them.
+                let mut artifacts = match result.extra.remove("artifacts") {
+                    Some(Value::Array(kept)) => kept,
+                    _ => Vec::new(),
+                };
+                artifacts.extend(uploaded);
+                result.extra.insert("artifacts".into(), json!(artifacts));
+                if skipped > 0 {
+                    data(&mut result).insert("skipped_evidence_artifacts".into(), json!(skipped));
                 }
             }
-            // `ChangeRequired`: an implementation whose source tree is still its base's is not a completed change, so
-            // it is never tested and reviewed as one. An integration of a prior change is the integration's to judge.
-            if spec.get(CHANGE_REQUIRED_KEY) == Some(&json!(true)) && integration.is_none() {
-                let unchanged = tree_unchanged(git, &cwd, &base).map_err(|e| self.failure(&e))?;
-                if unchanged {
-                    no_source_change(&mut result, &base);
-                    return Ok(result);
-                }
-            }
-            if let Some(early) = self.evidence_commands(
-                job,
-                ctx,
-                local,
-                &cwd,
-                &mut result,
-                runtime.as_ref(),
-                dependency_python.as_deref(),
-                &commands,
-                &cancelled_fn,
-            )? {
-                return Ok(early);
+            Ok(result)
+        })();
+        if session_screenshots.is_some() {
+            let (Ok(result) | Err(result)) = &mut outcome;
+            if let Some(resulting_head) = recorded_head(result).map(str::to_string).or_else(|| head(&cwd).ok()) {
+                self.store_session_screenshots(job, result, &mut session_screenshots, &resulting_head);
             }
         }
-        if let Some((_, inputs)) = test_inputs {
-            let omitted = spec.get("attachments_omitted").and_then(Value::as_u64).unwrap_or(0);
-            data(&mut result).insert(
-                "owner_reference_context".into(),
-                json!(evidence::card_inputs_section(&inputs, omitted)),
-            );
-            data(&mut result).insert("owner_reference_files".into(), json!(inputs));
-        }
-        let git_data = if stage == "implement" && data(&mut result).contains_key("git") {
-            None
-        } else if stage == "test" {
-            Some(json!(
-                checkout
-                    .upload_bundle(&self.patient(ctx))
-                    .map_err(|e| self.failure(&e))?
-            ))
-        } else {
-            Some(json!({"base_commit": base, "head": head(&cwd).map_err(|e| self.failure(&e))?}))
-        };
-        if let Some(g) = git_data {
-            data(&mut result).insert("git".into(), g);
-        }
-        if let Some(rt) = &runtime {
-            data(&mut result).insert("runtime".into(), rt.public());
-        }
-        if session_screenshots.is_some()
-            && let Some(resulting_head) = recorded_head(&result).map(str::to_string)
-        {
-            self.store_session_screenshots(job, &mut result, &mut session_screenshots, &resulting_head);
-        }
-        if stage != "brainstorm" && truthy(local.get("evidence_globs")) {
-            let dir = evidence::evidence_dir(&self.state, &job.spec).map_err(|e| e.to_result(None, &refs))?;
-            let mut upload = |name: &str, raw: &[u8]| -> Result<Value, StageError> {
-                let body = evidence::artifact_body(&job.spec, name, raw);
-                (self.upload_evidence)(&body).map_err(|_| StageError::config("Controller transport is unavailable"))
-            };
-            let (uploaded, skipped) = evidence::gather_evidence(&job.spec, local, &dir, &mut upload)
-                .map_err(|e| e.to_result(runtime.as_ref(), &refs))?;
-            // A capture's stored screenshots come first and stay: its receipts name them.
-            let mut artifacts = match result.extra.remove("artifacts") {
-                Some(Value::Array(kept)) => kept,
-                _ => Vec::new(),
-            };
-            artifacts.extend(uploaded);
-            result.extra.insert("artifacts".into(), json!(artifacts));
-            if skipped > 0 {
-                data(&mut result).insert("skipped_evidence_artifacts".into(), json!(skipped));
-            }
-        }
-        Ok(result)
+        outcome
     }
 
     /// Optional session evidence never changes a stage's outcome, including a stop or cancel.
@@ -9627,6 +9644,59 @@ pub(crate) mod tests {
             assert_eq!(result["artifacts"].as_array().unwrap().len(), expected as usize);
             assert!(rig.events("transcript").iter().all(|e| e["id"] != "late-after-stop"));
             assert!(!result["summary"].as_str().unwrap_or_default().contains("late success"));
+        }
+    }
+
+    // Optional evidence never changes a stage's outcome: a cancelled session whose resulting head the worker cannot
+    // read stays cancelled; its images, which no head could be named for, are not stored.
+    #[test]
+    fn a_cancel_stays_a_cancel_when_the_resulting_head_cannot_be_read() {
+        let (rig, guard, _) = session_evidence_rig(true, true);
+        rig.drivers.script.lock().unwrap().act = Some(Arc::new(|cwd: &Path| {
+            let marker = std::fs::read_to_string(cwd.join(".git")).unwrap();
+            let git_dir = PathBuf::from(marker.trim().strip_prefix("gitdir: ").unwrap());
+            let git_dir = if git_dir.is_absolute() {
+                git_dir
+            } else {
+                cwd.join(git_dir)
+            };
+            std::fs::write(git_dir.join("HEAD"), "not a reference\n").unwrap();
+        }));
+        let host = Arc::downgrade(&rig.host);
+        let stop = once_in_use(&guard, move || {
+            if let Some(host) = host.upgrade() {
+                for (_, cancel) in host.current_ctx.lock().unwrap().values() {
+                    cancel.cancel(crate::lease::CancelCause::Controller);
+                }
+            }
+        });
+        let result = rig.run(rig.job("implement", json!({"computer_use":true,"limits":{"timeout_s":120}})));
+        stop.join().unwrap();
+        assert_eq!(result["error"], "cancelled", "{result}");
+        assert!(
+            result.pointer("/data/session_screenshots/receipts/0").is_none(),
+            "{result}"
+        );
+    }
+
+    // A session that ended and was then rejected (here a read-only stage that changed its checkout) still keeps the
+    // images it collected, as advisory evidence: neither they nor a failed upload change the rejection.
+    #[test]
+    fn a_rejected_session_still_uploads_its_images_without_changing_the_outcome() {
+        for upload_fails in [false, true] {
+            let (mut rig, _, _) = session_evidence_rig(false, true);
+            rig.drivers.script.lock().unwrap().text = "{\"approved\": true, \"summary\": \"ok\"}".into();
+            if upload_fails {
+                Arc::get_mut(&mut rig.host).unwrap().upload_evidence = Arc::new(|_| Err("offline".into()));
+            }
+            let result = rig.run(rig.job("review", json!({"computer_use": true})));
+            assert_eq!(result["ok"], false, "{result}");
+            assert_eq!(result["error"], "readonly_modified", "{result}");
+            let summary = &result["data"]["session_screenshots"];
+            assert_eq!(summary["seen"], 1, "{result}");
+            assert_eq!(summary["kept"], if upload_fails { 0 } else { 1 }, "{result}");
+            let artifacts = result.get("artifacts").and_then(Value::as_array).map_or(0, Vec::len);
+            assert_eq!(artifacts, if upload_fails { 0 } else { 1 }, "{result}");
         }
     }
 
