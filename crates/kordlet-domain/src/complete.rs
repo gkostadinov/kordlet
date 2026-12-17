@@ -607,6 +607,18 @@ pub(crate) fn complete_with(
     job.insert("result".into(), Value::Object(result.clone()));
     job.insert("result_hash".into(), Value::from(hash.as_str()));
     job.insert("completed_at".into(), Value::from(v1_now(now)));
+    // RESTART-STEP-01: a step that keeps its result although the owner asked its attempt to restart (it finished, or
+    // failed on its own, before its worker stopped it) drops the request, and its run no longer says it restarts.
+    if text(&result, "error") != kordlet_types::link::RESTART_ERROR
+        && let Some(request) = job.remove(crate::failure_routing::RESTART_REQUESTED)
+        && let Some(current) = work.run(run.id())
+    {
+        let mut run_doc = dict(&current);
+        if let Some(summary) = crate::failure_routing::summary_after_kept_result(&run_doc, step.stage(), &request) {
+            run_doc.insert("summary".into(), summary);
+            work.put::<Run>(run.id(), &run_doc);
+        }
+    }
     let data = data_of(&result);
     if !ok
         && step.stage() == "implement"

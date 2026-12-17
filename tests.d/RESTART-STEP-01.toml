@@ -8,4 +8,4 @@ package = "RESTART-STEP-01"
 kordlet-compat-v1 = 1
 kordlet-controller = 1
 kordlet-domain = 5
-kordlet-worker = 8
+kordlet-worker = 10

@@ -750,6 +750,19 @@ pub fn restart_pending(job: &Value) -> bool {
     job.get("status").and_then(Value::as_str) == Some("running") && restart_requested(job)
 }
 
+/// RESTART-STEP-01: the summary a run gets back when its step keeps its result although the owner asked its attempt
+/// to restart (it finished, or failed on its own, before its worker stopped it; `complete` then drops the request):
+/// the one it had before the request, while the run still says the step restarts. Otherwise none.
+pub fn summary_after_kept_result(run: &Map<String, Value>, stage: &str, request: &Value) -> Option<Value> {
+    (g(run, "summary").as_str() == Some(restart_message(stage).as_str())).then(|| {
+        request
+            .get("summary")
+            .filter(|s| s.is_string())
+            .cloned()
+            .unwrap_or_else(|| json!(""))
+    })
+}
+
 /// RESTART-STEP-01: what the card says while a restarted step waits to run again.
 pub fn restart_message(stage: &str) -> String {
     let name = match stage {
@@ -2941,7 +2954,17 @@ mod tests {
             json!({"ok": true, "summary": "Implemented",
             "data": {"git": {"base_commit": A40, "head": A40}}}),
         );
-        assert_eq!(world.view.step(&code).unwrap().status(), Some(StepStatus::Succeeded));
+        let done = world.view.step(&code).unwrap();
+        assert_eq!(done.status(), Some(StepStatus::Succeeded));
+        assert!(
+            done.to_v1().get(RESTART_REQUESTED).is_none(),
+            "the request is dropped with the result kept"
+        );
+        assert_ne!(
+            world.run(&run_id).to_v1()["summary"],
+            json!(restart_message("implement")),
+            "the run no longer says the step restarts"
+        );
         assert!(
             world.steps(&run_id).iter().any(|s| s.stage() == "test"),
             "the run went on to its test"

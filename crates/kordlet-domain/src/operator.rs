@@ -1291,6 +1291,8 @@ pub fn restart_step(ctx: &mut Ctx<'_>, run_id: &str, body: &Map<String, Value>) 
     if let Some(from) = crate::failure_routing::checkpoint_of(&job) {
         request["from"] = from;
     }
+    // What the run said before: it says it again if the step keeps its result instead (`summary_after_kept_result`).
+    request["summary"] = row.get("summary").clone();
     job.set(RESTART_REQUESTED, request);
     let mut out = Vec::new();
     job.put(&mut out);
