@@ -355,6 +355,11 @@ fn validate(
     let error = text(&result, "error").to_string();
     work.with(|c| seams.check_evidence(c.view, c.config, step, &result, c.now))?;
     work.with(|c| seams.validate_git(c.view, c.config, step, &result))?;
+    // NEW-TARGET-BRANCH-01: a merge that created its target branch proves it exactly, whatever else happened.
+    if step.stage() == "merge" {
+        work.with(|c| crate::projects::check_branch_created(c.view, c.config, step, &result, c.now))
+            .map_err(Invalid::Evidence)?;
+    }
     if error == "publication_pending" || data.contains_key("publication_pending") {
         work.with(|c| seams.publication_validate(c.view, c.config, run, step, &result, c.now))
             .map_err(Invalid::of)?;
@@ -637,6 +642,10 @@ pub(crate) fn complete_with(
         settle_steering(&mut job);
     }
     work.put::<Step>(step.id(), &job);
+    // NEW-TARGET-BRANCH-01: the created target branch is recorded on its project, so runs into it start from it.
+    if step.stage() == "merge" {
+        work.part(|c| crate::projects::record_branch_created(c, &step, &result));
+    }
     let kind = if chain.publication_pending {
         "job.publication_pending".to_string()
     } else {
@@ -1392,6 +1401,170 @@ mod tests {
         assert_eq!(
             w.view.step("job-1").unwrap().observed_publication.get().cloned(),
             Some(json!({"merged": true, "head": "abc"}))
+        );
+    }
+
+    /// NEW-TARGET-BRANCH-01: `demo` is a managed project with a release branch the owner named before it existed,
+    /// and `job-1` the merge step into it that may create it from `main`.
+    fn creating_merge() -> World {
+        let mut w = world();
+        w.view.put_setting(
+            crate::config::MANAGED_PROJECTS,
+            json!({"demo": {"max_attempts": 2, "github_repo": "owner/repo", "default_branch": "main",
+                "source_sync": {"remote": "origin", "branches": ["main", "releases/v1.8.0"], "default_branch": "main"},
+                "merge_branches": ["main", "releases/v1.8.0"],
+                "new_branches": {"releases/v1.8.0": {"from": "main", "created": null}}}}),
+        );
+        let mut doc = w.view.step("job-1").unwrap().to_v1();
+        doc["stage"] = json!("merge");
+        doc["target_branch"] = json!("releases/v1.8.0");
+        doc[kordlet_types::link::CREATE_TARGET_FROM_KEY] = json!("main");
+        w.put_step(doc);
+        w
+    }
+
+    fn created_receipt(w: &World, commit: &str) -> Value {
+        json!({"target_branch": "releases/v1.8.0", "from_branch": "main", "commit": commit,
+               "observed_at": w.now.0 as f64 / 1e6 - 5.0, "verified_via": "github_api"})
+    }
+
+    fn release_policy(w: &World) -> Map<String, Value> {
+        crate::config::effective_project(&w.view, &w.config, "demo")
+            .unwrap()
+            .to_v1()
+            .as_object()
+            .cloned()
+            .unwrap()
+    }
+
+    // NEW-TARGET-BRANCH-01: a merge that created its missing target proves it exactly; the controller records the
+    // creation on the project, and runs into the branch then start from the branch itself.
+    #[test]
+    fn a_verified_branch_creation_is_recorded_and_ends_the_source_redirect() {
+        let mut w = creating_merge();
+        assert_eq!(
+            crate::projects::new_branch_source(&release_policy(&w), "releases/v1.8.0").as_deref(),
+            Some("main")
+        );
+        let commit = "c".repeat(40);
+        let receipt = created_receipt(&w, &commit);
+        let decision = finish(
+            &mut w,
+            &done(json!({"ok": true, "summary": "merged", "data": {"branch_created": receipt}})),
+            &Fake::default(),
+        )
+        .unwrap();
+        assert!(kinds(&decision).contains(&"project.branch_created".to_string()));
+        assert_eq!(status_of(&w.view.step("job-1").unwrap()), "succeeded");
+        let policy = release_policy(&w);
+        let created = &policy["new_branches"]["releases/v1.8.0"]["created"];
+        assert_eq!(created["commit"], json!(commit));
+        assert!(created["observed_at"].is_string());
+        assert_eq!(crate::projects::new_branch_source(&policy, "releases/v1.8.0"), None);
+    }
+
+    // NEW-TARGET-BRANCH-01: a creation receipt that differs in any way from the step is invalid publication evidence:
+    // the step fails and nothing is recorded.
+    #[test]
+    fn an_inexact_branch_creation_receipt_is_invalid_evidence() {
+        let commit = "c".repeat(40);
+        type Change = Box<dyn Fn(&World, &mut Value, &mut Value)>;
+        let cases: Vec<(&str, Change)> = vec![
+            (
+                "another branch",
+                Box::new(|_, r, _| r["target_branch"] = json!("releases/v1.9.0")),
+            ),
+            (
+                "another source",
+                Box::new(|_, r, _| r["from_branch"] = json!("release")),
+            ),
+            ("a short commit", Box::new(|_, r, _| r["commit"] = json!("abc"))),
+            (
+                "an uppercase commit",
+                Box::new(|_, r, _| r["commit"] = json!("C".repeat(40))),
+            ),
+            ("another proof", Box::new(|_, r, _| r["verified_via"] = json!("worker"))),
+            ("an extra field", Box::new(|_, r, _| r["note"] = json!("x"))),
+            (
+                "a missing field",
+                Box::new(|_, r, _| {
+                    r.as_object_mut().unwrap().remove("observed_at");
+                }),
+            ),
+            (
+                "a stale observation",
+                Box::new(|w, r, _| r["observed_at"] = json!(w.now.0 as f64 / 1e6 - 3600.0)),
+            ),
+            (
+                "a moved head",
+                Box::new(|_, _, d| {
+                    d["destination"] = json!({"target_branch": "releases/v1.8.0",
+                "target_head": "d".repeat(40), "observed_at": 1.0, "verified_via": "github_api"})
+                }),
+            ),
+        ];
+        for (case, change) in cases {
+            let mut w = creating_merge();
+            let mut receipt = created_receipt(&w, &commit);
+            let mut data = json!({});
+            change(&w, &mut receipt, &mut data);
+            data["branch_created"] = receipt;
+            finish(
+                &mut w,
+                &done(json!({"ok": true, "summary": "merged", "data": data})),
+                &Fake::default(),
+            )
+            .unwrap();
+            let step = w.view.step("job-1").unwrap();
+            assert_eq!(status_of(&step), "failed", "{case}");
+            let summary = step.result.get().unwrap()["summary"].as_str().unwrap().to_string();
+            assert!(
+                summary.starts_with("Invalid worker evidence: The created branch"),
+                "{case}: {summary}"
+            );
+            assert!(
+                release_policy(&w)["new_branches"]["releases/v1.8.0"]["created"].is_null(),
+                "{case}"
+            );
+        }
+        // A step that was not asked to create its target proves no creation.
+        let mut w = creating_merge();
+        let mut doc = w.view.step("job-1").unwrap().to_v1();
+        doc.as_object_mut()
+            .unwrap()
+            .remove(kordlet_types::link::CREATE_TARGET_FROM_KEY);
+        w.put_step(doc);
+        let receipt = created_receipt(&w, &commit);
+        finish(
+            &mut w,
+            &done(json!({"ok": true, "summary": "merged", "data": {"branch_created": receipt}})),
+            &Fake::default(),
+        )
+        .unwrap();
+        assert_eq!(status_of(&w.view.step("job-1").unwrap()), "failed");
+    }
+
+    // NEW-TARGET-BRANCH-01: the default branch moved past the tested base, so the branch was created at its newer
+    // head and nothing was published: the creation is recorded and the moved destination goes to the update task.
+    #[test]
+    fn a_branch_created_at_a_moved_default_branch_is_recorded_and_updated() {
+        let mut w = creating_merge();
+        let commit = "d".repeat(40);
+        let receipt = created_receipt(&w, &commit);
+        let destination = json!({"target_branch": "releases/v1.8.0", "target_head": commit, "observed_at": 1.0,
+            "verified_via": "github_api"});
+        let fake = Fake::default();
+        finish(
+            &mut w,
+            &done(json!({"ok": false, "summary": "moved", "error": "destination_changed",
+                "data": {"destination": destination, "branch_created": receipt}})),
+            &fake,
+        )
+        .unwrap();
+        assert!(fake.called("ci_destination_moved") && !fake.called("on_failure"));
+        assert_eq!(
+            release_policy(&w)["new_branches"]["releases/v1.8.0"]["created"]["commit"],
+            json!(commit)
         );
     }
 

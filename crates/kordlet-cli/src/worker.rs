@@ -2065,6 +2065,9 @@ mod live {
         entries: Mutex<BTreeMap<String, Value>>,
         last_sync: Mutex<Option<Instant>>,
         running: AtomicBool,
+        /// NEW-TARGET-BRANCH-01: the `<repository> <branch>` pairs of the private publication scope already logged as
+        /// waiting for the controller to enroll them, so each is logged once.
+        unenrolled: Mutex<std::collections::BTreeSet<String>>,
     }
 
     impl Managed {
@@ -2082,6 +2085,7 @@ mod live {
                 entries: Mutex::new(BTreeMap::new()),
                 last_sync: Mutex::new(None),
                 running: AtomicBool::new(false),
+                unenrolled: Mutex::new(std::collections::BTreeSet::new()),
             };
             if enabled
                 && std::fs::symlink_metadata(&managed.cache).is_ok_and(|m| m.is_file())
@@ -2203,11 +2207,14 @@ mod live {
                     let policy = private.get("policy").and_then(Value::as_str).unwrap_or_default();
                     if branches.is_empty()
                         || private.get("branches").and_then(Value::as_array).map(Vec::len) != Some(branches.len())
-                        || !branches.iter().all(|b| settings.branches.contains(b))
                         || !matches!(policy, "pull_request" | "protected_pr")
                     {
                         return Err(invalid("Invalid private publication enrollment"));
                     }
+                    // NEW-TARGET-BRANCH-01: a branch the private scope lists ahead of the controller (a new merge
+                    // branch the owner has yet to name on the project) is ignored until the controller enrolls it;
+                    // it never takes the project's other branches with it.
+                    let branches = self.enrolled_scope(&settings.github_repo, branches, &settings.branches);
                     let mut named = Vec::new();
                     for branch in &branches {
                         let name = sync::branch_name(branch).map_err(|e| e.full_code())?.to_string();
@@ -2244,6 +2251,23 @@ mod live {
             }
             let _ = id;
             Ok(local)
+        }
+
+        /// NEW-TARGET-BRANCH-01: the private scope's branches the controller enrolls as source branches. Each other
+        /// one is logged once, as waiting for the controller, and left out.
+        fn enrolled_scope(&self, repo: &str, scope: Vec<String>, enrolled: &[String]) -> Vec<String> {
+            let (kept, waiting): (Vec<String>, Vec<String>) = scope.into_iter().partition(|b| enrolled.contains(b));
+            let mut logged = self.unenrolled.lock().unwrap_or_else(|p| p.into_inner());
+            for branch in waiting {
+                if logged.len() < 1024 && logged.insert(format!("{} {branch}", repo.to_lowercase())) {
+                    tracing::info!(
+                        repo = %repo,
+                        branch = %branch,
+                        "a private publication branch the controller does not enroll yet is ignored"
+                    );
+                }
+            }
+            kept
         }
 
         /// The projects the worker runs: its configured ones and the provisioned managed ones.
@@ -2938,6 +2962,71 @@ mod live {
             self.host.set_projects(self.managed.publish(&self.statics));
             self.managed.save();
             self.register();
+        }
+    }
+
+    // NEW-TARGET-BRANCH-01: a private publication scope may list a merge branch before the controller enrolls it.
+    #[cfg(test)]
+    mod managed_scope_tests {
+        use super::*;
+        use serde_json::json;
+
+        fn with_scope(scope: &[&str]) -> (tempfile::TempDir, Managed) {
+            let dir = tempfile::tempdir().unwrap();
+            let state = dir.path().join("state");
+            let text = format!(
+                "id = \"worker-1\"\nmachine = \"host-a\"\ncontroller = \"https://ctl.example.com/\"\n\
+                 token_file = \"/tmp/token\"\nstate_dir = \"{}\"\n\
+                 [managed_projects]\nenabled = true\n\
+                 [managed_projects.publication.\"owner/repo\"]\nbranches = {}\npolicy = \"pull_request\"\n\
+                 command = [\"kordlet\", \"merge\", \"--defer-pending\"]\n",
+                state.display(),
+                json!(scope)
+            );
+            let cfg = WorkerConfig::from_toml(&text).unwrap();
+            let managed = Managed::new(&cfg, &state, &dir.path().join("worktrees"));
+            (dir, managed)
+        }
+
+        fn entry(enrolled: &[&str], merge: &[&str]) -> Value {
+            json!({
+                "id": "demo", "github_repo": "owner/repo", "default_branch": "main",
+                "source_sync": {"remote": "origin", "branches": enrolled, "default_branch": "main"},
+                "completion_action": "merge", "merge_policy": "pull_request",
+                "merge_commands": [["@adapter:github-merge"]], "merge_branches": merge,
+                "test_commands": [["cargo", "test"]],
+            })
+        }
+
+        #[test]
+        fn a_scope_branch_the_controller_has_not_enrolled_is_ignored_not_fatal() {
+            let (_dir, managed) = with_scope(&["main", "releases/v1.8.0"]);
+            // Before the owner names the branch on the project, the project still publishes into `main`.
+            let local = managed.local(&entry(&["main"], &["main"])).unwrap();
+            assert_eq!(local["merge_branches"], json!(["main"]));
+            assert_eq!(local["merge_enabled"], json!(true));
+            // Logged once, however often the manifest is read.
+            managed.local(&entry(&["main"], &["main"])).unwrap();
+            assert_eq!(managed.unenrolled.lock().unwrap().len(), 1);
+            // Once the controller enrolls it, it is a merge branch like any other.
+            let local = managed
+                .local(&entry(&["main", "releases/v1.8.0"], &["main", "releases/v1.8.0"]))
+                .unwrap();
+            assert_eq!(local["merge_branches"], json!(["main", "releases/v1.8.0"]));
+        }
+
+        #[test]
+        fn a_merge_branch_outside_the_private_scope_is_still_never_published() {
+            let (_dir, managed) = with_scope(&["main"]);
+            let local = managed
+                .local(&entry(&["main", "releases/v1.8.0"], &["main", "releases/v1.8.0"]))
+                .unwrap();
+            assert_eq!(local["merge_branches"], json!(["main"]));
+            // A scope none of whose branches is enrolled publishes nothing, and the project still verifies.
+            let (_dir, managed) = with_scope(&["releases/v1.8.0"]);
+            let local = managed.local(&entry(&["main"], &["main"])).unwrap();
+            assert_eq!(local["merge_branches"], json!([]));
+            assert_eq!(local["merge_enabled"], json!(false));
         }
     }
 }

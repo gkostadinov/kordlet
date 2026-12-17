@@ -30,7 +30,8 @@ pub const PROJECT_HISTORY_BINDINGS: &str = "project_history_bindings";
 /// (`swarmhub/projects.py:339-371`): the file's policies, then each managed definition (with v1's defaults
 /// `auto_install_dependencies: true` and `evidence_globs: ["*.png", "*.json"]`), then each catalog project, each
 /// replacing a policy of the same id whole, and finally `history_directories` from the bindings of every project
-/// present and `idea_branches` of every project with a live idea (`crate::ideas::overlay`, not v1's). The id conflicts
+/// present, `idea_branches` of every project with a live idea (`crate::ideas::overlay`, not v1's) and which of the
+/// owner-named new merge branches GitHub lists (`crate::projects::overlay_new_branches`, not v1's). The id conflicts
 /// v1 refuses at start are refused by `projects::initialize`, not here.
 pub fn effective_projects(view: &dyn View, config: &Config) -> BTreeMap<String, Value> {
     let mut projects = config.projects.clone();
@@ -57,6 +58,8 @@ pub fn effective_projects(view: &dyn View, config: &Config) -> BTreeMap<String, 
     }
     // IDEAS-01: the live idea branches of each project, so every check that takes the policy accepts them.
     crate::ideas::overlay(view, &mut projects);
+    // NEW-TARGET-BRANCH-01: the owner-named new merge branches GitHub's branch list shows exist.
+    crate::projects::overlay_new_branches(view, &mut projects);
     projects
 }
 

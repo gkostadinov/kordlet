@@ -288,6 +288,48 @@ Existing non-board run submission remains compatible with the controller's
 original automatic workflow. Kanban cards use trusted internal lane context;
 an untrusted API body cannot install commands or bypass the stage gates.
 
+### A merge branch that does not exist yet
+
+The owner can retarget a managed GitHub project's cards to a branch GitHub does not have yet, for example a release
+branch `releases/v1.8.0` beside the default `main`, and let the first merge into it create it (NEW-TARGET-BRANCH-01).
+The owner names the branch once on the project, `POST /api/v1/projects/<id>` with
+`{"publication": {"new_branches": ["releases/v1.8.0"]}}` (the hub's project Edit page has a field for it under
+**Where tasks merge**; one per line or separated by commas):
+
+- Each name must be a valid branch name, not the repository's default branch, not an idea or task branch (under the
+  project's idea prefix, `codex/kordlet/` or `kordlet/`) and not a branch the project already enrolls. A project that
+  only verifies names none. `new_branches` is separate from `branches`, which keeps refusing a branch the project does
+  not enroll; the two may be sent together to choose a named branch as a destination.
+- The branch becomes a source branch (`source_sync.branches`) and a merge branch (`merge_branches`), but only when a
+  fresh publisher's private scope lists it, as for every merge branch: the worker's `worker.toml` must also list it
+  under `[managed_projects.publication."owner/repo"] branches`. A worker whose private scope lists a branch the
+  controller does not enroll yet ignores that branch (it logs it once) and keeps publishing the others, so the scope
+  can be extended first.
+- Naming one keeps the project's mode, publisher and protection, and is accepted while the project has work. Naming
+  it again keeps its record. The project records it as `new_branches: {"<name>": {"from": "<default branch>",
+  "created": null}}`, and the project list shows `new_branches: [{name, from, created, exists}]`.
+
+While the branch does not exist (no creation recorded, and the project's GitHub branch list does not show it), a run
+whose target it is takes its source from the default branch, and Done does not wait for GitHub to list the branch.
+The run's merge step carries `create_target_from: "<default branch>"`. The worker accepts it only for a plain merge
+(never an idea, pull-request-only or resumed pending publication) into a merge branch of its own enrollment, from the
+default branch both enrollments and GitHub name. Before it publishes, its GitHub adapter reads the destination: when
+it is missing, it creates it at the default branch's head (`POST /repos/<owner>/<repo>/git/refs`, create-only; a
+branch that exists is never moved, and an answer that GitHub refused because another publication created it first is
+settled by reading the branch again), reads it back, and reports `data.branch_created`
+`{target_branch, from_branch, commit, observed_at, verified_via: "github_api"}`. Then it publishes as usual, through a
+pull request or, where `direct_push` is enrolled, by fast-forwarding the new branch to the tested head. When the
+default branch moved past the tested base, the branch is created at its newer head and nothing is published: the
+moved destination starts the linked update task, as for any destination that moved. A dry run only says it would
+create the branch.
+
+The controller checks the receipt exactly (the step's target and `create_target_from`, a full commit, the GitHub API,
+read during the step's attempt, and for a moved destination its `target_head`); anything else fails the step as
+invalid worker evidence. A valid one is recorded on the project (`created: {commit, observed_at}`, journaled as
+`project.branch_created`), and from then on runs into the branch start from it. A project with the `protected_pr`
+policy publishes into the new branch only when the repository's own rules protect it as they protect its other merge
+branches.
+
 Primary branch API: [GitHub branch endpoints](https://docs.github.com/en/rest/branches/branches).
 
 ## Explicit recovery

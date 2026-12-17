@@ -2219,6 +2219,12 @@ fn check_source_branch(settings: &Value, target: Option<&str>) -> Result<(), Rej
     let Some(branch) = target.map(str::to_string).or(default) else {
         return configuration("Select an enrolled source branch or configure its trusted default");
     };
+    // NEW-TARGET-BRANCH-01: a merge branch the owner named, before it exists, is started from the branch it will be
+    // created from.
+    let branch = settings
+        .as_object()
+        .and_then(|p| crate::projects::new_branch_source(p, &branch))
+        .unwrap_or(branch);
     // IDEAS-01: the branch of a live idea of the project is a source too.
     if !allowed.contains(&branch) && !crate::ideas::is_idea_branch_value(settings, &json!(branch)) {
         return configuration("Selected source branch is outside the enrolled branch allowlist");

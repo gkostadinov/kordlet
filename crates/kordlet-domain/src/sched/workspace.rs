@@ -492,6 +492,14 @@ pub fn select_source(project: &Value, run: &Value) -> Result<Value, String> {
     {
         branch = source;
     }
+    // NEW-TARGET-BRANCH-01: a run into a merge branch the owner named, before it exists, starts from the branch it
+    // will be created from.
+    if let Some(source) = project
+        .as_object()
+        .and_then(|p| crate::projects::new_branch_source(p, &branch))
+    {
+        branch = source;
+    }
     if !field(&settings, "branches")
         .as_array()
         .is_some_and(|b| b.iter().any(|x| x.as_str() == Some(&branch)))

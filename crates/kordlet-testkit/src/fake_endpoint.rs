@@ -1,9 +1,9 @@
 //! The fake forge: a loopback endpoint that answers the GitHub REST calls Kordlet's publication code makes, and the
 //! `gh` command that reaches it.
 //!
-//! Publication reads and writes GitHub through the REST API (`repos/<owner>/<repo>/...`): branches and their
-//! protection, pull requests and their merge, the comparison of two revisions, check runs, commit statuses, Actions runs
-//! and jobs with their logs. The real service cannot be used in tests. v1 reaches it through the `gh` command
+//! Publication reads and writes GitHub through the REST API (`repos/<owner>/<repo>/...`): branches, their protection
+//! and their creation (`git/refs`, create-only), pull requests and their merge, the comparison of two revisions, check
+//! runs, commit statuses, Actions runs and jobs with their logs. The real service cannot be used in tests. v1 reaches it through the `gh` command
 //! (`gh api --hostname github.com ...`) by default; it also has a token path (`swarmhub/github_api.py`, a project with a
 //! token file) and a path without the command (`github_cli_fallback` off), and both of those open
 //! `https://api.github.com` themselves through `urllib`, which the forge does not intercept. The forge therefore covers
@@ -38,6 +38,7 @@
 //! | `default_branch` | The default branch name |
 //! | `bare` | Path of the bare repository that stands in for the remote. A branch whose head there differs from the one read last takes that head (and its commits join `commits`); a branch only the model has stays as written, and a merge the forge made itself stays until the next push to that branch |
 //! | `branches` | Branch name to `{sha, protected, protection}`; `protection` is the body of the protection route |
+//! | `new_branch` | The `{protected, protection}` a branch created through the API takes (default: unprotected), as a ruleset that covers new branches gives them |
 //! | `commits` | Revision to `{parents: [revision], tree}`; used by comparisons and merges |
 //! | `pulls` | Pull request rows exactly as the API returns them |
 //! | `pull_defaults` | Fields given to a pull request created through the API (default: mergeable and clean) |
@@ -48,7 +49,8 @@
 //! `script` (beside `repos`) is a list of `{match, responses}`: `match` is `"<METHOD> <path>"` (a trailing `*` matches
 //! a prefix). A pattern without `?` compares the path alone, so it matches a read with any query string; a pattern that
 //! contains `?` compares the path and the query string (`GET /repos/o/r/pulls?state=all*`). `responses` are
-//! `{status, body}` answers used in order, the last one repeating. A patch (see [`ForgeServer::patch`]) may replace
+//! `{status, body}` answers used in order, the last one repeating; an answer `{"pass": true}` is the model's own, as if
+//! unscripted, so a script can change only the first answers of a route. A patch (see [`ForgeServer::patch`]) may replace
 //! `script` or add `repos`; a replaced script starts over, with its first answers.
 //!
 //! # Status: not yet wired into the scenario runner
@@ -156,6 +158,28 @@ def create_pull(name, repo, body):
     row.update(repo.get("pull_defaults", {}))
     repo.setdefault("pulls", []).append(row)
     return 201, row
+
+
+def create_ref(name, repo, body):
+    """Creates a branch at a known commit, only when it does not exist (GitHub answers 422 otherwise); a repository with
+    a bare repository gets the branch there too, create-only."""
+    ref, sha = body.get("ref") or "", body.get("sha") or ""
+    branch = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ""
+    if not branch:
+        return 422, {"message": "Reference name is invalid", "status": "422"}
+    if branch in repo.get("branches", {}):
+        return 422, {"message": "Reference already exists", "status": "422"}
+    if not re.fullmatch(r"[0-9a-f]{40}", sha) or resolve(repo, sha) is None:
+        return 422, {"message": "Object does not exist", "status": "422"}
+    bare = repo.get("bare")
+    if bare:
+        git_out(bare, "update-ref", ref, sha, "0" * 40)
+        bare_seen[(name, branch)] = sha
+    created = {"protected": False}
+    created.update(json.loads(json.dumps(repo.get("new_branch", {}))))
+    created["sha"] = sha
+    repo.setdefault("branches", {})[branch] = created
+    return 201, {"ref": ref, "object": {"sha": sha, "type": "commit"}}
 
 
 def merge_pull(repo, row, body):
@@ -279,6 +303,8 @@ def route(method, path, query, body):
         return error(404, "Not Found")
     if method == "POST" and parts == ["pulls"]:
         return create_pull(name, repo, body)
+    if method == "POST" and parts == ["git", "refs"]:
+        return create_ref(name, repo, body)
     if method == "PATCH" and len(parts) == 2 and parts[0] == "pulls":
         row = find_pull(repo, int(parts[1])) if parts[1].isdigit() else None
         if row is None:
@@ -306,6 +332,8 @@ def scripted(method, target):
             answers = entry["responses"]
             answer = answers[min(used[index], len(answers) - 1)]
             used[index] += 1
+            if answer.get("pass"):  # answered by the model, as if unscripted
+                return None
             return answer.get("status", 200), answer.get("body", {})
     return None
 
@@ -1115,6 +1143,54 @@ mod tests {
             get(&f, "repos/owner/repo/pulls/1").code,
             1,
             "an unscripted route is still served by the model"
+        );
+        assert!(!f.requests().last().expect("logged").scripted);
+    }
+
+    // NEW-TARGET-BRANCH-01: a branch is created only where none exists, at a known commit, with the protection the
+    // model gives new branches; a pass answer leaves a route to the model after its scripted first answers.
+    #[test]
+    fn a_branch_is_created_only_once_and_a_pass_answer_falls_through_to_the_model() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let script = json!([{"match": "GET /repos/owner/repo/branches/releases%2Fv1.8.0", "responses": [
+            {"status": 503, "body": {"message": "outage"}}, {"pass": true}]}]);
+        let f = forge(dir.path(), |spec| {
+            spec["script"] = script;
+            spec["repos"]["owner/repo"]["new_branch"] = json!({"protected": true});
+        });
+        let create = |name: &str, sha: &str| {
+            f.api(
+                &[
+                    "--hostname",
+                    "github.com",
+                    "--method",
+                    "POST",
+                    "--input",
+                    "-",
+                    "repos/owner/repo/git/refs",
+                ],
+                Some(&json!({"ref": format!("refs/heads/{name}"), "sha": sha}).to_string()),
+            )
+        };
+        let created = create("releases/v1.8.0", HEAD);
+        assert_eq!(
+            (created.code, created.json()["object"]["sha"].clone()),
+            (0, json!(HEAD))
+        );
+        let again = create("releases/v1.8.0", SIDE);
+        assert_eq!(
+            (again.code, again.json()["status"].clone()),
+            (1, json!("422")),
+            "never moved"
+        );
+        let unknown = create("releases/v1.9.0", &"9".repeat(40));
+        assert_eq!(unknown.json()["status"], "422", "only at a known commit");
+        let path = "repos/owner/repo/branches/releases%2Fv1.8.0";
+        assert_eq!(get(&f, path).json()["status"], "503", "scripted first");
+        let read = get(&f, path).json();
+        assert_eq!(
+            (read["commit"]["sha"].clone(), read["protected"].clone()),
+            (json!(HEAD), json!(true))
         );
         assert!(!f.requests().last().expect("logged").scripted);
     }

@@ -233,6 +233,8 @@ v1_events! {
     ProjectArchived => "project.archived",
     ProjectRestored => "project.restored",
     ProjectCatalogImported => "project.catalog_imported",
+    // v2 only (NEW-TARGET-BRANCH-01): a merge created a branch the owner named for the project before it existed.
+    ProjectBranchCreated => "project.branch_created",
     AuthPasskeyRegistered => "auth.passkey_registered",
     AuthPasskeyRevoked => "auth.passkey_revoked",
 }

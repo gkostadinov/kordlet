@@ -52,6 +52,7 @@ Project (`publication` in `POST /api/v1/projects[/<id>]`):
 | `pr_auto_merge` | `false` | Kordlet merges the pull request once its required checks pass (never through GitHub's own auto-merge). |
 | `auto_fix` | `true` | Repair failing checks of an idea's pull request (the project's `ci_autofix`). |
 | `subagents` | `true` | Let every step use subagents (see below). |
+| `new_branches` | none | Merge branches that do not exist yet, created from the default branch by the first plain merge into each (NEW-TARGET-BRANCH-01, [kanban](../kanban.md#a-merge-branch-that-does-not-exist-yet)). The publisher's private scope must list each. Sent alone, it keeps the mode and is accepted while the project has work. An idea's finish pull request never creates its target: name the branch and let a card merge into it first. |
 
 The settings may be sent alone (`{"publication": {"pr_auto_merge": true}}`), which keeps the mode and branches and is
 accepted while the project has work. In `idea_branch` mode the project's `auto_merge` follows `pr_auto_merge`; a card

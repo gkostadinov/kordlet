@@ -162,6 +162,9 @@ pub(crate) fn select_source(project: &Doc, run: &Doc) -> Result<Option<Doc>, Rej
     };
     // IDEAS-01: a run into a live idea branch starts from it, or from the idea's target before it has a head.
     let chosen = chosen.map(|b| crate::ideas::source_branch(project, &b).unwrap_or(b));
+    // NEW-TARGET-BRANCH-01: a run into a merge branch the owner named, before it exists, starts from the branch it
+    // will be created from.
+    let chosen = chosen.map(|b| crate::projects::new_branch_source(project, &b).unwrap_or(b));
     let Some(branch) = chosen else {
         return reject("Select an enrolled source branch or configure its trusted default");
     };

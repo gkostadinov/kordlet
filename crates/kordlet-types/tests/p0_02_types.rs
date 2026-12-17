@@ -660,6 +660,11 @@ fn v1_samples() -> Vec<(&'static str, Option<&'static str>, Value)> {
         ("project.archived", None, json!({"project_id": "demo"})),
         ("project.restored", None, json!({"project_id": "demo"})),
         ("project.catalog_imported", None, json!({"project_ids": ["demo"]})),
+        (
+            "project.branch_created",
+            run,
+            json!({"project_id": "demo", "branch": "releases/v1.8.0", "commit": "a".repeat(40)}),
+        ),
         ("auth.passkey_registered", None, json!({"credential_id": "cred-1"})),
         ("auth.passkey_revoked", None, json!({"credential_id": "cred-1"})),
     ]

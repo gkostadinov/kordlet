@@ -44,11 +44,13 @@ use kordlet_targets::forge::github::{
     Forge, Gh, GitHubForge, GitHubReader, MergeBlocked, ReadError, branch_name, quote,
 };
 use kordlet_targets::forge::merge::{
-    Evidence, IDEA_HEAD_ENV, MOVED_RECEIPT, MergeSpec, OCCUPIED_RECEIPT, PR_AUTO_MERGE_ENV, PR_BODY_ENV, PR_TITLE_ENV,
-    PUBLISH_MODE_ENV, PULL_REQUEST_ONLY, Publication, PublishOptions, RESULT_RECEIPT, RUN_SOURCE_PREFIX,
-    SOURCE_BRANCH_ENV, idea_branch_ok, source_branch_ok,
+    CREATE_TARGET_FROM_ENV, CREATED_RECEIPT, Evidence, IDEA_HEAD_ENV, MOVED_RECEIPT, MergeSpec, OCCUPIED_RECEIPT,
+    PR_AUTO_MERGE_ENV, PR_BODY_ENV, PR_TITLE_ENV, PUBLISH_MODE_ENV, PULL_REQUEST_ONLY, Publication, PublishOptions,
+    RESULT_RECEIPT, RUN_SOURCE_PREFIX, SOURCE_BRANCH_ENV, idea_branch_ok, source_branch_ok,
 };
-use kordlet_types::link::{IDEA_MERGE_METHOD, PUBLISH_IDEA_BRANCH, PUBLISH_IDEA_PULL_REQUEST};
+use kordlet_types::link::{
+    BRANCH_CREATED_KEY, CREATE_TARGET_FROM_KEY, IDEA_MERGE_METHOD, PUBLISH_IDEA_BRANCH, PUBLISH_IDEA_PULL_REQUEST,
+};
 use serde_json::{Map, Value, json};
 
 use crate::run_loop::{Job, JobCtx, JobResult};
@@ -208,6 +210,8 @@ pub struct Plan {
     pub source: Option<String>,
     /// IDEAS-01: an idea publication.
     pub idea: Option<IdeaPlan>,
+    /// NEW-TARGET-BRANCH-01: the branch (the default branch) a missing destination is created from first.
+    pub create_from: Option<String>,
 }
 
 /// IDEAS-01: what an idea publication may do.
@@ -424,6 +428,37 @@ pub fn enforce(job: &Value, local: &Value) -> Result<Plan, Refusal> {
             ));
         }
     };
+    // NEW-TARGET-BRANCH-01: a merge that starts its publication may create its missing destination, a merge branch of
+    // the local enrollment, from the default branch both enrollments name. A poll of a pending publication resumes
+    // the pull request into the branch its first attempt created, so it creates nothing.
+    let create_from = match job.get(CREATE_TARGET_FROM_KEY) {
+        None | Some(Value::Null) => None,
+        Some(_) if truthy(job.get("publication_pending")) => None,
+        Some(Value::String(from)) => {
+            let sync_default = local.get("source_sync").and_then(|s| text(s, "default_branch"));
+            let local_default = text(local, "default_branch").or(sync_default);
+            let authorized = idea_mode.is_none()
+                && !pull_request_only
+                && protected
+                && merge_branch(target)
+                && from != target
+                && branch_name(from).is_some()
+                && local_default == Some(from.as_str())
+                && sync_default.is_none_or(|d| d == from)
+                && text(remote, "default_branch") == Some(from.as_str());
+            if !authorized {
+                return Err(Refusal::new(
+                    "Creating the destination branch is not authorized for this publication",
+                ));
+            }
+            Some(from.clone())
+        }
+        Some(_) => {
+            return Err(Refusal::new(
+                "Creating the destination branch is not authorized for this publication",
+            ));
+        }
+    };
     // Both enrollments must allow pushing straight to a non-default branch; a known PR keeps its PR flow.
     let default_branch = text(local, "default_branch");
     let idea = match idea_mode {
@@ -486,6 +521,7 @@ pub fn enforce(job: &Value, local: &Value) -> Result<Plan, Refusal> {
         pull_request_only,
         source,
         idea,
+        create_from,
     })
 }
 
@@ -533,6 +569,10 @@ fn helper_env(job: &Value, local: &Value, plan: &Plan, evidence: &Path) -> BTree
             put(IDEA_HEAD_ENV, idea.recorded.clone().unwrap_or_default());
         }
     }
+    if let Some(from) = &plan.create_from {
+        put(CREATE_TARGET_FROM_ENV, from.clone());
+        put("KORDLET_DEFAULT_BRANCH", from.clone());
+    }
     if plan.direct {
         put("KORDLET_MERGE_METHOD", "direct".to_string());
         put(
@@ -541,6 +581,35 @@ fn helper_env(job: &Value, local: &Value, plan: &Plan, evidence: &Path) -> BTree
         );
     }
     env
+}
+
+/// NEW-TARGET-BRANCH-01: adds the receipt of a destination the publication created (`data.branch_created`), when the
+/// adapter recorded one for exactly this destination and its source branch, so the controller records the branch as
+/// created and runs into it start from it. A receipt of anything else is dropped.
+fn report_created_branch(plan: &Plan, evidence_dir: &Path, out: &mut JobResult) {
+    let Some(from) = &plan.create_from else {
+        return;
+    };
+    let Some(receipt) = Evidence::new(evidence_dir).read(CREATED_RECEIPT, 4096) else {
+        return;
+    };
+    let commit = text(&receipt, "commit").unwrap_or_default();
+    let exact = text(&receipt, "target_branch") == Some(plan.target.as_str())
+        && text(&receipt, "from_branch") == Some(from.as_str())
+        && text(&receipt, "verified_via") == Some("github_api")
+        && commit.len() == 40
+        && commit.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && receipt.get("observed_at").is_some_and(Value::is_f64);
+    if !exact {
+        return;
+    }
+    if let Some(Value::Object(data)) = out.extra.get_mut("data") {
+        data.insert(
+            BRANCH_CREATED_KEY.into(),
+            json!({"target_branch": plan.target, "from_branch": from, "commit": commit,
+                   "observed_at": receipt["observed_at"], "verified_via": "github_api"}),
+        );
+    }
 }
 
 fn failure_extra(category: &str, reason: &str) -> Value {
@@ -610,20 +679,28 @@ fn run_checked(host: &dyn StageHost, job: &Job, emit: &dyn Fn(&str, Value)) -> R
         "command.completed",
         json!({"stage": "merge", "index": 1, "returncode": code}),
     );
+    let mut out = confirmed(&plan, job, &local, &reader, &evidence_dir, &repo, published)?;
+    report_created_branch(&plan, &evidence_dir, &mut out);
+    Ok(out)
+}
+
+/// What the publication's outcome is, once GitHub confirms it to the worker's own read credential.
+fn confirmed(
+    plan: &Plan,
+    job: &Job,
+    local: &Value,
+    reader: &GitHubReader,
+    evidence_dir: &Path,
+    repo: &str,
+    published: Result<Publication, MergeBlocked>,
+) -> Result<JobResult, Refusal> {
     match published {
-        Err(blocked) => Ok(blocked_result(
-            &plan,
-            &blocked,
-            &job.spec,
-            &reader,
-            &evidence_dir,
-            &repo,
-        )),
+        Err(blocked) => Ok(blocked_result(plan, &blocked, &job.spec, reader, evidence_dir, repo)),
         Ok(Publication::DryRun(value)) => Ok(result(
             true,
             &format!("Trusted merge adapter completed for {}.", plan.target),
             None,
-            json!({"commands": [merge_command_record(&plan, 0, None)], "merge": value}),
+            json!({"commands": [merge_command_record(plan, 0, None)], "merge": value}),
         )),
         Ok(Publication::Opened(receipt)) => {
             if !plan.pull_request_only {
@@ -646,10 +723,10 @@ fn run_checked(host: &dyn StageHost, job: &Job, emit: &dyn Fn(&str, Value)) -> R
                     receipt.pr_number, plan.target
                 ),
                 None,
-                json!({"commands": [merge_command_record(&plan, 0, None)], "merge": opened}),
+                json!({"commands": [merge_command_record(plan, 0, None)], "merge": opened}),
             ))
         }
-        Ok(Publication::Idea(receipt)) => idea_receipt(&plan, &job.spec, &reader, receipt),
+        Ok(Publication::Idea(receipt)) => idea_receipt(plan, &job.spec, reader, receipt),
         Ok(Publication::Merged(_)) if plan.idea.as_ref().is_some_and(|i| i.mode == PUBLISH_IDEA_BRANCH) => {
             Err(Refusal::integrity(
                 "A card of an idea must land in its idea branch; inspect publication",
@@ -692,17 +769,17 @@ fn run_checked(host: &dyn StageHost, job: &Job, emit: &dyn Fn(&str, Value)) -> R
                 true,
                 &format!("Trusted merge adapter completed for {}.", plan.target),
                 None,
-                json!({"commands": [merge_command_record(&plan, 0, None)], "merge": merged}),
+                json!({"commands": [merge_command_record(plan, 0, None)], "merge": merged}),
             ))
         }
         Ok(Publication::Pending(pending)) => {
             confirm_open_pr(
-                &reader,
+                reader,
                 pending.pr_number,
-                &plan,
+                plan,
                 "GitHub did not confirm the exact open pending pull request",
             )?;
-            let mut data = json!({"commands": [merge_command_record(&plan, 0, None)],
+            let mut data = json!({"commands": [merge_command_record(plan, 0, None)],
                 "failure": failure_extra("publication", "checks_pending")});
             data["publication_pending"] = serde_json::to_value(&pending).unwrap_or(Value::Null);
             Ok(result(
@@ -723,14 +800,14 @@ fn run_checked(host: &dyn StageHost, job: &Job, emit: &dyn Fn(&str, Value)) -> R
                 ));
             }
             confirm_open_pr(
-                &reader,
+                reader,
                 failure.pr_number,
-                &plan,
+                plan,
                 "CI changed with an unverified source or destination; reconcile publication",
             )?;
             // The controller repairs CI only from a receipt GitHub confirmed for the tested checkpoint
             // (`ci_recovery::validate_controller`): the failure read through the GitHub API, and the tested source.
-            let mut data = json!({"commands": [merge_command_record(&plan, 0, None)],
+            let mut data = json!({"commands": [merge_command_record(plan, 0, None)],
                 "git": {"base_commit": plan.base, "head": plan.head},
                 "failure": failure_extra("publication", "ci_failed")});
             data["ci_failure"] = serde_json::to_value(&failure).unwrap_or(Value::Null);
@@ -1431,6 +1508,179 @@ mod tests {
             .as_secs_f64();
         let observed = destination["observed_at"].as_f64().expect("seconds since the epoch");
         assert!((now - 60.0..=now).contains(&observed), "{observed} vs {now}");
+    }
+
+    /// NEW-TARGET-BRANCH-01: the test enrollment, with two release branches enrolled before they exist.
+    fn releasing() -> Value {
+        let mut enrolled = local();
+        enrolled["merge_branches"] = json!(["main", "release", "releases/v1.8.0", "releases/v1.9.0"]);
+        enrolled["source_sync"] = json!({"branches": ["main", "release", "releases/v1.8.0"], "default_branch": "main"});
+        enrolled
+    }
+
+    // NEW-TARGET-BRANCH-01: only a merge that starts its publication into a merge branch of the local enrollment may
+    // create it, and only from the default branch both enrollments name; a poll of a pending publication creates
+    // nothing.
+    #[test]
+    fn creating_a_missing_destination_is_authorized_only_for_a_starting_merge_from_the_default_branch() {
+        let (head, base) = ("a".repeat(40), "b".repeat(40));
+        let make = |target: &str, extra: Value| {
+            let mut job = job(&head, &base, target, extra);
+            job["project_config"] = releasing();
+            job
+        };
+        let create = json!({CREATE_TARGET_FROM_KEY: "main"});
+        let ok = make("releases/v1.8.0", create.clone());
+        let plan = enforce(&ok, &releasing()).expect("authorized");
+        assert_eq!(plan.create_from.as_deref(), Some("main"));
+        assert!(
+            plan.direct,
+            "an enrolled non-default branch still takes the direct push"
+        );
+        let env = helper_env(&ok, &releasing(), &plan, Path::new("/private/evidence"));
+        assert_eq!(
+            (
+                env[CREATE_TARGET_FROM_ENV].as_str(),
+                env["KORDLET_DEFAULT_BRANCH"].as_str()
+            ),
+            ("main", "main")
+        );
+        assert_eq!(
+            enforce(&make("releases/v1.8.0", json!({})), &releasing())
+                .expect("authorized")
+                .create_from,
+            None
+        );
+        let refused = |job: &Value| enforce(job, &releasing()).expect_err("refused").text;
+        let not_authorized = "Creating the destination branch is not authorized for this publication";
+        assert_eq!(
+            refused(&make("releases/v1.8.0", json!({CREATE_TARGET_FROM_KEY: "release"}))),
+            not_authorized
+        );
+        assert_eq!(
+            refused(&make("main", create.clone())),
+            not_authorized,
+            "never the default branch itself"
+        );
+        assert_eq!(
+            refused(&make("releases/v1.8.0", json!({CREATE_TARGET_FROM_KEY: true}))),
+            not_authorized
+        );
+        let mut other_default = ok.clone();
+        other_default["project_config"]["default_branch"] = json!("trunk");
+        assert_eq!(refused(&other_default), not_authorized);
+        let mut pull_request_only = make("releases/v1.8.0", create.clone());
+        pull_request_only["publish_mode"] = json!(PULL_REQUEST_ONLY);
+        assert_eq!(refused(&pull_request_only), not_authorized);
+        let mut finish = make(
+            "releases/v1.8.0",
+            json!({CREATE_TARGET_FROM_KEY: "main", "publish_mode": PUBLISH_IDEA_PULL_REQUEST,
+                   "publication_branch": "kordlet/add-login",
+                   "pull_request": {"title": "Add login", "body": "Adds the login page."}}),
+        );
+        finish["project_config"]["idea_branches"] = json!({"kordlet/add-login": {}});
+        assert_eq!(refused(&finish), not_authorized);
+        let mut verify_only = releasing();
+        verify_only["merge_policy"] = json!("never");
+        assert!(enforce(&ok, &verify_only).is_err());
+        let url = format!("https://github.com/{REPO}/pull/4");
+        let pending = make(
+            "releases/v1.8.0",
+            json!({CREATE_TARGET_FROM_KEY: "main", "publication_pending": {"pending": true, "phase": "waiting_checks",
+                   "head": head, "target_branch": "releases/v1.8.0", "pr_number": 4, "pr_url": url}}),
+        );
+        assert_eq!(enforce(&pending, &releasing()).expect("a poll").create_from, None);
+    }
+
+    // NEW-TARGET-BRANCH-01: a direct push into a release branch that does not exist creates it at the default branch's
+    // head and then fast-forwards it to the tested head, with no pull request; when the default branch moved past the
+    // tested base, the branch is created there and reported as a moved destination. Both carry the creation receipt.
+    #[cfg(unix)]
+    #[test]
+    fn a_direct_push_creates_the_missing_branch_then_fast_forwards_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let spec = RepoSpec {
+            name: "demo".into(),
+            branch: "main".into(),
+            files: [("a.txt".to_string(), "one".to_string())].into(),
+            commits: Vec::new(),
+        };
+        let mut repo = FixtureRepo::create(dir.path(), &spec).expect("fixture repository");
+        let base = repo.head().to_string();
+        std::fs::write(repo.path().join("b.txt"), "two").expect("write");
+        vcs(repo.path(), &["add", "-A"]);
+        vcs(repo.path(), &["commit", "-q", "-m", "change"]);
+        let head = vcs(repo.path(), &["rev-parse", "HEAD"]);
+        let model = json!({"default_branch": "main", "bare": repo.origin(), "pulls": [],
+            "branches": {"main": {"sha": base, "protected": false}}});
+        let forge =
+            ForgeServer::start(&dir.path().join("forge"), &json!({"repos": {REPO: model}})).expect("forge starts");
+        let (checkout, bare) = (repo.path().to_path_buf(), repo.origin().to_path_buf());
+        let host = |evidence: &str| {
+            let evidence = dir.path().join(evidence);
+            std::fs::create_dir_all(&evidence).expect("evidence");
+            TestHost {
+                checkout: checkout.clone(),
+                origin: bare.clone(),
+                evidence,
+                gh: forge.gh().to_path_buf(),
+            }
+        };
+        let mut enrollment = releasing();
+        enrollment["command_adapters"] = json!({});
+        let claim = |target: &str, run: &str| {
+            let mut job = job(
+                &head,
+                &base,
+                target,
+                json!({"run_id": run, CREATE_TARGET_FROM_KEY: "main"}),
+            );
+            job["project_config"] = enrollment.clone();
+            Job::from_claim(job).expect("a claimed job")
+        };
+        let emit = |_: &str, _: Value| {};
+        let origin = |branch: &str| vcs(&bare, &["rev-parse", &format!("refs/heads/{branch}")]);
+
+        let pushed = execute(&host("evidence-1"), &claim("releases/v1.8.0", "run-1"), &emit);
+        assert!(pushed.ok, "{}", pushed.summary);
+        let data = &pushed.extra["data"];
+        assert_eq!(
+            (data["merge"]["method"].clone(), data["merge"]["verified_via"].clone()),
+            (json!("direct_push"), json!("github_api"))
+        );
+        let created = data[BRANCH_CREATED_KEY].as_object().expect("the creation receipt");
+        let mut keys: Vec<&str> = created.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["commit", "from_branch", "observed_at", "target_branch", "verified_via"]
+        );
+        assert_eq!(
+            (
+                created["target_branch"].clone(),
+                created["from_branch"].clone(),
+                created["commit"].clone()
+            ),
+            (json!("releases/v1.8.0"), json!("main"), json!(base))
+        );
+        assert_eq!(origin("releases/v1.8.0"), head, "fast-forwarded to the tested head");
+        assert_eq!(origin("main"), base, "the default branch is untouched");
+        let mutations: Vec<String> = forge
+            .mutations()
+            .iter()
+            .map(|r| format!("{} {}", r.method, r.path))
+            .collect();
+        assert_eq!(mutations, ["POST /repos/acme/demo/git/refs"], "no pull request");
+
+        let files = [("c.txt".to_string(), "3".to_string())].into();
+        let newer = repo.advance_destination(Some("main"), &files, "newer").expect("moves");
+        let moved = execute(&host("evidence-2"), &claim("releases/v1.9.0", "run-2"), &emit);
+        assert!(!moved.ok);
+        assert_eq!(moved.extra["error"], "destination_changed", "{}", moved.summary);
+        let data = &moved.extra["data"];
+        assert_eq!(data["destination"]["target_head"], json!(newer));
+        assert_eq!(data[BRANCH_CREATED_KEY]["commit"], json!(newer));
+        assert_eq!(origin("releases/v1.9.0"), newer, "created, and not pushed over");
     }
 
     // MANAGED-MERGE-WAIT-01: a managed project's fixed adapter takes its wait options from the command the worker's

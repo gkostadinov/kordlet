@@ -53,6 +53,30 @@ export function publicationPayload({ existing, mode, initialMode, publisher, ini
 
 const sameSet = (a, b) => a.length === b.length && a.every((item) => b.includes(item));
 
+/** NEW-TARGET-BRANCH-01: the new merge branches typed in the form, one per line or separated by commas, each once. */
+export function newBranchNames(text) {
+  const names = String(text || '').split(/[\n,]/).map((name) => name.trim()).filter(Boolean);
+  return [...new Set(names)];
+}
+
+/**
+ * NEW-TARGET-BRANCH-01: the `publication` a save sends with the new merge branches the owner named: `new_branches`
+ * beside whatever else changed, or alone (the controller takes them alone while the project has work). Nothing is
+ * added when none is named.
+ */
+export function withNewBranches(publication, names) {
+  if (!names.length) return publication;
+  return { ...(publication || {}), new_branches: names };
+}
+
+/** NEW-TARGET-BRANCH-01: where a named new merge branch stands, as the owner reads it. */
+export function newBranchState(branch) {
+  const from = branch?.from || 'the default branch';
+  if (branch?.created?.commit) return 'created from ' + from + ' at ' + String(branch.created.commit).slice(0, 7);
+  if (branch?.exists) return 'exists on GitHub';
+  return 'not created yet: the first task that merges into it creates it from ' + from;
+}
+
 /**
  * The body a project save sends. A new project sends the whole form; an edit sends only the fields the owner changed,
  * so a change the controller takes while the project has work (idea settings alone) is not refused for the others.
@@ -152,6 +176,8 @@ function mergeRows(project) {
       h('span', { class: 'muted small', text: 'new tasks’ target branch; a task whose target is cleared gets its own branch and a pull request' }))] : null,
     branches.length ? [h('dt', { text: 'Merge branches' }), h('dd', null, ...branches.map((name) => chip(name, 'mono')),
       h('span', { class: 'muted small', text: machine ? 'granted by ' + machine + '’s publishing access' : 'granted by the publishing machines’ access' }))] : null,
+    project.new_branches?.length ? [h('dt', { text: 'New merge branches' }), h('dd', null, ...project.new_branches.map((branch) =>
+      h('div', null, chip(branch.name, 'mono'), h('span', { class: 'muted small', text: newBranchState(branch) }))))] : null,
     project.publication?.mode && project.publication.mode !== 'verify' ? [h('dt', { text: 'Publisher' }), h('dd', { text: publisherText(project) })] : null,
   ].filter(Boolean);
 }
@@ -284,6 +310,12 @@ export function mount(root, route, { setTitle }) {
       autoFixField.hidden = publication.value === 'verify';
     };
     publication.addEventListener('change', syncIdea); syncIdea();
+    // NEW-TARGET-BRANCH-01: merge branches that do not exist yet, named on an existing project that merges.
+    const newBranches = h('textarea', { class: 'input mono', rows: 2, placeholder: 'releases/v1.8.0', spellcheck: 'false', autocomplete: 'off' });
+    const newBranchesField = existing ? h('label', { class: 'field' }, h('span', { class: 'field-label', text: 'Add new merge branches' }), newBranches,
+      h('p', { class: 'muted small', text: 'Branches that do not exist on GitHub yet, one per line or separated by commas. Tasks can target one at once and start from ' + (existing.default_branch || 'the default branch') + '; the first task that merges into it creates it from ' + (existing.default_branch || 'the default branch') + '’s head. The publishing machine’s own GitHub access must list the branch too.' })) : null;
+    const syncNewBranches = () => { if (newBranchesField) newBranchesField.hidden = publication.value === 'verify'; };
+    publication.addEventListener('change', syncNewBranches); syncNewBranches();
     // PUBLISHER-ANY-01: any available machine that may publish the repository (the default), or one named machine.
     const initialPublisher = existing?.publication?.worker_id || ANY_PUBLISHER;
     const publisher = h('select', { class: 'select' });
@@ -358,6 +390,7 @@ export function mount(root, route, { setTitle }) {
       existing && mergeRows(existing).length ? h('div', { class: 'field' }, h('span', { class: 'field-label', text: 'Where tasks merge' }),
         h('dl', { class: 'kv compact' }, mergeRows(existing)),
         h('p', { class: 'muted small', text: 'Read-only: these come from the publishing machines’ own GitHub access. A task’s target branch must be one of them to merge; a task with no target branch gets its own branch and a pull request instead.' })) : null,
+      newBranchesField,
       h('div', { class: 'field' }, h('span', { class: 'field-label', text: 'Machines that may work on it' }), workers),
       error,
       h('div', { class: 'form-actions' },
@@ -375,7 +408,8 @@ export function mount(root, route, { setTitle }) {
         return;
       }
       const settings = { branch_prefix: prefix.value, pr_auto_merge: autoMerge.checked, auto_fix: autoFix.checked, subagents: subagents.checked };
-      const publicationBody = publicationPayload({ existing, mode: publication.value, initialMode, publisher: publisher.value, initialPublisher, settings, initialSettings });
+      const named = existing && publication.value !== 'verify' ? newBranchNames(newBranches.value) : [];
+      const publicationBody = withNewBranches(publicationPayload({ existing, mode: publication.value, initialMode, publisher: publisher.value, initialPublisher, settings, initialSettings }), named);
       const payload = projectPayload(existing, { name: name.value.trim(), github_repo: repo.value.trim(), planner_harness: lead.value, test_command: checks.value.trim(),
         auto_install_dependencies: install.checked, worker_ids: tickedWorkers(), allowed_harnesses: allowedNow(),
         implement_timeout_s: implementLimit, timeout_s: otherLimit }, initialAllowed, publicationBody);

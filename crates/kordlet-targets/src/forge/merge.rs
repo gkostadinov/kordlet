@@ -35,6 +35,12 @@ pub const PROGRESS_RECEIPT: &str = "merge-progress.json";
 /// PR-BRANCH-OCCUPIED-01: a source branch that already holds other work on GitHub (a different head, or a pull
 /// request of another run), so nothing was pushed; the controller publishes from the next free name instead.
 pub const OCCUPIED_RECEIPT: &str = "merge-branch-occupied.json";
+/// NEW-TARGET-BRANCH-01: a destination branch that was missing and now exists at the head of the branch it was created
+/// from, as GitHub shows it: `{target_branch, from_branch, commit, observed_at, verified_via}`.
+pub const CREATED_RECEIPT: &str = "merge-branch-created.json";
+/// NEW-TARGET-BRANCH-01: the variable that names the branch a missing destination is created from (the default
+/// branch, which `KORDLET_DEFAULT_BRANCH` names too).
+pub const CREATE_TARGET_FROM_ENV: &str = "KORDLET_CREATE_TARGET_FROM";
 
 /// EMPTY-TARGET-PR-01: the variable that asks for a publication that only opens a pull request.
 pub const PUBLISH_MODE_ENV: &str = "KORDLET_PUBLISH_MODE";
@@ -115,6 +121,10 @@ pub struct MergeSpec {
     pub pull_request_only: bool,
     /// IDEAS-01: an idea publication (`KORDLET_PUBLISH_MODE` `idea_branch` or `idea_pull_request`).
     pub idea: Option<IdeaPublication>,
+    /// NEW-TARGET-BRANCH-01: create the destination at this branch's head (the default branch) when it is missing,
+    /// before publishing (`KORDLET_CREATE_TARGET_FROM`); an existing destination is never moved. Only a merge that
+    /// starts its publication: never an idea, pull-request-only or resumed one.
+    pub create_from: Option<String>,
     pub evidence: PathBuf,
     /// Require strict protection on the destination (`--allow-unprotected` turns it off).
     pub require_protection: bool,
@@ -228,6 +238,19 @@ impl MergeSpec {
                 "A pull-request-only publication never pushes to its destination",
             ));
         }
+        let create_from = Some(get(CREATE_TARGET_FROM_ENV)).filter(|b| !b.is_empty());
+        if let Some(from) = &create_from
+            && (idea.is_some()
+                || pull_request_only
+                || expected_pr.is_some()
+                || *from != default_branch
+                || *from == target
+                || super::github::branch_name(from).is_none())
+        {
+            return Err(blocked(
+                "A destination branch is created only from the default branch, by a merge that starts its publication",
+            ));
+        }
         if !repo_ok(&repo) {
             return Err(blocked("A trusted GitHub repository is required"));
         }
@@ -265,6 +288,7 @@ impl MergeSpec {
             source,
             pull_request_only,
             idea,
+            create_from,
             repo,
             head,
             base,
@@ -540,6 +564,41 @@ pub(crate) mod tests {
             (json!(true), json!(false), json!("pull_request_only"))
         );
         assert_eq!(v1["source_branch"], "kordlet/fix");
+    }
+
+    // NEW-TARGET-BRANCH-01: a missing destination is created only from the default branch the request also names,
+    // by a merge that starts its publication.
+    #[test]
+    fn a_destination_is_created_only_from_the_named_default_branch_by_a_starting_merge() {
+        let dir = tempfile::tempdir().expect("dir");
+        let with = |pairs: &[(&str, &str)]| {
+            let mut env = env(dir.path());
+            env.insert("KORDLET_TARGET_BRANCH".into(), "releases/v1.8.0".into());
+            for (k, v) in pairs {
+                env.insert(k.to_string(), v.to_string());
+            }
+            MergeSpec::from_env(&env, true)
+        };
+        assert_eq!(with(&[]).expect("valid").create_from, None);
+        let create = [(CREATE_TARGET_FROM_ENV, "main"), ("KORDLET_DEFAULT_BRANCH", "main")];
+        assert_eq!(with(&create).expect("valid").create_from.as_deref(), Some("main"));
+        for extra in [
+            vec![("KORDLET_DEFAULT_BRANCH", "trunk")],
+            vec![
+                (CREATE_TARGET_FROM_ENV, "releases/v1.8.0"),
+                ("KORDLET_DEFAULT_BRANCH", "releases/v1.8.0"),
+            ],
+            vec![(PUBLISH_MODE_ENV, PULL_REQUEST_ONLY)],
+            vec![("KORDLET_PUBLICATION_PR_NUMBER", "12")],
+        ] {
+            let mut pairs = create.to_vec();
+            pairs.extend(extra.iter().copied());
+            assert!(with(&pairs).is_err(), "{extra:?} was accepted");
+        }
+        assert!(
+            with(&[(CREATE_TARGET_FROM_ENV, "main")]).is_err(),
+            "the default branch must be named"
+        );
     }
 
     #[test]

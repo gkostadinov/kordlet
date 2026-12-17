@@ -779,6 +779,9 @@ pub fn select_source(project: &Value, run: &Map<String, Value>) -> Result<Option
         (Some(policy), Some(target)) => crate::ideas::source_branch(policy, target).map_or(chosen, Value::String),
         _ => chosen,
     };
+    // NEW-TARGET-BRANCH-01: a run into a merge branch the owner named, before it exists, starts from the branch it
+    // will be created from.
+    let chosen = crate::projects::new_branch_source_value(project, &chosen).map_or(chosen, Value::String);
     let branch = branch_name(&chosen)?;
     let allowed = g(&settings, "branches").as_array().cloned().unwrap_or_default();
     if !allowed.iter().any(|b| b == &json!(branch)) && !crate::ideas::is_idea_branch_value(project, &json!(branch)) {

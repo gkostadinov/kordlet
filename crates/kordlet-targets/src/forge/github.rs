@@ -28,9 +28,9 @@ use super::ci_diag::{
     log_windows, safe_excerpt, take_chars,
 };
 use super::merge::{
-    CI_FAILED_RECEIPT, Evidence, IdeaPublication, MOVED_RECEIPT, MergeReceipt, MergeSpec, OCCUPIED_RECEIPT,
-    PROGRESS_RECEIPT, PULL_REQUEST_ONLY, PendingPublication, Publication, PublishOptions, PullRequestReceipt,
-    RESULT_RECEIPT, repo_ok,
+    CI_FAILED_RECEIPT, CREATED_RECEIPT, Evidence, IdeaPublication, MOVED_RECEIPT, MergeReceipt, MergeSpec,
+    OCCUPIED_RECEIPT, PROGRESS_RECEIPT, PULL_REQUEST_ONLY, PendingPublication, Publication, PublishOptions,
+    PullRequestReceipt, RESULT_RECEIPT, repo_ok,
 };
 use crate::worktree::checkout::is_revision;
 
@@ -414,7 +414,8 @@ pub trait Forge {
     /// Fast-forwards the destination to the tested head, with no pull request, never forced.
     fn push_direct(&self, tree: &str) -> Result<MergeReceipt, MergeBlocked>;
     /// Publishes the tested head: directly for an enrolled non-default branch, otherwise through its exact pull request;
-    /// a pull-request-only request (EMPTY-TARGET-PR-01) opens that pull request and merges nothing.
+    /// a pull-request-only request (EMPTY-TARGET-PR-01) opens that pull request and merges nothing. A request that
+    /// names the branch a missing destination is created from (NEW-TARGET-BRANCH-01) creates it there first.
     fn publish(&self, options: PublishOptions) -> Result<Publication, MergeBlocked>;
 }
 
@@ -817,11 +818,23 @@ impl Forge for GitHubForge {
         }
         let tree = self.git(&["rev-parse", &format!("{}^{{tree}}", spec.head)])?;
         if options.dry_run {
+            // NEW-TARGET-BRANCH-01: a dry run creates nothing; it says it would create the missing destination.
+            if let Some(from) = &spec.create_from
+                && self.destination_head(&spec.target)?.is_none()
+            {
+                return Ok(Publication::DryRun(
+                    json!({"dry_run": true, "repository": spec.repo, "target_branch": spec.target,
+                           "head": spec.head, "source_branch": spec.source, "create_target_from": from}),
+                ));
+            }
             self.checked_target(false, true)?;
             return Ok(Publication::DryRun(
                 json!({"dry_run": true, "repository": spec.repo, "target_branch": spec.target,
                        "head": spec.head, "source_branch": spec.source}),
             ));
+        }
+        if let Some(from) = &spec.create_from {
+            self.create_target(from)?;
         }
         if spec.direct {
             return self.push_direct(&tree).map(Publication::Merged);
@@ -1006,6 +1019,64 @@ impl GitHubForge {
             ));
         }
         Ok(())
+    }
+
+    /// NEW-TARGET-BRANCH-01: the head of a branch of the repository, or `None` when GitHub has no such branch.
+    fn destination_head(&self, branch: &str) -> Result<Option<String>, MergeBlocked> {
+        let reader = GitHubReader::new(self.gh.clone(), &self.spec.repo);
+        match reader.read(&format!("/branches/{}", quote(branch, ""))) {
+            Ok(row) => text_at(&row, &["commit", "sha"])
+                .filter(|c| is_revision(c))
+                .map(|c| Some(c.to_string()))
+                .ok_or_else(|| blocked("The head of a branch is unavailable; inspect publication")),
+            Err(ReadError::NotFound) => Ok(None),
+            Err(_) => Err(blocked("A branch could not be read; inspect publication")),
+        }
+    }
+
+    /// NEW-TARGET-BRANCH-01: creates the missing destination at the head of `from` (the default branch), create-only:
+    /// a destination that exists is left as it is, and GitHub refuses a reference that exists (a publication that
+    /// created it meanwhile), so a branch is never moved. Whatever GitHub answers, the destination is read back:
+    /// at the head it was created from, its receipt is written for the controller (whichever publication created it);
+    /// at another head it is published as any destination (a moved one is recorded as moved); missing, nothing is
+    /// published.
+    fn create_target(&self, from: &str) -> Result<(), MergeBlocked> {
+        let spec = &self.spec;
+        if self.destination_head(&spec.target)?.is_some() {
+            return Ok(());
+        }
+        let reader = GitHubReader::new(self.gh.clone(), &spec.repo);
+        if reader.default_branch().as_deref() != Some(from) {
+            return Err(blocked(
+                "A destination branch is created only from the repository's default branch; inspect publication",
+            ));
+        }
+        let Some(origin) = self.destination_head(from)? else {
+            return Err(blocked(
+                "The branch the destination is created from is missing; inspect publication",
+            ));
+        };
+        let progress = json!({"head": spec.head, "target_branch": spec.target, "from_branch": from, "commit": origin,
+            "phase": "creating_destination"});
+        self.progress(progress)?;
+        // A refused or lost answer (an existing reference is refused with 422) is settled by reading the branch.
+        let _ = self.gh.api(
+            &spec.repo,
+            "/git/refs",
+            Some(&json!({"ref": format!("refs/heads/{}", spec.target), "sha": origin})),
+            Some("POST"),
+        );
+        match self.destination_head(&spec.target)? {
+            Some(current) if current == origin => self.evidence.write(
+                CREATED_RECEIPT,
+                &json!({"target_branch": spec.target, "from_branch": from, "commit": origin,
+                        "observed_at": self.pacer.wall_s(), "verified_via": "github_api"}),
+            ),
+            Some(_) => Ok(()),
+            None => Err(blocked(
+                "GitHub did not create the destination branch; nothing was published",
+            )),
+        }
     }
 
     /// IDEAS-01: the head of a branch of the repository, or `None` when GitHub has no such branch.
@@ -1781,7 +1852,7 @@ mod tests {
     use kordlet_testkit::fixture_repo::{FixtureRepo, RepoSpec};
 
     use super::*;
-    use crate::forge::merge::{CI_FAILED_RECEIPT, PENDING_RECEIPT};
+    use crate::forge::merge::{CI_FAILED_RECEIPT, CREATE_TARGET_FROM_ENV, PENDING_RECEIPT};
 
     const REPO: &str = "acme/demo";
 
@@ -1940,6 +2011,141 @@ mod tests {
             rig.reader().merged_pull_request(1, "main", &rig.base).is_err(),
             "another head is not the merged one"
         );
+    }
+
+    /// NEW-TARGET-BRANCH-01: a publication into `releases/v1.8.0` that creates it from `main` when it is missing.
+    fn creating(rig: &Rig, target: &str) -> GitHubForge {
+        rig.forge_with(
+            &[
+                ("KORDLET_TARGET_BRANCH", target),
+                (CREATE_TARGET_FROM_ENV, "main"),
+                ("KORDLET_DEFAULT_BRANCH", "main"),
+            ],
+            Arc::default(),
+        )
+    }
+
+    /// NEW-TARGET-BRANCH-01: the rig's model, where a branch created through the API takes `main`'s protection, as a
+    /// ruleset covering new branches gives it.
+    fn protect_new_branches(model: &mut Value) {
+        let protection = model["branches"]["main"]["protection"].clone();
+        model["new_branch"] = json!({"protected": true, "protection": protection});
+    }
+
+    // NEW-TARGET-BRANCH-01: a missing destination is created at the default branch's head (create-only, never pushed
+    // over), read back, recorded for the controller, and then published into through its pull request as usual. A dry
+    // run only says it would create it.
+    #[test]
+    fn a_missing_destination_is_created_at_the_default_branch_head_and_published_into() {
+        let rig = rig(|model, _, _| protect_new_branches(model));
+        let dry = creating(&rig, "releases/v1.8.0")
+            .publish(PublishOptions {
+                dry_run: true,
+                ..PublishOptions::default()
+            })
+            .expect("a dry run");
+        let Publication::DryRun(said) = dry else {
+            panic!("expected a dry run");
+        };
+        assert_eq!(said["create_target_from"], "main");
+        assert!(rig.mutations().is_empty() && !rig.bare_has("releases/v1.8.0"));
+
+        let Publication::Merged(receipt) = creating(&rig, "releases/v1.8.0")
+            .publish(PublishOptions::default())
+            .expect("publishes")
+        else {
+            panic!("expected a merge");
+        };
+        assert!(receipt.tree_equal() && receipt.pr_number == Some(1));
+        assert_eq!(
+            rig.mutations(),
+            vec![
+                "POST /repos/acme/demo/git/refs",
+                "POST /repos/acme/demo/pulls",
+                "PUT /repos/acme/demo/pulls/1/merge"
+            ]
+        );
+        assert_eq!(
+            rig.receipt(CREATED_RECEIPT).expect("the creation receipt"),
+            json!({"target_branch": "releases/v1.8.0", "from_branch": "main", "commit": rig.base,
+                   "observed_at": 1.0, "verified_via": "github_api"})
+        );
+        assert!(rig.bare_has("releases/v1.8.0"));
+        assert_eq!(rig.bare_branch("main"), rig.base, "the default branch is untouched");
+        rig.reader()
+            .merged_pull_request(1, "releases/v1.8.0", &rig.head)
+            .expect("merged into the new branch");
+    }
+
+    // NEW-TARGET-BRANCH-01: a destination that exists is never created again or moved: one that moved past the tested
+    // base is reported as moved, as any destination.
+    #[test]
+    fn an_existing_destination_is_never_created_again_or_moved() {
+        let mut rig = rig(|model, _, base| {
+            let protection = model["branches"]["main"]["protection"].clone();
+            model["branches"]["release"] = json!({"sha": base, "protected": true, "protection": protection});
+        });
+        let files = [("c.txt".to_string(), "3".to_string())].into();
+        let newer = rig
+            .repo
+            .advance_destination(Some("release"), &files, "newer")
+            .expect("moves");
+        let blocked = creating(&rig, "release")
+            .publish(PublishOptions::default())
+            .expect_err("a moved destination stops the publication");
+        assert!(blocked.0.contains("Destination changed"), "{}", blocked.0);
+        assert!(rig.mutations().is_empty(), "nothing created, pushed or opened");
+        assert_eq!(rig.bare_branch("release"), newer);
+        assert_eq!(rig.receipt(MOVED_RECEIPT).expect("moved")["target_head"], newer);
+        assert!(rig.receipt(CREATED_RECEIPT).is_none());
+    }
+
+    // NEW-TARGET-BRANCH-01: another publication that created the destination first makes GitHub refuse the creation;
+    // the destination is read back at the default branch's head and the publication goes on. A destination still
+    // missing after the creation stops it before anything is pushed.
+    #[test]
+    fn a_creation_race_is_read_back_and_a_failed_creation_publishes_nothing() {
+        let raced = rig(|model, _, base| {
+            let protection = model["branches"]["main"]["protection"].clone();
+            model["branches"]["releases/v1.8.0"] = json!({"sha": base, "protected": true, "protection": protection});
+            protect_new_branches(model);
+        });
+        raced
+            .forge
+            .patch(
+                &json!({"script": [{"match": "GET /repos/acme/demo/branches/releases%2Fv1.8.0",
+            "responses": [{"status": 404, "body": {"message": "Branch not found"}}, {"pass": true}]}]}),
+            )
+            .expect("scripted");
+        let Publication::Merged(_) = creating(&raced, "releases/v1.8.0")
+            .publish(PublishOptions::default())
+            .expect("publishes")
+        else {
+            panic!("expected a merge");
+        };
+        let refused = raced.forge.mutations();
+        assert_eq!(
+            (refused[0].path.as_str(), refused[0].status),
+            ("/repos/acme/demo/git/refs", 422)
+        );
+        assert_eq!(
+            raced.receipt(CREATED_RECEIPT).expect("read back")["commit"],
+            json!(raced.base)
+        );
+
+        let failed = rig(|model, _, _| protect_new_branches(model));
+        failed
+            .forge
+            .patch(&json!({"script": [{"match": "POST /repos/acme/demo/git/refs",
+            "responses": [{"status": 502, "body": {"message": "Bad gateway"}}]}]}))
+            .expect("scripted");
+        let blocked = creating(&failed, "releases/v1.8.0")
+            .publish(PublishOptions::default())
+            .expect_err("not created");
+        assert!(blocked.0.contains("did not create"), "{}", blocked.0);
+        assert_eq!(failed.mutations(), vec!["POST /repos/acme/demo/git/refs"]);
+        assert!(!failed.bare_has("releases/v1.8.0") && !failed.bare_has("codex/kordlet/run-1"));
+        assert!(failed.receipt(CREATED_RECEIPT).is_none());
     }
 
     // EMPTY-TARGET-PR-01 and PR-BRANCH-NAME-01: a pull-request-only publication pushes the tested head to the run's

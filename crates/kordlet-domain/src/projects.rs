@@ -1955,6 +1955,11 @@ pub fn public(view: &dyn View, config: &Config, now: TsUs, project_id: &str, pro
             .unwrap_or(Value::Null),
     );
     out.insert("merge_branches".to_string(), field("merge_branches", json!([])));
+    // NEW-TARGET-BRANCH-01: the merge branches the owner named before they existed, and whether each exists yet.
+    out.insert(
+        NEW_BRANCHES_KEY.to_string(),
+        public_new_branches(view, project_id, project),
+    );
     out.insert("planner_harness".to_string(), field("planner_harness", json!("codex")));
     out.insert(
         "allowed_harnesses".to_string(),
@@ -2334,17 +2339,394 @@ fn put_idea_settings(project: &mut Map<String, Value>, kept: Map<String, Value>,
     }
 }
 
+// --- NEW-TARGET-BRANCH-01: merge branches the owner names before they exist ----------------------------------------
+
+/// The project key of the merge branches the owner named before they existed on GitHub:
+/// `{name: {"from": <default branch>, "created": null | {"commit", "observed_at"}}}`. A run into one starts from the
+/// default branch until the branch exists, and the first merge into it creates it from the default branch's head.
+pub const NEW_BRANCHES_KEY: &str = "new_branches";
+/// The most new merge branches one change names.
+const MAX_NEW_BRANCHES: usize = 20;
+/// Set on a new branch in the effective policy only (never stored) while the repository's GitHub branch list shows it.
+const OBSERVED_KEY: &str = "observed";
+/// The prefixes of the branches runs publish from, never a new merge branch.
+const RUN_BRANCH_PREFIXES: [&str; 2] = ["codex/kordlet/", "kordlet/"];
+
+/// Whether a `publication` body only names new merge branches (alone or with idea settings): it adds branches and
+/// changes nothing a running step uses.
+fn new_branches_only(value: &Value) -> bool {
+    value.as_object().is_some_and(|p| {
+        p.contains_key(NEW_BRANCHES_KEY)
+            && p.keys()
+                .all(|k| k == NEW_BRANCHES_KEY || IDEA_SETTINGS.contains(&k.as_str()))
+    })
+}
+
+/// The repository's default branch of a project policy: `default_branch`, else its source synchronization's.
+fn default_branch_of(project: &Map<String, Value>) -> Option<String> {
+    project
+        .get("default_branch")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            project
+                .get("source_sync")
+                .and_then(|s| s.get("default_branch"))
+                .and_then(Value::as_str)
+        })
+        .filter(|b| !b.is_empty())
+        .map(str::to_string)
+}
+
+/// The owner's `publication.new_branches`: one to [`MAX_NEW_BRANCHES`] valid branch names, none the repository's
+/// default branch, an idea branch (under the project's idea prefix, or a live idea's) or a branch runs publish from,
+/// and none a branch the project already enrolls, unless the owner named it before (naming it again keeps its record).
+fn new_branch_names(
+    draft: &Draft<'_>,
+    project_id: &str,
+    project: &Map<String, Value>,
+    value: &Value,
+) -> Result<Vec<String>, Rejection> {
+    let Value::Array(items) = value else {
+        return Err(invalid("Name the new merge branches as a list of branch names"));
+    };
+    if !(1..=MAX_NEW_BRANCHES).contains(&items.len()) {
+        return Err(invalid(format!(
+            "Name one to {MAX_NEW_BRANCHES} new merge branches at a time"
+        )));
+    }
+    let Some(default) = default_branch_of(project) else {
+        return Err(invalid(
+            "The repository's default branch is unknown, so no branch can be created from it",
+        ));
+    };
+    let enrolled: Vec<String> = project
+        .get("source_sync")
+        .and_then(|s| s.get("branches"))
+        .map(support::strings)
+        .unwrap_or_default();
+    let recorded = project.get(NEW_BRANCHES_KEY).and_then(Value::as_object);
+    let prefix = crate::ideas::prefix(&Value::Object(project.clone()));
+    let ideas = crate::ideas::idea_branch_names(draft.view(), project_id);
+    let mut names: Vec<String> = Vec::new();
+    for item in items {
+        let name = branch_name(item)?;
+        if name == default {
+            return Err(invalid(format!(
+                "{name} is the repository's default branch, which exists already"
+            )));
+        }
+        if name.starts_with(&prefix) || RUN_BRANCH_PREFIXES.iter().any(|p| name.starts_with(p)) || ideas.contains(&name)
+        {
+            return Err(invalid(format!(
+                "{name} is an idea or task branch name; choose another name for a merge branch"
+            )));
+        }
+        if enrolled.contains(&name) && !recorded.is_some_and(|r| r.contains_key(&name)) {
+            return Err(invalid(format!(
+                "{name} is already an enrolled branch; choose it as a merge branch instead"
+            )));
+        }
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
+/// Enrolls the named new branches as source branches and records each, from the default branch, not created yet (a
+/// branch named before keeps its record).
+fn enroll_new_branches(project: &mut Map<String, Value>, named: &[String]) -> Result<(), Rejection> {
+    let default = default_branch_of(project)
+        .ok_or_else(|| invalid("The repository's default branch is unknown, so no branch can be created from it"))?;
+    let Some(Value::Object(sync)) = project.get_mut("source_sync") else {
+        return Err(invalid("This project has no enrolled source branches"));
+    };
+    let mut branches = sync.get("branches").map(support::strings).unwrap_or_default();
+    for name in named {
+        if !branches.contains(name) {
+            branches.push(name.clone());
+        }
+    }
+    if branches.len() > 100 {
+        return Err(invalid("A project enrolls at most 100 branches"));
+    }
+    sync.insert("branches".to_string(), support::string_array(branches));
+    let mut entries = project
+        .get(NEW_BRANCHES_KEY)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for name in named {
+        entries
+            .entry(name.clone())
+            .or_insert_with(|| json!({"from": default, "created": null}));
+    }
+    project.insert(NEW_BRANCHES_KEY.to_string(), Value::Object(entries));
+    Ok(())
+}
+
+/// The names of the branches the project's GitHub observation (`github:<project>`, however old) lists, when it is of
+/// the project's own repository.
+fn github_listed(view: &dyn View, project_id: &str, repo: Option<&Value>) -> BTreeSet<String> {
+    let Some(Value::Object(observation)) = view.setting(&format!("github:{project_id}")) else {
+        return BTreeSet::new();
+    };
+    let same = match (
+        observation.get("repo").and_then(Value::as_str),
+        repo.and_then(Value::as_str),
+    ) {
+        (Some(seen), Some(repo)) => casefold(seen) == casefold(repo),
+        _ => false,
+    };
+    if !same {
+        return BTreeSet::new();
+    }
+    observation
+        .get("branches")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|b| b.get("name").and_then(Value::as_str).map(str::to_string))
+        .collect()
+}
+
+/// Marks, in every effective policy, the named new branches the project's GitHub branch list shows: they exist,
+/// whoever created them.
+pub fn overlay_new_branches(view: &dyn View, projects: &mut BTreeMap<String, Value>) {
+    for (id, policy) in projects.iter_mut() {
+        let Value::Object(policy) = policy else {
+            continue;
+        };
+        if !policy.get(NEW_BRANCHES_KEY).is_some_and(Value::is_object) {
+            continue;
+        }
+        let listed = github_listed(view, id, policy.get("github_repo"));
+        if listed.is_empty() {
+            continue;
+        }
+        if let Some(Value::Object(entries)) = policy.get_mut(NEW_BRANCHES_KEY) {
+            for (name, entry) in entries.iter_mut() {
+                if let Value::Object(entry) = entry
+                    && listed.contains(name)
+                {
+                    entry.insert(OBSERVED_KEY.to_string(), Value::Bool(true));
+                }
+            }
+        }
+    }
+}
+
+/// The record of `branch` among the project's owner-named new merge branches.
+pub fn new_branch<'p>(project: &'p Map<String, Value>, branch: &str) -> Option<&'p Map<String, Value>> {
+    project
+        .get(NEW_BRANCHES_KEY)
+        .and_then(|entries| entries.get(branch))
+        .and_then(Value::as_object)
+}
+
+/// Whether a named new branch exists: its creation was recorded, or GitHub's branch list shows it.
+fn new_branch_exists(entry: &Map<String, Value>) -> bool {
+    entry.get("created").is_some_and(Value::is_object) || entry.get(OBSERVED_KEY) == Some(&Value::Bool(true))
+}
+
+/// While `branch` is a merge branch the owner named for the project and it does not exist yet, the branch it is
+/// created from, the project's default branch: a run into it starts from there, and its merge step creates it from
+/// there. `None` for any other branch, and once the branch exists.
+pub fn new_branch_source(project: &Map<String, Value>, branch: &str) -> Option<String> {
+    let entry = new_branch(project, branch)?;
+    if new_branch_exists(entry) {
+        return None;
+    }
+    let from = entry.get("from").and_then(Value::as_str)?;
+    (default_branch_of(project).as_deref() == Some(from) && from != branch).then(|| from.to_string())
+}
+
+/// [`new_branch_source`] for a policy and a branch held as JSON values.
+pub fn new_branch_source_value(project: &Value, branch: &Value) -> Option<String> {
+    match (project.as_object(), branch.as_str()) {
+        (Some(project), Some(branch)) => new_branch_source(project, branch),
+        _ => None,
+    }
+}
+
+/// The public view of the project's named new branches: name, the branch each is created from, the recorded
+/// creation, and whether it exists (created, or listed by GitHub).
+fn public_new_branches(view: &dyn View, project_id: &str, project: &Value) -> Value {
+    let Some(entries) = project.get(NEW_BRANCHES_KEY).and_then(Value::as_object) else {
+        return json!([]);
+    };
+    let listed = github_listed(view, project_id, project.get("github_repo"));
+    let shown: Vec<Value> = entries
+        .iter()
+        .map(|(name, entry)| {
+            let created = entry
+                .get("created")
+                .filter(|c| c.is_object())
+                .cloned()
+                .unwrap_or(Value::Null);
+            let exists =
+                !created.is_null() || listed.contains(name) || entry.get(OBSERVED_KEY) == Some(&Value::Bool(true));
+            json!({"name": name, "from": entry.get("from").cloned().unwrap_or(Value::Null), "created": created,
+                "exists": exists})
+        })
+        .collect();
+    Value::Array(shown)
+}
+
+/// The clock skew a branch creation receipt may show against the controller, in seconds.
+const CREATED_RECEIPT_SKEW_S: f64 = 60.0;
+/// How old a branch creation receipt may be when its step's start is unknown, in seconds.
+const CREATED_RECEIPT_AGE_S: f64 = 600.0;
+
+/// The receipt of a created target branch in a merge result (`data.branch_created`), checked exactly: only for a merge
+/// step that carried `create_target_from`, with exactly the fields `target_branch` (the step's), `from_branch` (the
+/// step's `create_target_from`, the project's default branch and the named branch's source), `commit` (40 lowercase
+/// hexadecimal digits; a moved destination's `target_head` must be the same commit), `observed_at` (seconds since
+/// the epoch, read during this attempt: after the step started, as the merge may then wait for checks, else at most
+/// ten minutes ago) and `verified_via` (`github_api`). `Ok(None)` when the result has no receipt;
+/// else the project, the branch and the creation to record. An error is invalid publication evidence.
+pub fn check_branch_created(
+    view: &dyn View,
+    config: &Config,
+    step: &crate::entities::step::Step,
+    result: &Map<String, Value>,
+    now: TsUs,
+) -> Result<Option<(String, String, Value)>, String> {
+    use kordlet_types::link::{BRANCH_CREATED_KEY, CREATE_TARGET_FROM_KEY};
+    let data = result.get("data").and_then(Value::as_object);
+    let Some(receipt) = data.and_then(|d| d.get(BRANCH_CREATED_KEY)) else {
+        return Ok(None);
+    };
+    let mismatch = || "The created branch receipt does not match this publication".to_string();
+    let job = crate::entities::run::V1Entity::to_v1(step);
+    let target = job.get("target_branch").and_then(Value::as_str).ok_or_else(mismatch)?;
+    let from = job
+        .get(CREATE_TARGET_FROM_KEY)
+        .and_then(Value::as_str)
+        .ok_or_else(mismatch)?;
+    let wanted = ["target_branch", "from_branch", "commit", "observed_at", "verified_via"];
+    let fields = receipt
+        .as_object()
+        .filter(|m| m.len() == wanted.len() && wanted.iter().all(|k| m.contains_key(*k)))
+        .ok_or_else(mismatch)?;
+    let commit = fields
+        .get("commit")
+        .and_then(Value::as_str)
+        .filter(|c| c.len() == 40 && c.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        .ok_or_else(mismatch)?;
+    let text = |key: &str| fields.get(key).and_then(Value::as_str);
+    if text("target_branch") != Some(target)
+        || text("from_branch") != Some(from)
+        || text("verified_via") != Some("github_api")
+    {
+        return Err(mismatch());
+    }
+    // A destination that moved is the created branch at the default branch's newer head.
+    if let Some(destination) = data.and_then(|d| d.get("destination"))
+        && destination.get("target_head").and_then(Value::as_str) != Some(commit)
+    {
+        return Err(mismatch());
+    }
+    let observed = fields.get("observed_at").and_then(Value::as_f64).ok_or_else(mismatch)?;
+    let seconds = |ts: TsUs| ts.0 as f64 / 1_000_000.0;
+    let started = job
+        .get("started_at")
+        .and_then(Value::as_str)
+        .and_then(support::parse_iso)
+        .map(seconds);
+    let earliest = started.unwrap_or(seconds(now) - CREATED_RECEIPT_AGE_S) - CREATED_RECEIPT_SKEW_S;
+    if !(earliest..=seconds(now) + CREATED_RECEIPT_SKEW_S).contains(&observed) {
+        return Err("The created branch observation is not from this attempt".to_string());
+    }
+    let project_id = job
+        .get("project")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let policy = config::effective_project(view, config, &project_id)
+        .map(|p| crate::entities::run::V1Entity::to_v1(&p))
+        .map_err(|_| mismatch())?;
+    let policy = policy.as_object().ok_or_else(mismatch)?;
+    let entry = new_branch(policy, target).ok_or_else(mismatch)?;
+    if entry.get("from").and_then(Value::as_str) != Some(from) || default_branch_of(policy).as_deref() != Some(from) {
+        return Err(mismatch());
+    }
+    let at = support::v1_timestamp(TsUs((observed * 1_000_000.0) as i64));
+    Ok(Some((
+        project_id,
+        target.to_string(),
+        json!({"commit": commit, "observed_at": at}),
+    )))
+}
+
+/// Records a valid creation receipt of a merge result on the project's named branch (`created`), once, with the
+/// event `project.branch_created`: runs into the branch then start from it. Nothing for any other result, a project
+/// the owner does not manage here, or a branch whose creation is recorded already.
+pub fn record_branch_created(
+    ctx: &mut Ctx<'_>,
+    step: &crate::entities::step::Step,
+    result: &Map<String, Value>,
+) -> Vec<NewEvent> {
+    let Ok(Some((project_id, branch, created))) = check_branch_created(ctx.view, ctx.config, step, result, ctx.now)
+    else {
+        return Vec::new();
+    };
+    let mut definitions = match ctx.view.setting(MANAGED_PROJECTS) {
+        Some(Value::Object(map)) => map,
+        _ => return Vec::new(),
+    };
+    let Some(entry) = definitions
+        .get_mut(&project_id)
+        .and_then(|p| p.get_mut(NEW_BRANCHES_KEY))
+        .and_then(|entries| entries.get_mut(&branch))
+        .and_then(Value::as_object_mut)
+    else {
+        return Vec::new();
+    };
+    if entry.get("created").is_some_and(Value::is_object) {
+        return Vec::new();
+    }
+    let commit = created.get("commit").cloned().unwrap_or(Value::Null);
+    entry.insert("created".to_string(), created);
+    let mut events = vec![crate::entities::settings::put(
+        MANAGED_PROJECTS,
+        Value::Object(definitions),
+    )];
+    let mut data = Map::new();
+    data.insert("project_id".to_string(), json!(project_id));
+    data.insert("branch".to_string(), json!(branch));
+    data.insert("commit".to_string(), commit);
+    events.extend(crate::view::v1_event(
+        "project.branch_created",
+        data,
+        Some(step.run_id()),
+    ));
+    events
+}
+
 /// `projects._publication`: the owner's publication policy, checked against what the selected workers privately
 /// enrolled. Sets the project's merge fields, or refuses.
 ///
 /// IDEAS-01: `idea_branch` publishes like `auto_merge` (the project must be able to merge, with a publisher and
 /// enrolled destinations); its cards merge into their idea's branch and each idea opens one pull request. The idea
 /// settings ([`IDEA_SETTINGS`]) come with any mode, or alone, when they keep the mode as it is.
-fn apply_publication(draft: &Draft<'_>, project: &mut Map<String, Value>, value: &Value) -> Result<(), Rejection> {
+///
+/// NEW-TARGET-BRANCH-01: `new_branches` names merge branches that do not exist yet ([`new_branch_names`]). Each
+/// becomes a source branch and a merge branch, only when the publisher's private scope lists it, as any merge branch;
+/// `branches` keeps refusing a branch the project does not enroll. Named without a mode, the project keeps its mode,
+/// publisher and protection.
+fn apply_publication(
+    draft: &Draft<'_>,
+    project_id: &str,
+    project: &mut Map<String, Value>,
+    value: &Value,
+) -> Result<(), Rejection> {
     let Some(policy) = value.as_object().filter(|p| {
         p.keys().all(|k| {
-            matches!(k.as_str(), "mode" | "branches" | "worker_id" | "protection")
-                || IDEA_SETTINGS.contains(&k.as_str())
+            matches!(
+                k.as_str(),
+                "mode" | "branches" | "worker_id" | "protection" | NEW_BRANCHES_KEY
+            ) || IDEA_SETTINGS.contains(&k.as_str())
         })
     }) else {
         return Err(invalid("Publication accepts a mode, enrolled branches and worker"));
@@ -2354,10 +2736,31 @@ fn apply_publication(draft: &Draft<'_>, project: &mut Map<String, Value>, value:
         put_idea_settings(project, kept, auto_fix);
         return Ok(());
     }
+    // NEW-TARGET-BRANCH-01: the merge branches the owner names before they exist. Named alone, they keep the mode, the
+    // publisher and the protection the project has.
+    let named = match policy.get(NEW_BRANCHES_KEY) {
+        None => Vec::new(),
+        Some(names) => new_branch_names(draft, project_id, project, names)?,
+    };
+    let mut policy = policy.clone();
+    if !named.is_empty() && !policy.contains_key("mode") {
+        let current = crate::ideas::project_mode(&Value::Object(project.clone()));
+        policy.insert("mode".to_string(), json!(current));
+        if !policy.contains_key("worker_id") {
+            let pinned = project.get("merge_worker").cloned().unwrap_or(Value::Null);
+            policy.insert("worker_id".to_string(), pinned);
+        }
+    }
+    let policy = &policy;
     let mode = match policy.get("mode").and_then(Value::as_str) {
         Some(mode @ ("verify" | "manual_merge" | "auto_merge" | "idea_branch")) => mode,
         _ => return Err(invalid("Choose verification or merge into the task branch")),
     };
+    if mode == "verify" && !named.is_empty() {
+        return Err(invalid(
+            "New merge branches need a publication mode that merges; choose one first",
+        ));
+    }
     if mode == "verify" {
         project.insert("completion_action".to_string(), json!("verify"));
         project.insert("merge_policy".to_string(), json!("never"));
@@ -2391,14 +2794,27 @@ fn apply_publication(draft: &Draft<'_>, project: &mut Map<String, Value>, value:
                     names.push(name);
                 }
             }
-            if !names.iter().all(|b| enrolled.contains(b)) {
+            if !names.iter().all(|b| enrolled.contains(b) || named.contains(b)) {
                 return Err(invalid("Merge destinations must be enrolled source branches"));
+            }
+            // NEW-TARGET-BRANCH-01: the named new branches are merge branches too.
+            for name in &named {
+                if !names.contains(name) {
+                    names.push(name.clone());
+                }
             }
             Some(names)
         }
         Some(_) => return Err(destinations()),
         None => None,
     };
+    // NEW-TARGET-BRANCH-01: a named new branch is a source branch from here on, gated like any other by the
+    // publisher's private scope below.
+    let enrolled: Vec<String> = enrolled
+        .iter()
+        .chain(named.iter().filter(|n| !enrolled.contains(n)))
+        .cloned()
+        .collect();
     let protection = match policy.get("protection") {
         None | Some(Value::Null) => None,
         Some(Value::String(p)) if p == "strict" || p == "repository" => Some(p.as_str()),
@@ -2462,11 +2878,21 @@ fn apply_publication(draft: &Draft<'_>, project: &mut Map<String, Value>, value:
                 explicit.clone()
             }
             None => {
+                // NEW-TARGET-BRANCH-01: every named new branch must be one this publisher may publish.
+                if !named.iter().all(|b| allowed.contains(b)) {
+                    continue;
+                }
                 let prior: Vec<String> = match project.get("merge_branches").filter(|v| truthy(v)) {
                     Some(list) => support::strings(list),
                     None => allowed.clone(),
                 };
-                prior.into_iter().filter(|b| allowed.contains(b)).collect()
+                let mut kept: Vec<String> = prior.into_iter().filter(|b| allowed.contains(b)).collect();
+                for name in &named {
+                    if !kept.contains(name) {
+                        kept.push(name.clone());
+                    }
+                }
+                kept
             }
         };
         if !branches.is_empty() {
@@ -2493,6 +2919,9 @@ fn apply_publication(draft: &Draft<'_>, project: &mut Map<String, Value>, value:
         Some(b) if branches.iter().any(|x| x == b) => b.to_string(),
         _ => branches[0].clone(),
     };
+    if !named.is_empty() {
+        enroll_new_branches(project, &named)?;
+    }
     project.insert("completion_action".to_string(), json!("merge"));
     project.insert("merge_policy".to_string(), json!(policy_name));
     project.insert("merge_enabled".to_string(), json!(true));
@@ -2774,7 +3203,7 @@ pub fn create(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Decision, 
         project.insert(key.to_string(), value);
     }
     if let Some(publication) = body.get("publication") {
-        apply_publication(&d, &mut project, publication)?;
+        apply_publication(&d, &project_id, &mut project, publication)?;
     }
     let mut definitions = definitions;
     definitions.insert(project_id.clone(), Value::Object(project.clone()));
@@ -3040,7 +3469,9 @@ pub fn update(ctx: &mut Ctx<'_>, project_id: &str, body: &Map<String, Value>) ->
     // with), change nothing a running step uses.
     // IDEAS-01: nor do the idea settings, which reach the ideas and steps created after them.
     const WHILE_BUSY: [&str; 4] = ["direct_push", "idempotency_key", "timeout_s", "implement_timeout_s"];
-    let settings = |k: &str| k == "publication" && body.get(k).is_some_and(settings_only);
+    // NEW-TARGET-BRANCH-01: naming new merge branches only adds branches, as the idea settings only add settings.
+    let settings =
+        |k: &str| k == "publication" && body.get(k).is_some_and(|p| settings_only(p) || new_branches_only(p));
     if busy(d.view(), project_id) && body.keys().any(|k| !WHILE_BUSY.contains(&k.as_str()) && !settings(k)) {
         return Err(Rejection::Conflict(
             "Wait for this project's active jobs to finish before editing its setup".to_string(),
@@ -3101,7 +3532,7 @@ pub fn update(ctx: &mut Ctx<'_>, project_id: &str, body: &Map<String, Value>) ->
     }
     if let Some(publication) = body.get("publication") {
         let before = project.get("merge_worker").cloned();
-        apply_publication(&d, &mut project, publication)?;
+        apply_publication(&d, project_id, &mut project, publication)?;
         let after = project.get("merge_worker").cloned();
         repin_queued_merges(&mut d, project_id, before.as_ref(), after.as_ref());
     }
@@ -5448,6 +5879,183 @@ mod publication_tests {
             json!([{"repo": "owner/other", "branches": ["main"], "policy": "pull_request"}]),
         );
         assert!(update_publication(&mut world, &id, json!({"mode": "auto_merge", "worker_id": "any"})).is_err());
+    }
+
+    /// NEW-TARGET-BRANCH-01: a merging project whose publisher may publish `main`, `preview` and two release
+    /// branches GitHub does not have yet.
+    fn releasing(world: &mut World) -> String {
+        capable(
+            world,
+            "one",
+            json!([{"repo": "owner/repo", "branches": ["main", "preview", "releases/v1.8.0", "releases/v1.9.0"],
+                    "policy": "pull_request"}]),
+        );
+        let created = create(world, json!({"mode": "auto_merge", "branches": ["main"]})).expect("created");
+        created["project"]["id"].as_str().expect("an id").to_string()
+    }
+
+    // NEW-TARGET-BRANCH-01: the owner names a merge branch that does not exist yet: it becomes a source and a merge
+    // branch, recorded as made from the default branch and not created; the project keeps its mode and publisher, and
+    // runs into it start from the default branch until it exists. Naming it again keeps its record, and naming one is
+    // allowed while the project has work.
+    #[test]
+    fn naming_a_new_merge_branch_enrolls_it_until_it_exists() {
+        let mut world = world();
+        let id = releasing(&mut world);
+        let shown = update_publication(&mut world, &id, json!({"new_branches": ["releases/v1.8.0"]})).expect("named");
+        let policy = policy_of(&world, &id);
+        assert_eq!(
+            policy["source_sync"]["branches"],
+            json!(["main", "preview", "releases/v1.8.0"])
+        );
+        assert_eq!(policy["merge_branches"], json!(["main", "releases/v1.8.0"]));
+        assert_eq!(
+            policy["new_branches"],
+            json!({"releases/v1.8.0": {"from": "main", "created": null}})
+        );
+        assert_eq!(policy["publication"]["mode"], json!("auto_merge"));
+        assert_eq!(policy["auto_merge"], json!(true));
+        assert_eq!(policy["default_target_branch"], json!("main"));
+        assert_eq!(
+            shown["project"]["new_branches"],
+            json!([{"name": "releases/v1.8.0", "from": "main", "created": null, "exists": false}])
+        );
+        let map = policy.as_object().expect("a policy");
+        assert_eq!(new_branch_source(map, "releases/v1.8.0").as_deref(), Some("main"));
+        assert_eq!(
+            new_branch_source(map, "main"),
+            None,
+            "an existing branch starts from itself"
+        );
+        update_publication(&mut world, &id, json!({"new_branches": ["releases/v1.8.0"]})).expect("named again");
+        assert_eq!(policy_of(&world, &id)["new_branches"], policy["new_branches"]);
+        // Named while a step runs: it only adds a branch.
+        let running = crate::entities::step::Step::from_v1(
+            &json!({"id": "job", "run_id": "run", "project": id, "status": "running"}),
+        )
+        .expect("a step");
+        world.view.put(&running);
+        update_publication(&mut world, &id, json!({"new_branches": ["releases/v1.9.0"]})).expect("while busy");
+        assert_eq!(
+            policy_of(&world, &id)["merge_branches"],
+            json!(["main", "releases/v1.8.0", "releases/v1.9.0"])
+        );
+        assert!(
+            update_publication(
+                &mut world,
+                &id,
+                json!({"mode": "auto_merge", "new_branches": ["releases/v1.9.0"]})
+            )
+            .is_err(),
+            "a mode change still waits"
+        );
+        // Once GitHub lists it, it exists, whoever created it.
+        world.view.put_setting(
+            &format!("github:{id}"),
+            json!({"repo": "owner/repo", "default_branch": "main", "observed_at": "2023-11-14T22:00:00+00:00",
+                   "branches": [{"name": "main"}, {"name": "releases/v1.8.0"}]}),
+        );
+        let policy = policy_of(&world, &id);
+        let map = policy.as_object().expect("a policy");
+        assert_eq!(new_branch_source(map, "releases/v1.8.0"), None);
+        assert_eq!(new_branch_source(map, "releases/v1.9.0").as_deref(), Some("main"));
+        let listed = list(&world.view, &world.config, world.now, false);
+        assert_eq!(listed["projects"][0]["new_branches"][0]["exists"], json!(true));
+        assert_eq!(listed["projects"][0]["new_branches"][1]["exists"], json!(false));
+    }
+
+    // NEW-TARGET-BRANCH-01: every place that chooses a run's source starts a run into a named branch that does not
+    // exist yet from the default branch, and from the branch itself once it exists; a record whose source is no longer
+    // the default branch redirects nothing.
+    #[test]
+    fn every_source_selection_starts_a_missing_new_branch_from_the_default_branch() {
+        let policy = json!({"github_repo": "owner/repo", "default_branch": "main",
+            "source_sync": {"remote": "origin", "branches": ["main", "releases/v1.8.0"], "default_branch": "main"},
+            "new_branches": {"releases/v1.8.0": {"from": "main", "created": null}}});
+        let run = json!({"target_branch": "releases/v1.8.0"});
+        let sources = |policy: &Value| {
+            let run_map = run.as_object().expect("a run");
+            let policy_map = policy.as_object().expect("a policy");
+            [
+                crate::sched::workspace::select_source(policy, &run).expect("sched"),
+                crate::pipeline::select_source(policy, run_map)
+                    .expect("pipeline")
+                    .expect("a source"),
+                Value::Object(
+                    crate::board::deps::select_source(policy_map, run_map)
+                        .expect("board")
+                        .expect("a source"),
+                ),
+            ]
+            .map(|source| source["branch"].as_str().unwrap_or_default().to_string())
+        };
+        assert_eq!(sources(&policy), ["main", "main", "main"]);
+        let mut created = policy.clone();
+        created["new_branches"]["releases/v1.8.0"]["created"] =
+            json!({"commit": "c".repeat(40), "observed_at": "2023-11-14T22:00:00+00:00"});
+        let named = "releases/v1.8.0";
+        assert_eq!(sources(&created), [named, named, named]);
+        let mut observed = policy.clone();
+        observed["new_branches"]["releases/v1.8.0"][OBSERVED_KEY] = json!(true);
+        assert_eq!(sources(&observed), [named, named, named]);
+        let mut other_default = policy.clone();
+        other_default["new_branches"]["releases/v1.8.0"]["from"] = json!("trunk");
+        assert_eq!(sources(&other_default), [named, named, named]);
+    }
+
+    // NEW-TARGET-BRANCH-01: a new merge branch has a valid name that is not the default branch, an idea or task branch
+    // or an enrolled branch, and the publisher's private scope must list it; `branches` still refuses a branch the
+    // project does not enroll, and a project that only verifies names none.
+    #[test]
+    fn a_new_merge_branch_is_refused_unless_it_is_a_new_publishable_name() {
+        let mut world = world();
+        let id = releasing(&mut world);
+        let refused = |world: &mut World, publication: Value| {
+            let before = policy_of(world, &id);
+            let refusal = update_publication(world, &id, publication).expect_err("refused");
+            assert_eq!(policy_of(world, &id), before, "a refused change changes nothing");
+            match refusal {
+                Rejection::BadRequest(text) => text,
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        assert!(refused(&mut world, json!({"new_branches": ["main"]})).contains("default branch"));
+        assert!(refused(&mut world, json!({"new_branches": ["kordlet/ideas/csv"]})).contains("idea or task branch"));
+        assert!(refused(&mut world, json!({"new_branches": ["codex/kordlet/run-1"]})).contains("idea or task branch"));
+        assert!(refused(&mut world, json!({"new_branches": ["preview"]})).contains("already an enrolled branch"));
+        for bad in [
+            json!(["releases/../v1"]),
+            json!(["-releases"]),
+            json!([""]),
+            json!([]),
+            json!("releases/v1.8.0"),
+        ] {
+            refused(&mut world, json!({"new_branches": bad}));
+        }
+        assert_eq!(
+            refused(&mut world, json!({"new_branches": ["releases/v2.0.0"]})),
+            "No fresh selected worker is privately authorized to publish this repository, destination and policy"
+        );
+        assert_eq!(
+            refused(
+                &mut world,
+                json!({"mode": "auto_merge", "branches": ["releases/v1.8.0"]})
+            ),
+            "Merge destinations must be enrolled source branches"
+        );
+        // Named with the branches it publishes into, it may be among them.
+        update_publication(
+            &mut world,
+            &id,
+            json!({"mode": "auto_merge", "branches": ["releases/v1.8.0"], "new_branches": ["releases/v1.8.0"]}),
+        )
+        .expect("named and chosen");
+        assert_eq!(policy_of(&world, &id)["merge_branches"], json!(["releases/v1.8.0"]));
+        update_publication(&mut world, &id, json!({"mode": "verify"})).expect("verify");
+        assert_eq!(
+            refused(&mut world, json!({"new_branches": ["releases/v1.9.0"]})),
+            "New merge branches need a publication mode that merges; choose one first"
+        );
     }
 
     // PUBLISHER-ANY-01: a project without a pinned publisher is ready when one selected machine that may publish its

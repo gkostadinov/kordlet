@@ -692,6 +692,16 @@ pub fn site_matches(pattern: &str, target: &str) -> bool {
     }
 }
 
+// --- NEW-TARGET-BRANCH-01: a merge branch the owner named before it exists -------------------------------------------
+
+/// The key of a merge step whose target branch the owner named for the project before it existed: the branch it is
+/// created from (the project's default branch). The publishing worker creates the target at that branch's head, only
+/// when it is still missing, before it publishes.
+pub const CREATE_TARGET_FROM_KEY: &str = "create_target_from";
+/// The key of a merge result's receipt of the created target branch: `{target_branch, from_branch, commit,
+/// observed_at, verified_via}`, read back through the GitHub API.
+pub const BRANCH_CREATED_KEY: &str = "branch_created";
+
 // --- IDEAS-01: publishing an idea ------------------------------------------------------------------------------------
 
 /// The `publish_mode` of a merge step of a card of an idea: its tested work goes straight into the idea branch.

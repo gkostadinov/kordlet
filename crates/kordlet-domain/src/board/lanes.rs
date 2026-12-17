@@ -614,6 +614,16 @@ fn merge(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) -
     if let Some(branch) = &branch {
         job.insert(PUBLICATION_BRANCH_KEY.to_string(), json!(branch));
     }
+    // NEW-TARGET-BRANCH-01: a plain merge into a merge branch the owner named, before it exists, creates it from the
+    // default branch's head first; the worker does that only for a branch still missing, and never moves one.
+    if !pr_only
+        && mode.is_none()
+        && let Some(from) = target
+            .as_str()
+            .and_then(|t| crate::projects::new_branch_source(&project, t))
+    {
+        job.insert(kordlet_types::link::CREATE_TARGET_FROM_KEY.to_string(), json!(from));
+    }
     let mut requirements = job
         .get("requirements")
         .and_then(Value::as_object)
@@ -1068,13 +1078,15 @@ fn to_stage(seams: &dyn Seams, work: &mut Work<'_, '_>, card_id: &str, lane: &st
             // EMPTY-TARGET-PR-01: a card without a target opens its pull request into the branch its source came from,
             // which must exist as a target would; when that branch is unknown, `merge_reason` says so below.
             // IDEAS-01: a live idea branch need not exist on GitHub yet: the first card's publication creates it.
+            // NEW-TARGET-BRANCH-01: nor a merge branch the owner named before it existed: the merge creates it.
             let checked = if target.is_empty() {
                 let policy = completion::project_of(work, &raw)?;
                 crate::publication::authority::pull_request_base(&Value::Object(policy), &Value::Object(run.clone()))
-            } else if crate::ideas::is_idea_branch(&completion::project_of(work, &raw)?, &target) {
-                None
             } else {
-                Some(target)
+                let policy = completion::project_of(work, &raw)?;
+                let created_by_merge = crate::ideas::is_idea_branch(&policy, &target)
+                    || crate::projects::new_branch_source(&policy, &target).is_some();
+                (!created_by_merge).then_some(target)
             };
             if let Some(target) = checked {
                 let verified = branches.get("available") == Some(&json!(true))
@@ -1630,6 +1642,79 @@ mod tests {
         );
         assert_eq!(w.fake.called("finish:blocked:Some(MergeProofMissing)"), 1);
         assert_ne!(w.card(&id)["lane"], "done");
+    }
+
+    // NEW-TARGET-BRANCH-01: a card into a release branch the owner named before it existed starts from the default
+    // branch, reaches Done without GitHub listing the branch, and its merge step creates the branch from the default
+    // branch; once the branch exists, a card into it starts from it and its merge creates nothing.
+    #[test]
+    fn a_card_into_a_new_branch_starts_from_the_default_branch_and_its_merge_creates_it() {
+        let mut w = World::new();
+        w.set_policy("default_branch", json!("main"));
+        w.set_policy("merge_branches", json!(["main", "releases/v1.8.0"]));
+        w.set_policy(
+            "source_sync",
+            json!({"remote": "origin", "branches": ["main", "releases/v1.8.0"], "default_branch": "main"}),
+        );
+        w.set_policy(
+            "new_branches",
+            json!({"releases/v1.8.0": {"from": "main", "created": null}}),
+        );
+        let to_done = |w: &mut World| {
+            let card = w
+                .create(
+                    json!({"description": "Add CSV export", "autopilot": false, "lane": "plan",
+                    "target_branch": "releases/v1.8.0", "publish_mode": "per_card"}),
+                )
+                .expect("card");
+            let id = id_of(&card);
+            w.plan("claude");
+            w.mv(&id, "implement").expect("implement");
+            let job = w.claim().expect("implement step");
+            w.finish(&job, true, "Finished", json!({}));
+            w.mv(&id, "test").expect("test");
+            let job = w.claim().expect("test step");
+            w.finish(
+                &job,
+                true,
+                "Finished",
+                json!({"commands": [{"argv": ["python3", "-m", "unittest"], "returncode": 0}]}),
+            );
+            w.mv(&id, "review").expect("review");
+            let job = w.claim().expect("review step");
+            w.finish(&job, true, "{\"approved\":true,\"summary\":\"Reviewed\"}", json!({}));
+            let run_id = run_of(w, &id);
+            (id, run_id)
+        };
+        let (id, run_id) = to_done(&mut w);
+        assert_eq!(
+            w.run_doc(&run_id)["source_context"],
+            json!({"github_repo": "owner/repo", "branch": "main"}),
+            "the run starts from the branch the new one is made from"
+        );
+        assert_eq!(w.run_doc(&run_id)["target_branch"], "releases/v1.8.0");
+        // GitHub does not list the branch: Done still merges, and the merge creates it.
+        w.observe_branches(&["main"]);
+        let merging = w.mv(&id, "done").expect("done");
+        is(&merging, "status", json!("merging"));
+        let job = w.claim().expect("merge step");
+        assert_eq!(job["target_branch"], "releases/v1.8.0");
+        assert_eq!(job[kordlet_types::link::CREATE_TARGET_FROM_KEY], "main");
+
+        // Created: the next card starts from the branch itself and its merge creates nothing.
+        w.set_policy(
+            "new_branches",
+            json!({"releases/v1.8.0": {"from": "main", "created": {"commit": BASE, "observed_at": "2023-11-14T22:00:00+00:00"}}}),
+        );
+        let (second, second_run) = to_done(&mut w);
+        assert_eq!(
+            w.run_doc(&second_run)["source_context"],
+            json!({"github_repo": "owner/repo", "branch": "releases/v1.8.0"})
+        );
+        w.observe_branches(&["main", "releases/v1.8.0"]);
+        w.mv(&second, "done").expect("done");
+        let job = w.claim().expect("merge step");
+        assert!(job.get(kordlet_types::link::CREATE_TARGET_FROM_KEY).is_none());
     }
 
     #[test]

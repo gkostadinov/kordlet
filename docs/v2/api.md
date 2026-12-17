@@ -86,6 +86,13 @@ shows of the idea branch in `data.idea_pull_request`: its open pull request (`pr
 when the branch is at the tested head, that `head`, which the controller records as the idea's head (IDEAS-FIX-05).
 The receipts and the controller's reading of the pull request are in [ideas](ideas.md#worker-contract).
 
+**New merge branches (NEW-TARGET-BRANCH-01).** A project's `publication.new_branches` names merge branches GitHub
+does not have yet; the project shows them as `new_branches: [{name, from, created, exists}]`. A merge step into one
+that does not exist yet carries `create_target_from` (the default branch); the worker creates the branch there
+before it publishes and reports `data.branch_created` `{target_branch, from_branch, commit, observed_at,
+verified_via}`, which the controller records on the project (journal kind `project.branch_created`). See
+[kanban](../kanban.md#a-merge-branch-that-does-not-exist-yet).
+
 ## Computer-use requests
 
 ### Advisory session screenshots (COMPUTER-USE-EVIDENCE-01)
