@@ -12,6 +12,9 @@ use crate::engine::{Ctx, Decision, Rejection};
 pub enum Cmd {
     /// `POST /api/v1/runs/<id>/cancel`.
     Cancel { run_id: String },
+    /// `POST /api/v1/runs/<id>/restart-step` (RESTART-STEP-01): restart a running agent step on the current execution
+    /// settings, keeping its work.
+    RestartStep { run_id: String, body: Map<String, Value> },
     /// `POST /api/v1/runs/<id>/retry`.
     Retry { run_id: String, body: Map<String, Value> },
     /// `POST /api/v1/runs/<id>/repair`.
@@ -54,6 +57,7 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             let run = ctx.view.run(&run_id).ok_or(Rejection::NotFound)?;
             crate::operator::cancel(ctx, &run)
         }
+        Cmd::RestartStep { run_id, body } => crate::operator::restart_step(ctx, &run_id, &body),
         Cmd::Retry { run_id, body } => crate::operator::retry(ctx, &run_id, &body),
         Cmd::Repair { run_id, body } => crate::operator::repair(ctx, &run_id, &body),
         Cmd::Control { body } => crate::operator::control(ctx, &body),

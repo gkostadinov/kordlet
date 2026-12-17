@@ -113,6 +113,21 @@ export async function cancelRun(runId, { card = null } = {}) {
   } catch (error) { toast(error.message, 'error'); return false; }
 }
 
+/**
+ * RESTART-STEP-01: restart a running agent step on the current execution settings, keeping its work
+ * (POST /runs/<id>/restart-step). The step goes back to the queue once its agent has stopped and saved its work.
+ */
+export async function restartStep(runId, step, { card = null } = {}) {
+  try {
+    const result = await post('/runs/' + encodeURIComponent(runId) + '/restart-step', { job_id: step.id });
+    toast(result?.already ? 'This step is already restarting.'
+      : 'Restart requested. The step keeps its work and starts again on the current settings once its agent stops.', 'success', { timeout: 9000 });
+    loadBoard(); loadRun(runId);
+    if (card) await loadCard(card.id).catch(() => null);
+    return true;
+  } catch (error) { toast(error.message, 'error'); return false; }
+}
+
 export async function deleteCard(card) {
   try {
     const result = await keyed('delete', card.id, (idempotency_key) => post('/cards/' + encodeURIComponent(card.id) + '/delete', { idempotency_key }));

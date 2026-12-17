@@ -11,7 +11,8 @@
 //! a controller during the swap ([`requeue_after_flip`]): v1 fails such a step after its own crash too, but a flip is
 //! planned and must not fail work. Then a computer-use step whose worker's screen guard stopped or refused its session
 //! goes back to the queue to wait for the screen ([`requeue_for_screen`]): the owner using their own screen is not a
-//! failure of the work.
+//! failure of the work. First of all, an agent step the owner restarted on the current settings goes back to the queue
+//! from the checkpoint its worker kept ([`requeue_for_restart`]).
 
 use kordlet_types::{EntityKind, NewEvent, TsUs};
 use serde_json::{Map, Value, json};
@@ -706,13 +707,178 @@ pub fn requeue_for_computer_use(ctx: &mut Ctx<'_>, run: &mut Row, job: &mut Row)
     Some(out)
 }
 
+/// RESTART-STEP-01: the step field the owner's restart writes on a running agent step (`operator::restart_step`):
+/// `{"attempt", "at", "actor", "worker_id", "harness", "next_harness"}`, and `from`, the checkpoint an implementation
+/// was given ([`checkpoint_of`]). It applies only to the attempt it names ([`restart_pending`]), so one left on the
+/// step never touches a later attempt; the requeue it leads to removes it.
+pub const RESTART_REQUESTED: &str = "restart_requested";
+
+/// RESTART-STEP-01: the checkpoint an implementation's next claim continues from (`sched::workspace`): the `data.git`
+/// of its failed result when that carries a bundle. `None` for another stage, a success or a result with no bundle.
+pub fn checkpoint_of(job: &Row) -> Option<Value> {
+    let result = job.get("result").as_object()?;
+    let git = result.get("data").and_then(|d| d.get("git"))?;
+    let bundle = git.get("bundle").filter(|b| crate::entities::run::truthy(b));
+    (job.str("stage") == "implement" && result.get("ok") == Some(&Value::Bool(false)) && bundle.is_some())
+        .then(|| git.clone())
+}
+
+/// RESTART-STEP-01: the `attempt_history` reason of an attempt stopped for the owner's restart; such an attempt spends
+/// none of the step's attempts (`operator::free_requeues`).
+pub const OWNER_RESTART: &str = "owner_restart";
+
+/// RESTART-STEP-01: the stages the owner may restart: the agent steps, which publish nothing. A test, a merge, a deploy
+/// and an answer are not restarted.
+pub const RESTARTABLE_STAGES: [&str; 3] = kordlet_types::link::RESTARTABLE_STAGES;
+
+/// RESTART-STEP-01: whether the owner asked the step's current attempt to restart: [`RESTART_REQUESTED`] names that
+/// attempt. The step's status is not read: a heartbeat asks for it only on a running step, a completion after it.
+pub fn restart_requested(job: &Value) -> bool {
+    let attempt = job.get("attempt").and_then(Value::as_i64).unwrap_or(0);
+    attempt > 0
+        && job
+            .get(RESTART_REQUESTED)
+            .and_then(|r| r.get("attempt"))
+            .and_then(Value::as_i64)
+            == Some(attempt)
+}
+
+/// RESTART-STEP-01: whether a worker holding the step must stop its attempt for a restart: the step runs and the owner
+/// asked its current attempt to restart ([`restart_requested`]). Heartbeat and transcript answers carry it as
+/// `kordlet_types::link::RESTART_KEY`.
+pub fn restart_pending(job: &Value) -> bool {
+    job.get("status").and_then(Value::as_str) == Some("running") && restart_requested(job)
+}
+
+/// RESTART-STEP-01: what the card says while a restarted step waits to run again.
+pub fn restart_message(stage: &str) -> String {
+    let name = match stage {
+        "plan" => "the plan",
+        "implement" => "the implementation",
+        "review" => "the review",
+        _ => "the step",
+    };
+    if stage == "implement" {
+        format!("Restarting {name} on the current settings; its work is kept")
+    } else {
+        format!("Restarting {name} on the current settings")
+    }
+}
+
+/// RESTART-STEP-01: an agent step the owner restarted (`operator::restart_step`) whose worker stopped the attempt and
+/// kept its work (`kordlet_types::link::RESTART_ERROR`: an implementation's unfinished work committed and uploaded as
+/// the result's `data.git` checkpoint) goes back to the queue without spending an attempt, so its next claim reads the
+/// current effective profile (a machine's model the owner changed on the Machines page, say).
+///
+/// As [`requeue_for_screen`]: the result, and with it the checkpoint, is kept (an implementation's next attempt
+/// continues on top of it, as after a timeout: `sched::workspace`); dependencies are kept; the lease, routing and
+/// dispatch block are cleared; the attempt is recorded in `attempt_history` with the reason [`OWNER_RESTART`], the
+/// profile it ran on and its checkpoint, and does not count against `max_attempts`, which rises by one (its number is
+/// not reused). The harness stays the step's unless the request named the one the owner pinned on the card since. No
+/// recovery and no repair run; the run keeps its status and its summary says the step restarts; `job.restart_queued`
+/// shows it on the timeline.
+///
+/// `None` (routed as before) when the request is not for this attempt, when the worker answered anything else (the
+/// session ended on its own, or the work could not be kept), and for a step whose outcome may be outside already
+/// ([`may_have_published`]) or that is not an agent step ([`RESTARTABLE_STAGES`]): such a step is never restarted.
+pub fn requeue_for_restart(ctx: &mut Ctx<'_>, run: &mut Row, job: &mut Row) -> Option<Vec<NewEvent>> {
+    let request = job.get(RESTART_REQUESTED).as_object().cloned()?;
+    let prior = job.get("result").as_object().cloned().unwrap_or_default();
+    let stage = job.str("stage").to_string();
+    if !restart_requested(&job.value())
+        || g(&prior, "error").as_str() != Some(kordlet_types::link::RESTART_ERROR)
+        || !RESTARTABLE_STAGES.contains(&stage.as_str())
+        || may_have_published(job)
+    {
+        return None;
+    }
+    let message = restart_message(&stage);
+    // An implementation stopped before it had work of its own to keep continues from the checkpoint it was given.
+    let mut kept = prior.clone();
+    if checkpoint_of(job).is_none()
+        && let Some(from) = request
+            .get("from")
+            .filter(|f| f.get("bundle").is_some_and(crate::entities::run::truthy))
+    {
+        let mut data = g(&kept, "data").as_object().cloned().unwrap_or_default();
+        data.insert("git".into(), from.clone());
+        kept.insert("data".into(), Value::Object(data));
+    }
+    let mut previous = Map::new();
+    for key in ["worker_id", "machine", "harness", "attempt"] {
+        previous.insert(key.into(), job.get(key).clone());
+    }
+    previous.insert("reason".into(), json!(OWNER_RESTART));
+    previous.insert("message".into(), json!(message));
+    previous.insert("requested_at".into(), g(&request, "at").clone());
+    // What the stopped attempt ran on: the next claim reads the profile in force then.
+    previous.insert("profile".into(), job.get("harness_profile").clone());
+    previous.insert("summary".into(), json!(py::clip(&py::str(g(&prior, "summary")), 4000)));
+    previous.insert("session_id".into(), g(&prior, "session_id").clone());
+    let checkpoint = kept.get("data").and_then(|d| d.get("git")).cloned();
+    let head = checkpoint
+        .as_ref()
+        .and_then(|c| c.get("head"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    previous.insert("checkpoint".into(), checkpoint.unwrap_or(json!({})));
+    previous.insert("result".into(), Value::Object(prior.clone()));
+    let mut history = job.get("attempt_history").as_array().cloned().unwrap_or_default();
+    history.push(Value::Object(previous));
+    job.set("attempt_history", Value::Array(history));
+    if let Some(max) = job.get("max_attempts").as_i64() {
+        job.set("max_attempts", json!(max + 1));
+    }
+    let harness = job.get("harness").clone();
+    if let Some(next) = request
+        .get("next_harness")
+        .and_then(Value::as_str)
+        .filter(|h| !h.is_empty())
+    {
+        job.set("harness", json!(next));
+    }
+    if kept != prior {
+        job.set("result", Value::Object(kept));
+    }
+    job.pop("result_hash");
+    job.pop(RESTART_REQUESTED);
+    crate::operator::requeue(job);
+    for key in [
+        "started_at",
+        "completed_at",
+        "routing_pending",
+        "dispatch_blocked",
+        "dispatch_reason",
+        "dispatch_message",
+    ] {
+        job.pop(key);
+    }
+    let mut out = Vec::new();
+    job.put(&mut out);
+    run.set("summary", json!(message));
+    run.set("updated_at", json!(v1_now(ctx.now)));
+    run.put(&mut out);
+    event(
+        &mut out,
+        "job.restart_queued",
+        json!({"job_id": job.id(), "stage": stage, "attempt": job.get("attempt"), "reason": OWNER_RESTART,
+               "message": message, "harness": harness, "next_harness": job.get("harness"), "checkpoint_head": head}),
+        Some(run.id()),
+    );
+    Some(out)
+}
+
 /// v1 `_failure` (`controller.py:2033-2123`). The view must already hold the step's failure.
 ///
-/// `RoleRouting`: a routed step's outcome is recorded last (`routing_policy::outcome_event`), except for a carried
-/// step requeued after a flip ([`requeue_after_flip`]), a step requeued for the screen ([`requeue_for_screen`]) and a
-/// step requeued because its computer-use request was not settled ([`requeue_for_computer_use`]): the flip, the
-/// owner's use of the screen or a waiting app approval, not the route, ended that attempt.
+/// `RoleRouting`: a routed step's outcome is recorded last (`routing_policy::outcome_event`), except for a step the
+/// owner restarted ([`requeue_for_restart`]), a carried step requeued after a flip ([`requeue_after_flip`]), a step
+/// requeued for the screen ([`requeue_for_screen`]) and a step requeued because its computer-use request was not
+/// settled ([`requeue_for_computer_use`]): the owner, the flip, the owner's use of the screen or a waiting app approval,
+/// not the route, ended that attempt.
 pub fn on_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Vec<NewEvent> {
+    if let Some(events) = requeue_for_restart(ctx, &mut Row::of_run(run), &mut Row::of_step(step)) {
+        return events;
+    }
     if let Some(events) = requeue_after_flip(ctx, &mut Row::of_run(run), &mut Row::of_step(step)) {
         return events;
     }
@@ -2343,5 +2509,407 @@ mod tests {
             Err(Rejection::BadRequest("Project is not enrolled".into()))
         );
         assert!(on_failure(&mut world.ctx(), &stray, &step).is_empty());
+    }
+
+    // ------------------------------------------------------------------------------------- RESTART-STEP-01
+
+    const SHA: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    /// A run at its implementation, and the worker `alpha` that may take it and registered the restart capability.
+    fn at_implement(world: &mut World) -> (String, String) {
+        let run_id = world.submit(json!({})).unwrap()["id"].as_str().unwrap().to_string();
+        world.plan(&run_id, one_task());
+        let doc = json!({"id": "alpha", "machine": "host-a", "harnesses": ["codex", "claude"], "projects": ["demo"],
+            "capacity": 1, "registered_at": "2023-11-14T22:00:00+00:00",
+            "capabilities": ["git-bundle-v1", kordlet_types::link::RESTART_CAPABILITY]});
+        world.view.put(&crate::entities::worker::Worker::from_v1(&doc).unwrap());
+        world.view.seen.insert("alpha".to_string(), world.now);
+        let code = world.step_of(&run_id, "implement");
+        (run_id, code.id().to_string())
+    }
+
+    /// `alpha` claims an agent step: the router is asked through a ticket and answers `alpha` with the step's harness.
+    fn claim_routed(world: &mut World) -> Value {
+        let take = |world: &mut World, ticket: Option<String>| {
+            let cmd = crate::command::worker::Cmd::Claim {
+                worker_id: "alpha".into(),
+                interactive: false,
+                ticket,
+            };
+            world.decide(crate::engine::Command::Worker(cmd)).expect("claim").reply
+        };
+        let ticket = match take(world, None) {
+            crate::reply::Reply::Claim { job: Some(job) } => return job,
+            crate::reply::Reply::ClaimPending { ticket } => ticket,
+            other => panic!("no job claimed: {other:?}"),
+        };
+        let answer = json!({"worker_id": "alpha", "harness": "codex", "source": "router", "usage": {}});
+        world
+            .decide(crate::engine::Command::Worker(
+                crate::command::worker::Cmd::RouteAnswered {
+                    ticket: ticket.clone(),
+                    answer,
+                },
+            ))
+            .expect("route answered");
+        match take(world, Some(ticket)) {
+            crate::reply::Reply::Claim { job: Some(job) } => job,
+            other => panic!("no job claimed: {other:?}"),
+        }
+    }
+
+    /// The owner sets the Codex model of `alpha` on the Machines page.
+    fn codex_model(world: &mut World, model: &str) {
+        let body = json!({"profiles": {"codex": {"model": model}}});
+        world
+            .decide(crate::engine::Command::Operator(
+                crate::command::operator::Cmd::SetNodeProfile {
+                    node_id: "alpha".into(),
+                    body: body.as_object().cloned().unwrap(),
+                },
+            ))
+            .expect("node profile");
+    }
+
+    fn restart(world: &mut World, run_id: &str, body: Value) -> Result<Value, Rejection> {
+        let decision = world.decide(crate::engine::Command::Operator(
+            crate::command::operator::Cmd::RestartStep {
+                run_id: run_id.into(),
+                body: body.as_object().cloned().unwrap(),
+            },
+        ))?;
+        match decision.reply {
+            crate::reply::Reply::V1(value) => Ok(value),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The worker's heartbeat for its claimed `job`; answers the controller's reply.
+    fn heartbeat(world: &mut World, job: &Value) -> Value {
+        let body = json!({"job_id": job["id"], "lease_token": job["lease_token"]});
+        let decision = world
+            .decide(crate::engine::Command::Worker(crate::command::worker::Cmd::Heartbeat {
+                worker_id: "alpha".into(),
+                body: body.as_object().cloned().unwrap(),
+            }))
+            .expect("heartbeat");
+        match decision.reply {
+            crate::reply::Reply::V1(value) => value,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// What a worker answers for an implementation the owner's restart stopped: its unfinished work committed at
+    /// `head` and uploaded as the bundle artifact `art-<n>` (recorded as the upload route records it).
+    fn restarted(world: &mut World, run_id: &str, n: u32, head: &str) -> Value {
+        let id = format!("art-{n}");
+        let meta = json!({"id": id, "run_id": run_id, "sha256": SHA, "kind": "git_bundle"});
+        world.apply(&[crate::view::fields_set(
+            crate::pipeline::ARTIFACT_KIND,
+            &id,
+            meta.as_object().cloned().unwrap(),
+            Vec::new(),
+        )]);
+        json!({"ok": false, "error": kordlet_types::link::RESTART_ERROR,
+               "summary": "Stopped to restart on the current settings; the unfinished work is kept.",
+               "data": {"git": {"base_commit": A40, "head": head,
+                                "bundle": {"id": id, "sha256": SHA, "head": head, "base_commit": A40}},
+                        "restart": {"kept": true}}})
+    }
+
+    /// The attempts a step has used: its claims but the ones given back for free (`operator::free_requeues`).
+    fn spent(doc: &Value) -> i64 {
+        doc["attempt"].as_i64().unwrap_or(0) - crate::operator::free_requeues(doc.as_object().unwrap())
+    }
+
+    // RESTART-STEP-01: the owner changed the machine's Codex model while an implementation ran on the old one. The
+    // owner's restart keeps the step running and asks its worker (in the heartbeat's answer) to stop; the worker keeps
+    // the unfinished work as a checkpoint and answers the restart. The step goes back to the queue without spending an
+    // attempt, with no recovery or repair, and its next claim runs on the new model, with the same harness, on top of
+    // the checkpoint, having used as many attempts as the stopped one had.
+    #[test]
+    fn a_restarted_implementation_comes_back_from_its_checkpoint_on_the_new_profile_without_spending_an_attempt() {
+        let mut world = World::new();
+        let (run_id, code) = at_implement(&mut world);
+        codex_model(&mut world, "gpt-6.1-sol");
+        let job = claim_routed(&mut world);
+        assert_eq!((job["id"].as_str(), &job["attempt"]), (Some(code.as_str()), &json!(1)));
+        assert_eq!(job["harness_profile"]["model"], json!("gpt-6.1-sol"));
+        let before = world.view.step(&code).unwrap().to_v1();
+        assert_eq!(spent(&before), 1);
+        assert!(
+            heartbeat(&mut world, &job).get("restart").is_none(),
+            "nothing asked yet"
+        );
+
+        codex_model(&mut world, "gpt-6.3-astra");
+        let reply = restart(&mut world, &run_id, json!({})).expect("restart");
+        assert_eq!(
+            (
+                &reply["ok"],
+                &reply["job_id"],
+                &reply["next_harness"],
+                &reply["attempt"]
+            ),
+            (&json!(true), &json!(code), &json!("codex"), &json!(1))
+        );
+        let asked = world.view.step(&code).unwrap().to_v1();
+        assert_eq!(
+            asked["status"],
+            json!("running"),
+            "the step runs until its worker stops it"
+        );
+        assert_eq!(asked[RESTART_REQUESTED]["attempt"], json!(1));
+        let beat = heartbeat(&mut world, &job);
+        assert_eq!((&beat["restart"], &beat["cancelled"]), (&json!(true), &json!(false)));
+        assert_eq!(
+            restart(&mut world, &run_id, json!({"job_id": code})).unwrap()["already"],
+            json!(true),
+            "a repeat changes nothing"
+        );
+
+        let status = world.run(&run_id).to_v1()["status"].clone();
+        let answer = restarted(&mut world, &run_id, 1, B40);
+        let events = complete(&mut world, &job, answer);
+        let queued = events
+            .iter()
+            .find(|e| e.event.kind_name() == "job.restart_queued")
+            .unwrap_or_else(|| panic!("{:?}", kinds(&events)));
+        assert_eq!(
+            queued.event.payload()["data"],
+            json!({"job_id": code, "stage": "implement", "attempt": 1, "reason": OWNER_RESTART,
+                   "message": "Restarting the implementation on the current settings; its work is kept",
+                   "harness": "codex", "next_harness": "codex", "checkpoint_head": B40})
+        );
+        assert!(
+            !kinds(&events)
+                .iter()
+                .any(|k| k.starts_with("recovery.") || k.starts_with("repair.") || k == "job.failover_queued"),
+            "no recovery, repair or failover: {:?}",
+            kinds(&events)
+        );
+        let requeued = world.view.step(&code).unwrap().to_v1();
+        assert_eq!(requeued["status"], json!("queued"));
+        assert_eq!(requeued["harness"], json!("codex"), "the same harness");
+        assert_eq!(
+            requeued["max_attempts"],
+            json!(before["max_attempts"].as_i64().unwrap() + 1)
+        );
+        assert!(requeued.get(RESTART_REQUESTED).is_none(), "the request is spent");
+        assert_eq!(
+            (
+                &requeued["worker_id"],
+                &requeued["lease_token"],
+                &requeued["lease_until"]
+            ),
+            (&Value::Null, &Value::Null, &Value::Null)
+        );
+        let last = requeued["attempt_history"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(
+            (
+                &last["reason"],
+                &last["attempt"],
+                &last["profile"]["model"],
+                &last["checkpoint"]["head"]
+            ),
+            (&json!(OWNER_RESTART), &json!(1), &json!("gpt-6.1-sol"), &json!(B40))
+        );
+        let run = world.run(&run_id).to_v1();
+        assert_eq!(
+            (&run["status"], &run["summary"]),
+            (
+                &status,
+                &json!("Restarting the implementation on the current settings; its work is kept")
+            )
+        );
+
+        // The next claim reads the profile in force now and continues on top of the checkpoint.
+        let again = claim_routed(&mut world);
+        assert_eq!(
+            (again["id"].as_str(), &again["attempt"]),
+            (Some(code.as_str()), &json!(2))
+        );
+        assert_eq!(again["harness"], json!("codex"));
+        assert_eq!(again["harness_profile"]["model"], json!("gpt-6.3-astra"));
+        let bundles = again["dispatch_workspace"]["bundles"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            bundles.iter().any(|b| b["id"] == "art-1" && b["head"] == B40),
+            "the checkpoint: {}",
+            again["dispatch_workspace"]
+        );
+        let after = world.view.step(&code).unwrap().to_v1();
+        assert_eq!(spent(&after), spent(&before), "the same attempt count");
+        assert!(
+            heartbeat(&mut world, &again).get("restart").is_none(),
+            "the new attempt is not asked to stop"
+        );
+    }
+
+    // RESTART-STEP-01: a step whose outcome may be outside already (a merge, a deploy, one holding a publication) is
+    // never restarted: the owner's request is refused, and a request and a restart answer found on such a step anyway
+    // route it as before. A test, which is not an agent step, is refused too, as is a worker without the capability.
+    #[test]
+    fn a_step_that_may_have_published_is_never_restarted() {
+        let mut world = World::new();
+        let (run_id, code) = at_implement(&mut world);
+        let job = claim_routed(&mut world);
+        let mut doc = world.view.step(&code).unwrap().to_v1();
+        doc["publication_pending"] = json!({"pending": true});
+        world.view.put(&Step::from_v1(&doc).unwrap());
+        assert_eq!(
+            restart(&mut world, &run_id, json!({})),
+            Err(Rejection::Conflict(
+                "This step may have published its result, so it cannot restart before that is reconciled".into()
+            ))
+        );
+        assert!(world.view.step(&code).unwrap().to_v1().get(RESTART_REQUESTED).is_none());
+
+        // Even with a request and a restart answer on it, the step is routed as any failure, never requeued for free.
+        doc[RESTART_REQUESTED] = json!({"attempt": 1});
+        doc["result"] = restarted(&mut world, &run_id, 1, B40);
+        doc["status"] = json!("failed");
+        world.view.put(&Step::from_v1(&doc).unwrap());
+        let step = world.view.step(&code).unwrap();
+        let run = world.run(&run_id);
+        assert!(requeue_for_restart(&mut world.ctx(), &mut Row::of_run(&run), &mut Row::of_step(&step)).is_none());
+        for stage in ["merge", "deploy"] {
+            let mut merge = doc.clone();
+            merge.as_object_mut().unwrap().remove("publication_pending");
+            merge["stage"] = json!(stage);
+            world.view.put(&Step::from_v1(&merge).unwrap());
+            let step = world.view.step(&code).unwrap();
+            assert!(
+                requeue_for_restart(&mut world.ctx(), &mut Row::of_run(&run), &mut Row::of_step(&step)).is_none(),
+                "{stage}"
+            );
+            merge["status"] = json!("running");
+            world.view.put(&Step::from_v1(&merge).unwrap());
+            assert!(
+                restart(&mut world, &run_id, json!({"job_id": code})).is_err(),
+                "{stage}"
+            );
+        }
+        let _ = job;
+
+        // A test is not an agent step; and a worker that cannot keep the work is never asked.
+        let mut test = doc.clone();
+        test["stage"] = json!("test");
+        test["status"] = json!("running");
+        test.as_object_mut().unwrap().remove("publication_pending");
+        test.as_object_mut().unwrap().remove(RESTART_REQUESTED);
+        world.view.put(&Step::from_v1(&test).unwrap());
+        assert_eq!(
+            restart(&mut world, &run_id, json!({"job_id": code})),
+            Err(Rejection::Conflict(
+                "Only a running plan, implementation or review can restart; tests and publication cannot".into()
+            ))
+        );
+        test["stage"] = json!("implement");
+        world.view.put(&Step::from_v1(&test).unwrap());
+        let mut worker = world.view.worker("alpha").unwrap().to_v1();
+        worker["capabilities"] = json!(["git-bundle-v1"]);
+        world
+            .view
+            .put(&crate::entities::worker::Worker::from_v1(&worker).unwrap());
+        assert_eq!(
+            restart(&mut world, &run_id, json!({})),
+            Err(Rejection::Conflict(
+                "The worker on host-a cannot restart a step and keep its work; update it, or wait for the step to finish"
+                    .into()
+            ))
+        );
+    }
+
+    // RESTART-STEP-01: a restart applies only to the attempt it was asked for. An attempt that finished before its
+    // worker saw the request keeps its result, and one that answered anything but the restart (it failed on its own,
+    // or could not keep the work) is routed as before; a request left on the step never stops a later attempt.
+    #[test]
+    fn a_restart_applies_only_to_the_attempt_it_names() {
+        let mut world = World::new();
+        let (run_id, code) = at_implement(&mut world);
+        let job = claim_routed(&mut world);
+        restart(&mut world, &run_id, json!({})).expect("restart");
+        let mut doc = world.view.step(&code).unwrap().to_v1();
+        let run = world.run(&run_id);
+        for answer in [
+            json!({"ok": false, "error": "restart_unkept", "summary": "The restart could not keep the unfinished work"}),
+            json!({"ok": false, "error": "timeout", "summary": "timed out"}),
+        ] {
+            doc["result"] = answer;
+            doc["status"] = json!("failed");
+            world.view.put(&Step::from_v1(&doc).unwrap());
+            let step = world.view.step(&code).unwrap();
+            assert!(requeue_for_restart(&mut world.ctx(), &mut Row::of_run(&run), &mut Row::of_step(&step)).is_none());
+        }
+        doc["status"] = json!("running");
+        doc["attempt"] = json!(2);
+        assert!(!restart_pending(&doc), "a request for attempt 1 is not attempt 2's");
+        doc["attempt"] = json!(1);
+        assert!(restart_pending(&doc));
+        doc["result"] = json!({});
+        world.view.put(&Step::from_v1(&doc).unwrap());
+
+        // It finished first: the success stands and the pipeline goes on.
+        complete(
+            &mut world,
+            &job,
+            json!({"ok": true, "summary": "Implemented",
+            "data": {"git": {"base_commit": A40, "head": A40}}}),
+        );
+        assert_eq!(world.view.step(&code).unwrap().status(), Some(StepStatus::Succeeded));
+        assert!(
+            world.steps(&run_id).iter().any(|s| s.stage() == "test"),
+            "the run went on to its test"
+        );
+    }
+
+    // RESTART-STEP-01: an implementation that continued from a checkpoint and is restarted before its session kept any
+    // work of its own (the worker answers the restart with no bundle) keeps that checkpoint: the next attempt starts
+    // from it again, still without spending an attempt.
+    #[test]
+    fn a_restart_before_the_session_kept_work_keeps_the_checkpoint_it_started_from() {
+        let mut world = World::new();
+        let (run_id, code) = at_implement(&mut world);
+        let job = claim_routed(&mut world);
+        restart(&mut world, &run_id, json!({})).expect("restart");
+        let answer = restarted(&mut world, &run_id, 1, B40);
+        complete(&mut world, &job, answer);
+        let again = claim_routed(&mut world);
+        assert_eq!(again["attempt"], json!(2));
+        restart(&mut world, &run_id, json!({})).expect("restart again");
+        assert_eq!(
+            world.view.step(&code).unwrap().to_v1()[RESTART_REQUESTED]["from"]["bundle"]["id"],
+            json!("art-1")
+        );
+        let events = complete(
+            &mut world,
+            &again,
+            json!({"ok": false, "error": kordlet_types::link::RESTART_ERROR,
+                   "summary": "Stopped to restart on the current settings; the unfinished work is kept.",
+                   "data": {"restart": {"kept": false, "before_session": true}}}),
+        );
+        let queued = events
+            .iter()
+            .find(|e| e.event.kind_name() == "job.restart_queued")
+            .unwrap_or_else(|| panic!("{:?}", kinds(&events)));
+        assert_eq!(queued.event.payload()["data"]["checkpoint_head"], json!(B40));
+        let requeued = world.view.step(&code).unwrap().to_v1();
+        assert_eq!(requeued["result"]["data"]["git"]["bundle"]["id"], json!("art-1"));
+        assert_eq!(requeued["result"]["data"]["restart"]["before_session"], json!(true));
+        let third = claim_routed(&mut world);
+        assert_eq!(third["attempt"], json!(3));
+        let bundles = third["dispatch_workspace"]["bundles"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            bundles.iter().any(|b| b["id"] == "art-1"),
+            "{}",
+            third["dispatch_workspace"]
+        );
+        assert_eq!(spent(&world.view.step(&code).unwrap().to_v1()), 1);
     }
 }

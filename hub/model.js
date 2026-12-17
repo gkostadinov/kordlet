@@ -128,6 +128,35 @@ export function canStopRun(card, run = null) {
   return steps.length > 0 && !steps.some((step) => step.stage === 'merge' || step.stage === 'deploy');
 }
 
+/** RESTART-STEP-01: the stages the owner may restart: agent steps, which publish nothing. */
+export const RESTARTABLE_STAGES = ['plan', 'implement', 'review'];
+const RESTART_NOUN = { plan: 'plan', implement: 'implementation', review: 'review' };
+/** RESTART-STEP-01: the step as a restart names it ("implementation", "plan", "review"). */
+export const restartNoun = (stage) => RESTART_NOUN[stage] || 'step';
+
+/**
+ * RESTART-STEP-01: the running plan, implementation or review steps of a card's run the owner may restart on the
+ * current execution settings (POST /runs/<id>/restart-step). The controller checks again and says why it refuses.
+ */
+export function restartableSteps(card, run = null) {
+  if (!card?.run_id || card.read_only || card.deleted_at || card.lane === 'done') return [];
+  return holdingSteps(card, run).filter((step) => step?.id && step.status === 'running' && RESTARTABLE_STAGES.includes(step.stage));
+}
+
+/** RESTART-STEP-01: what the restart confirmation says about one running step. */
+export function restartStepLines(step, who = '') {
+  const stage = stageLabel(step.stage);
+  const running = stage + ' is running' + (who ? ' (' + who + ')' : '') + '.';
+  const kept = step.stage === 'implement'
+    ? 'It stops now, its unfinished changes are saved as a checkpoint, and it starts again from that checkpoint.'
+    : 'It stops now and starts again. A ' + restartNoun(step.stage) + ' changes no files, so nothing is lost.';
+  return [
+    running + ' ' + kept,
+    'The new attempt uses the current execution settings, such as a model you changed on the Machines page, with the same agent unless you pinned another one on the task. It does not use up one of the step’s attempts.',
+    'If the step finishes before its agent stops, its result is kept and it does not restart.',
+  ];
+}
+
 /** The forward-most allowed transition, i.e. the button the owner most likely wants. */
 export function primaryTransition(card) {
   const allowed = card?.available_transitions || [];

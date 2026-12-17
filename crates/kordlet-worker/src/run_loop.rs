@@ -1541,6 +1541,8 @@ impl ComputerUseAttester {
 /// A job the worker holds over link v2: from its claim until the controller acknowledged its completion.
 struct HeldJob {
     lease: Lease,
+    /// The attempt held: a `cancel` frame for another attempt of the same step is not this one's.
+    attempt: i64,
     cancel: CancelSignal,
     inbox: Arc<SteerInbox>,
     posting: Arc<AtomicBool>,
@@ -1676,6 +1678,7 @@ impl Linked {
             state.lease.job_id.clone(),
             HeldJob {
                 lease: state.lease.clone(),
+                attempt: state.attempt,
                 cancel: state.cancel.clone(),
                 inbox: state.inbox.clone(),
                 posting: state.posting_enabled.clone(),
@@ -1712,6 +1715,7 @@ impl Linked {
                         h.posting.store(false, Ordering::SeqCst);
                     }
                     if let Some(answer) = &a.answer {
+                        absorb_restart(&h.cancel, answer);
                         if answer.get("cancelled").is_some_and(|v| v == &Value::Bool(true)) {
                             h.cancel.cancel(CancelCause::Controller);
                         }
@@ -1787,7 +1791,8 @@ impl Linked {
         }
     }
 
-    /// A frame down that concerns a held job: `cancel` and `steer`; a `probe` goes to [`Linked::probe`].
+    /// A frame down that concerns a held job: `cancel` (a restart when it says so, RESTART-STEP-01) and `steer`; a
+    /// `probe` goes to [`Linked::probe`].
     fn apply_down(&self, frame: &DownFrame) {
         if frame.kind == "probe" {
             self.probe(frame);
@@ -1802,7 +1807,18 @@ impl Linked {
         let Some(h) = job.and_then(|j| held.get(j)) else {
             return;
         };
+        // A frame that names an attempt is about that attempt only.
+        if frame
+            .data
+            .get("attempt")
+            .and_then(Value::as_i64)
+            .is_some_and(|attempt| attempt != h.attempt)
+        {
+            return;
+        }
         match frame.kind.as_str() {
+            // RESTART-STEP-01: a cancel that says `restart` stops the job and keeps its work.
+            "cancel" if restart_asked(&frame.data) => h.cancel.cancel(CancelCause::Restart),
             "cancel" => h.cancel.cancel(CancelCause::Controller),
             "steer" => match frame.data.get("steer") {
                 Some(list) => h.inbox.offer(Some(list)),
@@ -1810,6 +1826,41 @@ impl Linked {
             },
             _ => {}
         }
+    }
+}
+
+/// RESTART-STEP-01: a restartable job the owner's restart stopped before its session ran answers the bare cancel
+/// (`error: "cancelled"`): the executor answers the restart itself once a session ran, with the work it kept. With no
+/// session there was no work to keep, so the job answers the restart, and the step goes back to the queue from the
+/// checkpoint it started from. Every other answer is left as it is.
+fn restart_before_session(job: &Job, cancel: &CancelSignal, result: JobResult) -> JobResult {
+    if cancel.cause() != Some(CancelCause::Restart)
+        || !kordlet_types::link::RESTARTABLE_STAGES.contains(&job.stage.as_str())
+        || result.extra.get("error") != Some(&json!("cancelled"))
+    {
+        return result;
+    }
+    let mut out = JobResult::failure(
+        &crate::execute::agent::restart_summary(&job.stage),
+        kordlet_types::link::RESTART_ERROR,
+    );
+    out.extra.insert(
+        "data".into(),
+        json!({"restart": {"kept": false, "before_session": true}}),
+    );
+    out
+}
+
+/// RESTART-STEP-01: whether a controller answer or a `cancel` frame asks the job to stop for the owner's restart.
+fn restart_asked(answer: &Value) -> bool {
+    answer.get(kordlet_types::link::RESTART_KEY) == Some(&Value::Bool(true))
+}
+
+/// RESTART-STEP-01: stops the job for the owner's restart when `answer` asks for it. The first cause is kept, so a
+/// cancel or a deadline that came first stays what it was.
+fn absorb_restart(cancel: &CancelSignal, answer: &Value) {
+    if restart_asked(answer) {
+        cancel.cancel(CancelCause::Restart);
     }
 }
 
@@ -1869,6 +1920,9 @@ pub fn advertise_with(
         // The deploy stage's health-only check (`execute::deploy`): the controller reads an uncertain deploy back with
         // it and never sends one to a worker without this capability.
         kordlet_types::events::effect::HEALTH_CHECK_CAPABILITY.to_string(),
+        // RESTART-STEP-01: an owner's restart stops a running agent step here and keeps its work; the controller
+        // restarts a step only on a worker that says so.
+        kordlet_types::link::RESTART_CAPABILITY.to_string(),
     ];
     if cfg.model_calls() {
         capabilities.push(kordlet_types::model_call::CAPABILITY.to_string());
@@ -1929,6 +1983,8 @@ pub struct JobState<'a> {
     posting_enabled: Arc<AtomicBool>,
     posting: Mutex<Posting>,
     refusal: Option<String>,
+    /// The attempt the claim handed out (0 when it named none).
+    attempt: i64,
     /// Link v2: the job's events, transcript and completion are journaled frames of the link's spool.
     link: Option<&'a Linked>,
 }
@@ -1985,6 +2041,7 @@ impl<'a> JobState<'a> {
             posting_enabled: Arc::new(AtomicBool::new(true)),
             posting: Mutex::new(Posting::default()),
             refusal: steer_refusal(job),
+            attempt: job.spec.get("attempt").and_then(Value::as_i64).unwrap_or(0),
             link: None,
         }
     }
@@ -2005,8 +2062,9 @@ impl<'a> JobState<'a> {
         self.sup.secrets.iter().map(String::as_str).collect()
     }
 
-    /// Absorbs `cancelled` and `steer` from a transcript reply.
+    /// Absorbs `restart`, `cancelled` and `steer` from a transcript reply.
     fn absorb(&self, reply: &Value) {
+        absorb_restart(&self.cancel, reply);
         if reply.get("cancelled").is_some_and(|v| v == &Value::Bool(true)) {
             self.cancel.cancel(CancelCause::Controller);
         }
@@ -2021,6 +2079,7 @@ impl<'a> JobState<'a> {
         if let Ok(reply) = &result {
             self.sup.heartbeat_answer(reply);
             self.inbox.offer(reply.get("steer"));
+            absorb_restart(&self.cancel, reply);
         }
         absorb_heartbeat(&self.cancel, &result);
     }
@@ -2184,6 +2243,7 @@ impl Supervisor {
             };
             let result = catch_unwind(AssertUnwindSafe(|| runner.execute(job.clone(), ctx)))
                 .unwrap_or_else(|_| JobResult::failure("The worker failed while running the job.", "runtime"));
+            let result = restart_before_session(&job, &state.cancel, result);
             // v1 posts every event before the job completes; the reporter posts what is still queued first.
             closing.store(true, Ordering::SeqCst);
             if let Some(feed) = &feed {
@@ -2721,6 +2781,7 @@ fn renew(sup: &Supervisor, linked: &Linked) {
             if let Ok(reply) = &result {
                 sup.heartbeat_answer(reply);
                 inbox.offer(reply.get("steer"));
+                absorb_restart(&cancel, reply);
             }
             absorb_heartbeat(&cancel, &result);
             // On v1 the lease is v1's: no partition grace and no suspension past the deadline this heartbeat set (or,
@@ -5425,5 +5486,70 @@ pub(crate) mod tests {
         }));
         stop.store(true, Ordering::SeqCst);
         assert_eq!(worker.join().unwrap(), ExitReason::Stopped);
+    }
+
+    // RESTART-STEP-01: a controller answer that asks for a restart stops the job with the restart's cause, unless a
+    // cause came first; a restartable job stopped before its session ran answers the restart, with no work to keep,
+    // and every other answer is left as it is. The worker says it can restart and keep the work.
+    #[test]
+    fn a_restart_answer_stops_the_job_and_one_stopped_before_its_session_answers_the_restart() {
+        let clock = ManualClock::at_secs(1_000);
+        let signal = || CancelSignal::new(clock.clone(), 1.0e12, Arc::new(AtomicBool::new(false)));
+        let cancel = signal();
+        absorb_restart(&cancel, &json!({"cancelled": false}));
+        absorb_restart(&cancel, &json!({"restart": "yes"}));
+        assert!(!cancel.is_cancelled(), "only `restart: true` asks");
+        absorb_restart(&cancel, &json!({"cancelled": false, "restart": true}));
+        assert_eq!(cancel.cause(), Some(CancelCause::Restart));
+        let first = signal();
+        first.cancel(CancelCause::Controller);
+        absorb_restart(&first, &json!({"restart": true}));
+        assert_eq!(first.cause(), Some(CancelCause::Controller), "the first cause stays");
+
+        let job = |stage: &str| {
+            Job::from_claim(json!({"id": "job-1", "stage": stage, "lease_token": "tok", "attempt": 1})).unwrap()
+        };
+        let cancelled = || JobResult::failure("Job cancelled", "cancelled");
+        let answered = restart_before_session(&job("implement"), &cancel, cancelled());
+        assert_eq!(
+            (answered.ok, answered.summary.as_str(), &answered.extra["error"]),
+            (
+                false,
+                "Stopped to restart on the current settings; the unfinished work is kept.",
+                &json!(kordlet_types::link::RESTART_ERROR)
+            )
+        );
+        assert_eq!(
+            answered.extra["data"]["restart"],
+            json!({"kept": false, "before_session": true})
+        );
+        let review = restart_before_session(&job("review"), &cancel, cancelled());
+        assert_eq!(review.summary, "Stopped to restart on the current settings.");
+        for (stage, signal, result) in [
+            ("test", &cancel, cancelled()),
+            ("implement", &cancel, JobResult::failure("timed out", "timeout")),
+            ("implement", &first, cancelled()),
+        ] {
+            let left = restart_before_session(&job(stage), signal, result);
+            assert_ne!(
+                left.extra["error"],
+                json!(kordlet_types::link::RESTART_ERROR),
+                "{stage}"
+            );
+        }
+
+        let cfg = WorkerConfig::from_toml(
+            "id = \"w\"\nmachine = \"m\"\ncontroller = \"http://127.0.0.1:8080\"\ntoken_file = \"/t\"\n\
+             state_dir = \"/s\"\nevidence_answers = true\n",
+        )
+        .unwrap();
+        let body = advertise(&cfg, &[], &[], "v", false);
+        assert!(
+            body["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(kordlet_types::link::RESTART_CAPABILITY)),
+            "{body}"
+        );
     }
 }

@@ -1749,6 +1749,11 @@ pub(crate) fn heartbeat_with(
         let step = work.with(|c| check_body(c.view, worker_id, body, now, true))?;
         let status = status_of(&step);
         result.insert("cancelled".into(), Value::Bool(status == "cancelled"));
+        // RESTART-STEP-01: the owner restarted this attempt on the current settings; its worker stops it and keeps
+        // its work. Only then is the field there, so every other answer stays v1's.
+        if crate::failure_routing::restart_pending(&Value::Object(dict(&step))) {
+            result.insert(kordlet_types::link::RESTART_KEY.into(), Value::Bool(true));
+        }
         if status == "running" {
             let until = now.0 + work.ctx.config.lease_seconds * 1_000_000;
             let lease_until_us = u64::try_from(until).unwrap_or(0);
@@ -2067,11 +2072,16 @@ pub fn transcript(ctx: &mut Ctx<'_>, worker_id: &str, body: &Map<String, Value>)
     }
     let mut decision = Decision::events(work.events);
     decision.outbox = outbox;
-    decision.reply = Reply::V1(Value::Object(obj([
+    let mut reply = obj([
         ("ok", Value::Bool(true)),
         ("cancelled", Value::Bool(status_of(&step) == "cancelled")),
         ("steer", pending_steer(&job)),
-    ])));
+    ]);
+    // RESTART-STEP-01: as in a heartbeat's answer, and only when the owner restarted the attempt.
+    if crate::failure_routing::restart_pending(&Value::Object(job)) {
+        reply.insert(kordlet_types::link::RESTART_KEY.into(), Value::Bool(true));
+    }
+    decision.reply = Reply::V1(Value::Object(reply));
     Ok(decision)
 }
 

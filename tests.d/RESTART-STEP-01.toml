@@ -1,0 +1,11 @@
+# Rust tests added by work package RESTART-STEP-01 (the owner restarts a running plan, implementation or review on the
+# current execution settings: the worker keeps the unfinished work as a checkpoint, the step is requeued without
+# spending an attempt and its next claim reads the current profile; a step that may have published never restarts),
+# per crate.
+package = "RESTART-STEP-01"
+
+[added]
+kordlet-compat-v1 = 1
+kordlet-controller = 1
+kordlet-domain = 4
+kordlet-worker = 2

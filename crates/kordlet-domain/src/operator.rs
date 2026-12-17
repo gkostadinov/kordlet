@@ -436,14 +436,16 @@ pub fn retry_group(
 
 /// The claims of a step that were given back before anything ran and so spend no attempt: a requeue after an
 /// execution-settings flip, a busy screen, or a computer-use request that could not be settled yet (an app waiting for
-/// the owner). Each keeps its number (numbers are never reused), so the attempt limit counts the others only. An entry
-/// that stands for several identical requeues says how many more in `repeats`.
+/// the owner); and an attempt the owner restarted on the current settings, whose work was kept (RESTART-STEP-01). Each
+/// keeps its number (numbers are never reused), so the attempt limit counts the others only. An entry that stands for
+/// several identical requeues says how many more in `repeats`.
 pub fn free_requeues(job: &Map<String, Value>) -> i64 {
     use crate::command::system::{COMPUTER_USE_UNSETTLED, SCREEN_UNAVAILABLE};
     let free = [
         crate::failure_routing::REQUEUED_AFTER_FLIP,
         SCREEN_UNAVAILABLE,
         COMPUTER_USE_UNSETTLED,
+        crate::failure_routing::OWNER_RESTART,
     ];
     g(job, "attempt_history")
         .as_array()
@@ -1174,6 +1176,139 @@ pub fn cancel(ctx: &mut Ctx<'_>, run: &Run) -> Result<Decision, Rejection> {
     }
     let mut decision = Decision::events(out);
     decision.reply = Reply::V1(json!({"ok": true}));
+    Ok(decision)
+}
+
+/// RESTART-STEP-01: the owner restarts a running agent step on the current execution settings and keeps its work
+/// (`POST /api/v1/runs/<id>/restart-step`, body `{"job_id"?}`; without `job_id`, the run's one running agent step).
+///
+/// The step stays running and gets [`crate::failure_routing::RESTART_REQUESTED`] for its current attempt; the worker
+/// holding it learns of it from its next heartbeat or transcript answer (or a `cancel` frame down the link), stops the
+/// session, commits an implementation's unfinished work as a checkpoint and answers
+/// `kordlet_types::link::RESTART_ERROR`. Its completion then requeues the step without spending an attempt
+/// ([`crate::failure_routing::requeue_for_restart`]): the next claim reads the effective profile in force then and
+/// continues on top of the checkpoint. The harness stays the step's unless the owner pinned another one on the card
+/// (`owner_chose_harness`), which the restart then moves to.
+///
+/// Refused (409) for a run that ended, a step that is not running, a stage that is not an agent step
+/// ([`crate::failure_routing::RESTARTABLE_STAGES`]), a step whose outcome may be outside already (a merge, a deploy, a
+/// publication: [`crate::failure_routing::may_have_published`]), and a step whose worker did not register
+/// `kordlet_types::link::RESTART_CAPABILITY` (an older worker would lose the work). A repeat for the same attempt
+/// answers `already: true` and changes nothing. If the worker never answers (it went away), the step's lease expires
+/// and the expiry routes it as before.
+pub fn restart_step(ctx: &mut Ctx<'_>, run_id: &str, body: &Map<String, Value>) -> Result<Decision, Rejection> {
+    use crate::failure_routing::{RESTART_REQUESTED, RESTARTABLE_STAGES, may_have_published, restart_message};
+    let run = ctx.view.run(run_id).ok_or(Rejection::NotFound)?;
+    let wanted = match body.get("job_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
+        Some(_) => return Err(bad("job_id must name a step")),
+    };
+    if run::is_terminal_text(run.to_v1().get("status").and_then(Value::as_str)) {
+        return Err(conflict("This run has ended; start the task again with Plan"));
+    }
+    let steps = ctx.view.steps_of_run(run_id);
+    let step = match &wanted {
+        Some(id) => steps
+            .into_iter()
+            .find(|s| s.id() == id)
+            .ok_or_else(|| conflict("That step is not part of this run"))?,
+        None => {
+            let mut running: Vec<Step> = steps
+                .into_iter()
+                .filter(|s| s.status() == Some(step::StepStatus::Running) && RESTARTABLE_STAGES.contains(&s.stage()))
+                .collect();
+            match running.len() {
+                0 => return Err(conflict("No plan, implementation or review of this run is running")),
+                1 => running.remove(0),
+                _ => {
+                    return Err(conflict(
+                        "Several steps of this run are running; name the one to restart",
+                    ));
+                }
+            }
+        }
+    };
+    if step.status() != Some(step::StepStatus::Running) {
+        return Err(conflict("Only a running step can restart"));
+    }
+    let stage = step.stage().to_string();
+    if !RESTARTABLE_STAGES.contains(&stage.as_str()) {
+        return Err(conflict(
+            "Only a running plan, implementation or review can restart; tests and publication cannot",
+        ));
+    }
+    let mut job = Row::of_step(&step);
+    if may_have_published(&job) {
+        return Err(conflict(
+            "This step may have published its result, so it cannot restart before that is reconciled",
+        ));
+    }
+    let attempt = step.attempt();
+    let worker_id = job.str("worker_id").to_string();
+    let machine = Some(job.str("machine"))
+        .filter(|m| !m.is_empty())
+        .unwrap_or(worker_id.as_str())
+        .to_string();
+    if crate::failure_routing::restart_requested(&job.value()) {
+        let mut decision = Decision::events(Vec::new());
+        decision.reply = Reply::V1(json!({"ok": true, "already": true, "job_id": step.id(), "stage": stage,
+            "attempt": attempt}));
+        return Ok(decision);
+    }
+    let capable = ctx.view.worker(&worker_id).is_some_and(|w| {
+        w.to_v1()
+            .get("capabilities")
+            .and_then(Value::as_array)
+            .is_some_and(|c| {
+                c.iter()
+                    .any(|x| x.as_str() == Some(kordlet_types::link::RESTART_CAPABILITY))
+            })
+    });
+    if !capable {
+        return Err(conflict(&format!(
+            "The worker on {machine} cannot restart a step and keep its work; update it, or wait for the step to finish"
+        )));
+    }
+    // The harness the owner pinned on the card since the step was queued, when it is another enrolled one.
+    let mut row = Row::of_run(&run);
+    let harness = job.get("harness").clone();
+    let mut next = harness.clone();
+    if owner_chose_harness(ctx.view, &row.cur, &job.cur)
+        && let Some(card) = raw_card(ctx.view, row.str("card_id"))
+        && let Some(pinned) = gv(g(&card, "assignee"), "harness").as_str()
+        && Some(pinned) != harness.as_str()
+    {
+        let project = pipeline::project_policy(ctx.view, ctx.config, row.str("project"))?;
+        if plan::allowed_harnesses(&project).iter().any(|h| h == pinned) {
+            next = json!(pinned);
+        }
+    }
+    let mut request = json!({"attempt": attempt, "at": v1_now(ctx.now), "actor": "owner", "worker_id": worker_id,
+        "harness": harness, "next_harness": next});
+    // The checkpoint this implementation was given (`sched::workspace`): kept for the next attempt when the restart
+    // stops it before it has work of its own to keep.
+    if let Some(from) = crate::failure_routing::checkpoint_of(&job) {
+        request["from"] = from;
+    }
+    job.set(RESTART_REQUESTED, request);
+    let mut out = Vec::new();
+    job.put(&mut out);
+    row.set("summary", json!(restart_message(&stage)));
+    row.set("updated_at", json!(v1_now(ctx.now)));
+    row.put(&mut out);
+    event(
+        &mut out,
+        "job.restart_requested",
+        json!({"job_id": step.id(), "stage": stage, "attempt": attempt, "worker_id": worker_id,
+               "harness": harness, "next_harness": next, "actor": "owner"}),
+        Some(run_id),
+    );
+    let mut decision = Decision::events(out);
+    decision.reply = Reply::V1(
+        json!({"ok": true, "job_id": step.id(), "stage": stage, "attempt": attempt,
+        "harness": harness, "next_harness": next}),
+    );
     Ok(decision)
 }
 

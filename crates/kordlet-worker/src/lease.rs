@@ -72,6 +72,10 @@ pub enum CancelCause {
     Deadline,
     /// The worker is stopping.
     Stopping,
+    /// RESTART-STEP-01: the owner restarted the attempt on the current settings (`restart` in an answer, or in a
+    /// `cancel` frame down the link). The job stops as for a cancel, but keeps its work and reports it, so the step
+    /// goes back to the queue from where it stopped.
+    Restart,
 }
 
 /// Converts wall-clock seconds to microseconds; a value that is not finite gives `None`.

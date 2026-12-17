@@ -365,6 +365,22 @@ pub const COMPUTER_USE_BUDGET: usize = 1024;
 /// away longer does not run an old request's live check when it comes back.
 pub const COMPUTER_USE_REQUEST_FRESH_S: i64 = 15 * 60;
 
+// --- RESTART-STEP-01: the owner restarts a running agent step on the current settings -------------------------------
+
+/// RESTART-STEP-01: the capability a worker registers when it can stop a running agent step for the owner's restart
+/// and keep its work: it stops the session, commits an implementation's unfinished work as a checkpoint and answers
+/// [`RESTART_ERROR`] with it. The controller restarts a step only on a worker that registered it; an older worker would
+/// read the request as nothing, or a cancel that loses the work.
+pub const RESTART_CAPABILITY: &str = "restart-keep-work-v1";
+/// RESTART-STEP-01: the field that asks a worker to stop an attempt for a restart: `true` in a heartbeat or transcript
+/// answer for a running step the owner restarted, and in a `cancel` frame down the link.
+pub const RESTART_KEY: &str = "restart";
+/// RESTART-STEP-01: the error of an attempt its worker stopped for the owner's restart with its work kept (an
+/// implementation's unfinished work committed and uploaded as the result's `data.git` checkpoint).
+pub const RESTART_ERROR: &str = "restart_requested";
+/// RESTART-STEP-01: the stages the owner may restart: the agent steps, which publish nothing.
+pub const RESTARTABLE_STAGES: [&str; 3] = ["plan", "implement", "review"];
+
 // --- COMPUTER-USE-REQUEST-01: what a card asks for -------------------------------------------------------------------
 
 /// COMPUTER-USE-REQUEST-01: the key of a computer-use request (`{"level", "apps", "sites"}`): on a card the one in

@@ -119,6 +119,10 @@ mod api {
                     "Administrator credential required to bring a task up to date",
                 ),
                 (
+                    "/api/v1/runs/run-1/restart-step",
+                    "Administrator credential required to restart a step",
+                ),
+                (
                     "/api/v1/runs/run-1/reconcile-publication",
                     "Administrator credential required for publication reconciliation",
                 ),
@@ -142,6 +146,42 @@ mod api {
             assert_eq!(
                 (unknown.status, error_of(&unknown).as_str()),
                 (StatusCode::NOT_FOUND, "Unknown route")
+            );
+            server.stop().await;
+        }
+
+        // RESTART-STEP-01: the owner's restart reaches the step decider, which restarts only a running agent step.
+        #[tokio::test]
+        async fn the_owners_restart_route_restarts_only_a_running_agent_step() {
+            let server = Server::start(seed()).await;
+            let refused = |path: &'static str, body: serde_json::Value| {
+                let server = &server;
+                async move {
+                    let r = server.post(path, body, ADMIN).await;
+                    (r.status, error_of(&r))
+                }
+            };
+            assert_eq!(
+                refused("/api/v1/runs/run-1/restart-step", json!({})).await,
+                (
+                    StatusCode::CONFLICT,
+                    "No plan, implementation or review of this run is running".to_string()
+                )
+            );
+            assert_eq!(
+                refused("/api/v1/runs/run-1/restart-step", json!({"job_id": "job-1"})).await,
+                (StatusCode::CONFLICT, "Only a running step can restart".to_string())
+            );
+            assert_eq!(
+                refused("/api/v1/runs/run-1/restart-step", json!({"job_id": 7})).await,
+                (StatusCode::BAD_REQUEST, "job_id must name a step".to_string())
+            );
+            assert_eq!(
+                server
+                    .post("/api/v1/runs/run-9/restart-step", json!({}), ADMIN)
+                    .await
+                    .status,
+                StatusCode::NOT_FOUND
             );
             server.stop().await;
         }

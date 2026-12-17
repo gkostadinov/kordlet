@@ -3,8 +3,8 @@
 import { h, icon, toast, confirmDialog, autoGrow, harnessLabel } from './ui.js';
 import { get, post } from './api.js';
 import { state, putCard, loadCard, projectName, workerMachine } from './store.js';
-import { laneLabel, stageLabel, holdingSteps, canStopRun } from './model.js';
-import { deleteCard, deleteDraft, deleteProject, moveCard, updateCard, brainstormUpdate, cancelRun } from './actions.js';
+import { laneLabel, stageLabel, holdingSteps, canStopRun, restartStepLines, restartNoun } from './model.js';
+import { deleteCard, deleteDraft, deleteProject, moveCard, updateCard, brainstormUpdate, cancelRun, restartStep } from './actions.js';
 
 /** What an empty target branch does (EMPTY-TARGET-PR-01): the task gets its own branch and a pull request. */
 export const EMPTY_TARGET_LABEL = 'New branch and pull request';
@@ -246,6 +246,18 @@ export async function confirmStopRun(card, run = null) {
       h('p', { text: 'Afterwards you can change the target branch, move the task to To do to edit what it should do, or start it again with Plan, which begins a new run.' }),
     ] });
   return ok ? cancelRun(card.run_id, { card }) : false;
+}
+
+/**
+ * RESTART-STEP-01: restart a card's running plan, implementation or review on the current execution settings
+ * (POST /runs/<id>/restart-step), saying first that its work is kept and that no attempt is spent.
+ */
+export async function confirmRestartStep(card, step) {
+  const who = [step.harness ? harnessLabel(step.harness) : '', step.worker_id ? workerMachine(step.worker_id) : ''].filter(Boolean).join(' on ');
+  const ok = await confirmDialog({ title: 'Restart the ' + restartNoun(step.stage) + ' on current settings?',
+    confirm: 'Restart and keep work', cancel: 'Keep running',
+    body: restartStepLines(step, who).map((text) => h('p', { text })) });
+  return ok ? restartStep(card.run_id, step, { card }) : false;
 }
 
 /** Cancel a run that has no card (a question or a history follow-up). */

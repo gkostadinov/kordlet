@@ -304,6 +304,25 @@ async fn cancel(
     .await
 }
 
+/// `POST /api/v1/runs/<id>/restart-step` (RESTART-STEP-01): the owner restarts a running agent step on the current
+/// execution settings and keeps its work; the body may name the step (`job_id`).
+async fn restart_step(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    owner_action(
+        state,
+        identity,
+        id,
+        request,
+        "Administrator credential required to restart a step",
+        |run_id, body| Op::RestartStep { run_id, body },
+    )
+    .await
+}
+
 async fn retry(
     State(state): State<AppState>,
     identity: Identity,
@@ -459,6 +478,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/runs/{id}", get(get_run))
         .route("/api/v1/runs/{id}/messages", post(message))
         .route("/api/v1/runs/{id}/cancel", post(cancel))
+        .route("/api/v1/runs/{id}/restart-step", post(restart_step))
         .route("/api/v1/runs/{id}/retry", post(retry))
         .route("/api/v1/runs/{id}/repair", post(repair))
         .route("/api/v1/runs/{id}/update-destination", post(update_destination))

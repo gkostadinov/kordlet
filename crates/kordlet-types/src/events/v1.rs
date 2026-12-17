@@ -158,6 +158,10 @@ v1_events! {
     // it (an app waits for the owner's approval or was declined, or the agent cannot approve a listed app or site
     // ahead of time) went back to the queue without spending an attempt.
     JobComputerUseRequeued => "job.computer_use_requeued",
+    // v2 only (RESTART-STEP-01): the owner asked a running agent step to restart on the current execution settings, and
+    // the step went back to the queue from the checkpoint its worker kept, without spending an attempt.
+    JobRestartRequested => "job.restart_requested",
+    JobRestartQueued => "job.restart_queued",
     // Routing and recovery.
     RouteSelected => "route.selected",
     RecoveryNone => "recovery.none",

@@ -400,6 +400,16 @@ fn v1_samples() -> Vec<(&'static str, Option<&'static str>, Value)> {
             json!({"job_id": "job-1", "stage": "implement", "reason": "apps_pending", "message": "Waiting for your approval to use Safari on mac-1", "names": ["Safari"], "worker_id": "worker-1", "attempt": 1}),
         ),
         (
+            "job.restart_requested",
+            run,
+            json!({"job_id": "job-1", "stage": "implement", "attempt": 1, "worker_id": "worker-1", "harness": "codex", "next_harness": "codex", "actor": "owner"}),
+        ),
+        (
+            "job.restart_queued",
+            run,
+            json!({"job_id": "job-1", "stage": "implement", "attempt": 1, "reason": "owner_restart", "message": "Restarting implementation on the current settings; its work is kept", "harness": "codex", "next_harness": "codex", "checkpoint_head": "a".repeat(40)}),
+        ),
+        (
             "route.selected",
             run,
             json!({"job_id": "job-1", "worker_id": "worker-1", "harness": "codex", "confidence": 0.8}),

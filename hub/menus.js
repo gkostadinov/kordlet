@@ -2,15 +2,15 @@
 // Items are rebuilt on every open from the latest state, and every lane move is server-checked.
 
 import { state, setProject } from './store.js';
-import { transitionLabel, laneLabel, cardAttention, draftAttention, isExternal, isHistory, stageLabel, canStopRun } from './model.js';
+import { transitionLabel, laneLabel, cardAttention, draftAttention, isExternal, isHistory, stageLabel, canStopRun, restartableSteps, restartNoun } from './model.js';
 import { stageIcon } from './ui.js';
 import { moveCard, retryStage } from './actions.js';
-import { editTaskDialog, renameDraftDialog, confirmDeleteCard, confirmDeleteDraft, confirmDeleteProject, confirmStopRun } from './dialogs.js';
+import { editTaskDialog, renameDraftDialog, confirmDeleteCard, confirmDeleteDraft, confirmDeleteProject, confirmStopRun, confirmRestartStep } from './dialogs.js';
 import { runAction } from './attention.js';
 
 const ACTIVE = new Set(['planning', 'implementing', 'testing', 'reviewing', 'merging', 'deploying', 'queued']);
 
-/** Open / Edit… / Move to ▸ / Retry / Stop this run / Delete for a task card. */
+/** Open / Edit… / Move to ▸ / Retry / Restart on current settings / Stop this run / Delete for a task card. */
 export function cardMenuItems(input, { onOpenPage = false, client = null } = {}) {
   const card = state.cards.get(input.id) || input;
   const items = [];
@@ -30,9 +30,16 @@ export function cardMenuItems(input, { onOpenPage = false, client = null } = {})
   const attention = cardAttention(card);
   const extra = (attention?.actions || []).filter((action) => action.path && !['retry', 'restart'].includes(action.id));
   const stoppable = !readOnly && card.run_id && (canStopRun(card) || ACTIVE.has(card.status));
-  if (card.retry?.available || extra.length || stoppable) items.push('sep');
+  // RESTART-STEP-01: a running plan, implementation or review restarts on the current settings and keeps its work.
+  const restartable = readOnly ? [] : restartableSteps(card);
+  if (card.retry?.available || extra.length || stoppable || restartable.length) items.push('sep');
   if (card.retry?.available) items.push({ label: 'Retry ' + stageLabel(card.retry.stage || card.lane), icon: 'refresh', run: () => retryStage(card) });
   for (const action of extra) items.push({ label: action.label, icon: 'spark', run: () => runAction(action, { card, client }) });
+  for (const step of restartable) {
+    items.push({ label: 'Restart ' + (restartable.length > 1 ? (step.title ? '“' + step.title + '” ' : restartNoun(step.stage) + ' ') : '') + 'on current settings', icon: 'refresh',
+      title: 'Stop the running ' + restartNoun(step.stage) + ', keep its work, and start it again with the current execution settings',
+      run: () => confirmRestartStep(state.cards.get(card.id) || card, step) });
+  }
   if (stoppable) items.push({ label: 'Stop this run', icon: 'stop', tone: 'danger', run: () => confirmStopRun(state.cards.get(card.id) || card) });
   if (!card.deleted_at) items.push('sep', { label: isExternal(card) || isHistory(card) ? 'Hide' : 'Delete', icon: 'trash', tone: 'danger', run: () => confirmDeleteCard(card) });
   return items;

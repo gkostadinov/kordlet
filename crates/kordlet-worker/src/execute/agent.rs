@@ -902,11 +902,15 @@ pub struct PatientArtifacts<'a> {
 }
 
 impl PatientArtifacts<'_> {
-    /// The job was cancelled for a reason other than its lease running out.
+    /// The job was cancelled for a reason other than its lease running out or the owner's restart (RESTART-STEP-01),
+    /// both of which keep the job's work and so still upload it.
     fn abandoned(&self) -> bool {
         // `is_cancelled` records a deadline or a stopping worker as the cause.
         self.cancel.is_cancelled();
-        !matches!(self.cancel.cause(), None | Some(CancelCause::Deadline))
+        !matches!(
+            self.cancel.cause(),
+            None | Some(CancelCause::Deadline | CancelCause::Restart)
+        )
     }
 }
 
@@ -1601,6 +1605,53 @@ impl WorkerHost {
         failure_result(code, &self.secret_refs())
     }
 
+    /// RESTART-STEP-01: the answer of an agent step whose session the owner's restart stopped: the error
+    /// `kordlet_types::link::RESTART_ERROR`, with the session's usage and id, and for an implementation its unfinished
+    /// work committed and uploaded as the checkpoint its next attempt continues from (`data.git`, as a timed-out
+    /// implementation's: the uncommitted work as a "(unfinished)" commit, else what the attempt had committed since
+    /// the run base). A plan or a review changes no file and keeps nothing. When the work cannot be kept, the answer is
+    /// a failure of its own (`restart_unkept`), not a restart: the controller then routes it as one, and the changes
+    /// stay in the worktree for inspection.
+    fn restarted(&self, stage: &str, checkout: &Checkout, ctx: &JobCtx, stopped: &JobResult) -> JobResult {
+        let mut out = JobResult::failure(&restart_summary(stage), kordlet_types::link::RESTART_ERROR);
+        for key in ["usage", "session_id", "duration_s"] {
+            if let Some(value) = stopped.extra.get(key) {
+                out.extra.insert(key.into(), value.clone());
+            }
+        }
+        if let Some(harness) = stopped.extra.get("data").and_then(|d| d.get("harness")) {
+            data(&mut out).insert("harness".into(), harness.clone());
+        }
+        if stage == "implement" {
+            let artifacts = self.patient(ctx);
+            let kept = match checkout.keep_unfinished(&artifacts) {
+                Ok(Some(kept)) => Ok(kept),
+                Ok(None) => checkout.upload_bundle(&artifacts),
+                Err(e) => Err(e),
+            };
+            match kept {
+                Ok(kept) => {
+                    data(&mut out).insert("git".into(), json!(kept));
+                }
+                Err(e) => {
+                    tracing::warn!(code = %e.full_code(), "the restart could not keep the unfinished work");
+                    let mut failed = JobResult::failure(
+                        "The restart could not keep the unfinished work; its changes stay in the worktree for \
+                         inspection.",
+                        "restart_unkept",
+                    );
+                    data(&mut failed).insert(
+                        "failure".into(),
+                        json!({"category": "workspace", "reason": "restart_unkept", "code": e.full_code()}),
+                    );
+                    return failed;
+                }
+            }
+        }
+        data(&mut out).insert("restart".into(), json!({"kept": stage == "implement"}));
+        out
+    }
+
     /// The lock that keeps one checkout of `project` being prepared at a time.
     fn preparing(&self, project: &str) -> Arc<Mutex<()>> {
         per_project(&self.preparing, project)
@@ -1747,6 +1798,13 @@ impl WorkerHost {
                 data(&mut result).insert("runtime".into(), rt.public());
             }
             if ctx.cancelled() {
+                // RESTART-STEP-01: the owner restarted the step on the current settings; it keeps its work. Its session
+                // screenshots are stored below, as for any outcome.
+                if ctx.cancel.cause() == Some(CancelCause::Restart)
+                    && kordlet_types::link::RESTARTABLE_STAGES.contains(&stage)
+                {
+                    return Ok(self.restarted(stage, &checkout, ctx, &result));
+                }
                 if session_screenshots.is_some() {
                     // Optional evidence never turns a cancel into a failure: without a readable head nothing is stored.
                     let resulting_head = match recorded_head(&result) {
@@ -6675,6 +6733,14 @@ pub(crate) fn cancelled(summary: &str) -> JobResult {
     JobResult::failure(summary, "cancelled")
 }
 
+/// RESTART-STEP-01: what a step stopped for the owner's restart says.
+pub(crate) fn restart_summary(stage: &str) -> String {
+    match stage {
+        "implement" => "Stopped to restart on the current settings; the unfinished work is kept.".into(),
+        _ => "Stopped to restart on the current settings.".into(),
+    }
+}
+
 /// The answer of a job cancelled while or after its stage ran. A merge or deploy keeps what its stage reported (the
 /// commands it ran, the health and merge receipts): the controller must see that something ran, and never read the
 /// cancel as an attempt that changed nothing. Other stages answer v1's bare cancel.
@@ -9487,6 +9553,56 @@ pub(crate) mod tests {
         assert_eq!(result["summary"], "The owner is using the screen");
         assert_eq!(result["error"], "screen_unavailable");
         assert_ne!(guard.report()["state"], "in_use");
+    }
+
+    // RESTART-STEP-01: the owner's restart stops a running implementation at once, not at its deadline; its unfinished
+    // changes are committed on top of the base and uploaded as the bundle the next attempt continues from, and the
+    // answer is the restart, so the controller requeues the step instead of routing a failure.
+    #[test]
+    fn an_owner_restart_stops_the_implementation_and_keeps_its_unfinished_work() {
+        let slot: Arc<Mutex<Option<std::sync::Weak<WorkerHost>>>> = Arc::default();
+        let restart = slot.clone();
+        let rig = rig(
+            Script {
+                hang: true,
+                write: vec![("draft.txt".into(), "half done\n".into())],
+                act: Some(Arc::new(move |_: &Path| {
+                    let host = restart.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade);
+                    for (_, cancel) in host
+                        .iter()
+                        .flat_map(|h| h.current_ctx.lock().unwrap().clone().into_values())
+                    {
+                        cancel.cancel(crate::lease::CancelCause::Restart);
+                    }
+                })),
+                ..Script::default()
+            },
+            |_| {},
+        );
+        slot.lock().unwrap().replace(Arc::downgrade(&rig.host));
+        let base = rig.repo.head();
+        let begun = std::time::Instant::now();
+        let result = rig.run(rig.job("implement", json!({"limits": {"timeout_s": 120}})));
+        assert!(
+            begun.elapsed() < Duration::from_secs(20),
+            "stopped at once, not at the deadline"
+        );
+        assert_eq!(
+            (&result["ok"], &result["error"], &result["summary"]),
+            (
+                &json!(false),
+                &json!(kordlet_types::link::RESTART_ERROR),
+                &json!("Stopped to restart on the current settings; the unfinished work is kept.")
+            ),
+            "{result}"
+        );
+        assert_eq!(result["data"]["restart"], json!({"kept": true}), "{result}");
+        let git = &result["data"]["git"];
+        assert_eq!(git["base_commit"], json!(base), "{result}");
+        assert_ne!(git["head"], json!(base), "the unfinished work was committed: {result}");
+        assert_eq!(git["bundle"]["head"], git["head"], "{result}");
+        assert_eq!(git["bundle"]["id"], json!("art-1"), "{result}");
+        assert_eq!(rig.store.0.lock().unwrap().len(), 1, "the bundle was uploaded");
     }
 
     // A controller's cancel during a computer-use session gives the screen back like any end of the session.

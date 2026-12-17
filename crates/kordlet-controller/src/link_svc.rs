@@ -19,6 +19,10 @@
 //! inside one long tool call (a test run) posts nothing, so without this an interrupting steer waited for the call to
 //! end. The worker keeps each steer id once, so one that also came in an answer is applied once.
 //!
+//! Restarts (RESTART-STEP-01): the same sweep sends a `cancel` frame with `restart: true`, once per attempt, for each
+//! running step the owner restarted, to the worker holding it ([`LinkHub::push_restarts`]); the worker stops the
+//! session and keeps its work. Its heartbeat and transcript answers carry the same request.
+//!
 //! Kits: a worker whose leased attempt runs on a card's kit reads that kit's layers with [`worker_kit`] (the route
 //! `GET /api/v2/workers/<id>/kits/<hash>`), to install its skills, subagents and hooks for the session
 //! (`kordlet_worker::kit_surface`). Only a kit recorded on a running attempt this worker holds a live lease for is
@@ -88,6 +92,8 @@ pub struct LinkHub {
     base: u64,
     /// The pending steers already sent down.
     steers_sent: Mutex<BTreeSet<String>>,
+    /// RESTART-STEP-01: the restarted attempts (`<step>:<attempt>`) whose `cancel` frame already went down.
+    restarts_sent: Mutex<BTreeSet<String>>,
 }
 
 /// Why a handed-back controller tells workers to use the v1 protocol.
@@ -260,6 +266,52 @@ impl LinkHub {
         n
     }
 
+    /// RESTART-STEP-01: sends down, once per attempt, a `cancel` frame with `restart: true` for each running step the
+    /// owner restarted (`running`: the steps' v1 documents) to the worker holding it, while that worker is on the link:
+    /// the worker stops the session, keeps its work and answers so the step goes back to the queue. A worker off the
+    /// link (v1, or silent) learns it from its heartbeat and transcript answers. Answers how many frames it sent.
+    pub fn push_restarts(&self, running: &[Value], at: Instant) -> usize {
+        let mut pending = BTreeSet::new();
+        let mut due = Vec::new();
+        {
+            let sent = self.restarts_sent.lock().unwrap_or_else(|p| p.into_inner());
+            for doc in running {
+                if !kordlet_domain::failure_routing::restart_pending(doc) {
+                    continue;
+                }
+                let text = |k: &str| doc.get(k).and_then(Value::as_str).unwrap_or("");
+                let (job, worker) = (text("id"), text("worker_id"));
+                let attempt = doc.get("attempt").and_then(Value::as_i64).unwrap_or(0);
+                if job.is_empty() || worker.is_empty() {
+                    continue;
+                }
+                let key = format!("{job}:{attempt}");
+                pending.insert(key.clone());
+                if !sent.contains(&key) {
+                    due.push((worker.to_string(), job.to_string(), attempt, key));
+                }
+            }
+        }
+        let mut sent_now = Vec::new();
+        for (worker, job, attempt, key) in due {
+            if !self.linked(&worker, at) {
+                continue;
+            }
+            self.send(
+                &worker,
+                "cancel",
+                json!({"job_id": job, "attempt": attempt, "reason": kordlet_types::link::RESTART_ERROR,
+                       kordlet_types::link::RESTART_KEY: true}),
+            );
+            sent_now.push(key);
+        }
+        let n = sent_now.len();
+        let mut sent = self.restarts_sent.lock().unwrap_or_else(|p| p.into_inner());
+        sent.retain(|k| pending.contains(k));
+        sent.extend(sent_now);
+        n
+    }
+
     /// Withdraws the offers that lapsed; answers how many.
     pub fn withdraw_lapsed(&self, at: Instant) -> usize {
         let mut all = self.workers.lock().unwrap_or_else(|p| p.into_inner());
@@ -333,6 +385,7 @@ pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
             let live = handle.live();
             let running: Vec<Value> = live.running_steps().iter().map(|s| s.to_v1()).collect();
             hub.push_steers(&running, now);
+            hub.push_restarts(&running, now);
             if live.queued_steps().is_empty() {
                 continue;
             }
@@ -580,6 +633,40 @@ mod tests {
         );
         hub.beat("w2", 0, t0);
         assert_eq!(hub.push_steers(&elsewhere, t0), 1, "and gets it once it is");
+    }
+
+    // RESTART-STEP-01: the owner's restart of a running step goes down to the worker holding it as a `cancel` frame
+    // that says `restart`, once per attempt; a step without a request for its current attempt, or held by a worker off
+    // the link, gets none.
+    #[test]
+    fn a_restarted_step_gets_one_restart_cancel_frame_per_attempt() {
+        let hub = LinkHub::numbered_after(0);
+        let t0 = Instant::now();
+        hub.beat("w1", 0, t0);
+        let step = |attempt: i64, requested: i64, worker: &str| {
+            json!({"id": "job-1", "status": "running", "worker_id": worker, "attempt": attempt,
+                   "restart_requested": {"attempt": requested}})
+        };
+        assert_eq!(
+            hub.push_restarts(&[step(2, 1, "w1")], t0),
+            0,
+            "a request for an earlier attempt"
+        );
+        assert_eq!(hub.push_restarts(&[step(2, 2, "w2")], t0), 0, "w2 is not on the link");
+        assert_eq!(hub.push_restarts(&[step(2, 2, "w1")], t0), 1);
+        let frames = hub.after("w1", 0);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].kind, "cancel");
+        assert_eq!(
+            frames[0].data,
+            json!({"job_id": "job-1", "attempt": 2, "reason": "restart_requested", "restart": true})
+        );
+        assert_eq!(hub.push_restarts(&[step(2, 2, "w1")], t0), 0, "once per attempt");
+        assert_eq!(
+            hub.push_restarts(&[step(3, 3, "w1")], t0),
+            1,
+            "a later attempt's own restart"
+        );
     }
 
     // A worker outlives a controller restart and resumes after the last id the earlier process gave it: the new
