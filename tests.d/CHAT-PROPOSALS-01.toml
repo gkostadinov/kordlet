@@ -1,0 +1,9 @@
+# Rust tests added by work package CHAT-PROPOSALS-01 (the task chat proposes task changes in a fixed vocabulary; the
+# controller checks the block, computes its effects and records a pending proposal on the answer, and only the owner
+# applies it: a stale one is refused with its reason, a running step moves through the restart that keeps its work, a
+# new task text replans in one decision), per crate.
+package = "CHAT-PROPOSALS-01"
+
+[added]
+kordlet-compat-v1 = 1
+kordlet-domain = 13

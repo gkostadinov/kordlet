@@ -11,6 +11,7 @@ import { cardState, transitionLabel, primaryTransition, laneLabel, stageLabel, j
 import { stepper, ideaChip } from './cards.js';
 import { createAgentPanel } from './agent.js';
 import { messageView, pendingView } from './chat.js';
+import { proposalEventLine } from './proposals.js';
 import { moveCard, updateCard, sendMessage, steerJob } from './actions.js';
 import { renderAttention } from './attention.js';
 import { cardMenuItems } from './menus.js';
@@ -334,7 +335,7 @@ export function mount(root, route, { setTitle }) {
   function renderConversation() {
     const run = view.run, card = view.card;
     // Skip identical rebuilds so selections, open details and scroll stay put between refreshes.
-    const sig = JSON.stringify([run?.id, view.runError?.message, (run?.messages || []).map((m) => [m.id, m.status, (m.text || '').length]),
+    const sig = JSON.stringify([run?.id, view.runError?.message, (run?.messages || []).map((m) => [m.id, m.status, (m.text || '').length, m.proposal?.status]),
       (run?.events || []).length, (run?.events || []).at(-1)?.id, (run?.jobs || []).map((job) => job.id + job.status + (job.steering || []).map((s) => s.status).join()),
       (state.pendingMessages.get(run?.id) || []).map((p) => p.localId + p.status), card?.external_progress, card?.lane, !!steerTarget()]);
     if (feed.dataset.sig === sig) { renderModes(); return; }
@@ -355,7 +356,7 @@ export function mount(root, route, { setTitle }) {
     for (const message of run.messages || []) items.push({ at: epochMs(message.created_at) || 0, order: 1, message });
     const retries = timelineRetries(run.events || [], run, workerMachine);
     for (const event of run.events || []) {
-      const line = eventLine(event, run, retries);
+      const line = eventLine(event, run, retries) || proposalEventLine(event);
       if (line) items.push({ at: epochMs(event.created_at) || 0, order: 0, line: { ...line, time: new Date(epochMs(event.created_at)).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) }, id: event.id });
     }
     items.sort((a, b) => a.at - b.at || a.order - b.order);

@@ -162,6 +162,9 @@ v1_events! {
     // the step went back to the queue from the checkpoint its worker kept, without spending an attempt.
     JobRestartRequested => "job.restart_requested",
     JobRestartQueued => "job.restart_queued",
+    // v2 only (CHAT-PROPOSALS-01): the owner moved a queued or running agent step to another machine or agent; a
+    // running one restarts there through the restart above.
+    JobReassigned => "job.reassigned",
     // Routing and recovery.
     RouteSelected => "route.selected",
     RecoveryNone => "recovery.none",
@@ -192,6 +195,11 @@ v1_events! {
     AnswerQueued => "answer.queued",
     AnswerEvidenceDelegated => "answer.evidence_delegated",
     AnswerRetryRequested => "answer.retry_requested",
+    // v2 only (CHAT-PROPOSALS-01): a task change an answer proposed, and what the owner did with it.
+    ProposalCreated => "proposal.created",
+    ProposalApplied => "proposal.applied",
+    ProposalRefused => "proposal.refused",
+    ProposalCancelled => "proposal.cancelled",
     // Deploys and approvals.
     DeployQueued => "deploy.queued",
     DeployHealthy => "deploy.healthy",

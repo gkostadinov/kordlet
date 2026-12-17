@@ -123,6 +123,18 @@ mod api {
                     "Administrator credential required to restart a step",
                 ),
                 (
+                    "/api/v1/runs/run-1/move-step",
+                    "Administrator credential required to move a step",
+                ),
+                (
+                    "/api/v1/runs/run-1/proposals/prop-1/apply",
+                    "Only the owner can apply a proposal",
+                ),
+                (
+                    "/api/v1/runs/run-1/proposals/prop-1/cancel",
+                    "Only the owner can dismiss a proposal",
+                ),
+                (
                     "/api/v1/runs/run-1/reconcile-publication",
                     "Administrator credential required for publication reconciliation",
                 ),
@@ -183,6 +195,82 @@ mod api {
                     .status,
                 StatusCode::NOT_FOUND
             );
+            server.stop().await;
+        }
+
+        // CHAT-PROPOSALS-01: a task change an answer proposed is applied or dismissed by the owner alone, through the
+        // decider, and the run view shows what became of it; the owner's own move of a step is checked the same way.
+        #[tokio::test]
+        async fn only_the_owner_applies_or_dismisses_a_proposal_and_moves_a_step() {
+            let mut seeded = seed();
+            seeded.push(doc::<Message>(
+                json!({"id": "msg-2", "run_id": "run-1", "role": "assistant", "text": "I propose a move.",
+                "created_at": "2027-01-15T07:11:00+00:00", "status": "answered", "source": "agent",
+                "proposal": {"id": "prop-1", "status": "pending", "run_id": "run-1",
+                    "changes": [{"type": "move_step", "job_id": "job-1", "machine": "host-a"}],
+                    "effects": [{"text": "Move the queued Implement to host-a", "stops": false}],
+                    "stops_running": false, "basis": {"card_lane": null, "card_run_id": null, "steps": {}}}}),
+            ));
+            let server = Server::start(seeded).await;
+            for path in [
+                "/api/v1/runs/run-1/proposals/prop-1/apply",
+                "/api/v1/runs/run-1/proposals/prop-1/cancel",
+                "/api/v1/runs/run-1/move-step",
+            ] {
+                let r = server.post(path, json!({}), WORKER_1).await;
+                assert_eq!(
+                    (r.status, error_of(&r).as_str()),
+                    (StatusCode::FORBIDDEN, "Controller credential required"),
+                    "{path}"
+                );
+                assert_eq!(
+                    server.post(path, json!({}), BRAIN).await.status,
+                    StatusCode::FORBIDDEN,
+                    "{path}"
+                );
+            }
+            let unknown = server
+                .post("/api/v1/runs/run-1/proposals/prop-9/apply", json!({}), ADMIN)
+                .await;
+            assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+            let dismissed = server
+                .post("/api/v1/runs/run-1/proposals/prop-1/cancel", json!({}), ADMIN)
+                .await;
+            assert_eq!(dismissed.status, StatusCode::OK, "{}", text(&dismissed));
+            assert_eq!(json_of(&dismissed)["proposal"]["status"], "cancelled");
+            let late = server
+                .post("/api/v1/runs/run-1/proposals/prop-1/apply", json!({}), ADMIN)
+                .await;
+            assert_eq!(
+                (late.status, error_of(&late).as_str()),
+                (StatusCode::CONFLICT, "This proposal was dismissed")
+            );
+            let view = json_of(&server.get("/api/v1/runs/run-1", ADMIN).await);
+            let shown = view["messages"]
+                .as_array()
+                .and_then(|m| m.iter().find(|m| m["id"] == "msg-2"))
+                .cloned()
+                .unwrap_or_default();
+            assert_eq!(shown["proposal"]["status"], "cancelled");
+            let ghost = server
+                .post(
+                    "/api/v1/runs/run-1/move-step",
+                    json!({"job_id": "job-1", "machine": "ghost"}),
+                    ADMIN,
+                )
+                .await;
+            assert_eq!(
+                (ghost.status, error_of(&ghost).as_str()),
+                (StatusCode::CONFLICT, "No enrolled machine is named ghost")
+            );
+            let bad = server
+                .post(
+                    "/api/v1/runs/run-1/move-step",
+                    json!({"job_id": "job-1", "machine": "a b"}),
+                    ADMIN,
+                )
+                .await;
+            assert_eq!(bad.status, StatusCode::BAD_REQUEST);
             server.stop().await;
         }
 

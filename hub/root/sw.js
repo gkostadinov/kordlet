@@ -1,9 +1,9 @@
 'use strict';
 // Only this public shell is cached. API requests, credentials, messages and artifacts never enter Cache Storage.
-const CACHE = 'kordlet-public-shell-v21';
+const CACHE = 'kordlet-public-shell-v22';
 const HUB = ['hub.css', 'markdown.js', 'app.js', 'api.js', 'store.js', 'actions.js', 'model.js', 'ui.js', 'cards.js', 'chat.js', 'agent.js',
   'transcript.js', 'composer.js', 'palette.js', 'auth.js', 'attention.js', 'dialogs.js', 'menus.js', 'view-home.js', 'view-task.js', 'view-board.js', 'view-live.js',
-  'view-brainstorms.js', 'view-machines.js', 'view-settings.js', 'notifications.js'].map((name) => '/hub/' + name);
+  'view-brainstorms.js', 'view-machines.js', 'view-settings.js', 'notifications.js', 'proposals.js'].map((name) => '/hub/' + name);
 const SHELL = ['/', ...HUB, '/manifest.webmanifest', '/icon.svg', '/fonts/InterVariable.woff2'];
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(SHELL)));

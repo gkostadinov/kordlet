@@ -60,6 +60,9 @@ linked repair run. An absent repair object is not evidence that repair started.
 | `POST /api/v1/cards/<id>/move` | `{lane}` intent; return confirmed card state |
 | `GET /api/v1/projects/<id>/branches` | Real GitHub metadata or explicit unavailability |
 | `POST /api/v1/runs/<id>/retry` | Owner-only retry of an eligible failed stage, using `job_id` and `idempotency_key` |
+| `POST /api/v1/runs/<id>/move-step` | Owner-only `{job_id, machine}`: a queued plan, implementation or review runs on that machine; a running one restarts there and keeps its work |
+| `POST /api/v1/runs/<id>/proposals/<proposal>/apply` | Owner-only apply of a task change the task chat proposed; a stale one is refused with its reason |
+| `POST /api/v1/runs/<id>/proposals/<proposal>/cancel` | Owner-only dismissal of a pending proposal; nothing changes |
 | `GET /api/v1/trash?project=ID` | Deleted/hidden cards and a count filtered to the caller's permitted projects |
 | `POST /api/v1/cards/<id>/delete` | Owner-only move to Trash, using `idempotency_key` |
 | `POST /api/v1/cards/<id>/restore` | Owner-only restore without restarting, using `idempotency_key` |
@@ -122,6 +125,47 @@ shows it as `default_target_branch`, with the granted `merge_branches` and the
 publishing worker in `publication.worker_id`. Move an inactive card back to
 To do before replacing its task description; its previous run remains in
 `run_history`. Completed cards are immutable; use a follow-up card for further work.
+
+### Changing a task from its chat
+
+The task chat's answer agent changes nothing itself. When the owner asks it to
+change the task, it ends its answer with one fenced `kordlet-proposal` block
+holding `{"changes": [...]}` in a fixed vocabulary: `rewrite_task`
+(`description`, optional `title`: replace the task text and plan again from
+Plan), `move_step` (`job_id`, `machine`: run a queued or running plan,
+implementation or review on another machine), `switch_agent` (`harness`
+`claude` or `codex`, with `job_id` for one step or without it for the task's
+later steps) and `add_note` (`text`: guidance the task's next agent step
+receives, as a queued steer). The block is data, never authorization. The
+controller takes it out of the answer and checks every change against the card,
+its run, the project and the machines as they are: the step belongs to the
+card's current run and is queued or running; a machine is an enabled node
+enrolled for the project that offers the agent and is online; the agent is one
+the project allows; the texts fit the card's limits. It computes what applying
+would do itself and records it on the answer message as `proposal`
+(`{id, status: "pending", changes, effects: [{text, stops}], stops_running}`);
+an invalid block leaves only a short `proposal_note` saying why, and the answer
+text is shown either way (`proposal.created`).
+
+The hub shows a pending proposal under the answer: each change and its effect
+in plain words ("Move the queued Implement to win-box", "Stops the running
+Implement on macbook — its work is kept, and it continues on win-box without
+spending an attempt", "Cancels the current run and plans again with the new task
+text"), running work it stops called out, and **Apply** and **Cancel**. Nothing
+happens until the owner applies it. Apply (`POST
+/api/v1/runs/<id>/proposals/<proposal>/apply`, the owner only: never a brain, a
+worker or the agent's text) checks the proposal again at that moment. When the
+step finished or started, the card moved, a machine went offline or what
+applying would do changed, it is refused with that reason and nothing is
+applied (`proposal.refused`). Otherwise every change is applied in one decision
+through the operations the owner's own buttons use (`proposal.applied`): a
+running step moves or changes agent through the restart that keeps its work and
+spends no attempt (`job.reassigned`, then `job.restart_requested`); a queued one
+changes in place; a new task text cancels the run and plans again in the same
+decision, so an Auto card never picks up its old text in between and Auto stays
+as it was; a note is a queued steer. A repeated apply answers what the first one
+did. Cancel (`.../cancel`) dismisses a pending proposal (`proposal.cancelled`).
+Applied and refused proposals appear in the task's timeline.
 
 Cards committed from a brainstorm can declare `depends_on_cards`. A dependent
 card waits for verified completion of every prerequisite. Verification-only

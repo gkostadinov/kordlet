@@ -323,6 +323,75 @@ async fn restart_step(
     .await
 }
 
+/// `POST /api/v1/runs/<id>/move-step` (CHAT-PROPOSALS-01): the owner runs a queued agent step on another machine, or
+/// restarts a running one there keeping its work; the body names the step and the machine (`job_id`, `machine`).
+async fn move_step(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    owner_action(
+        state,
+        identity,
+        id,
+        request,
+        "Administrator credential required to move a step",
+        |run_id, body| Op::MoveStep { run_id, body },
+    )
+    .await
+}
+
+/// `POST /api/v1/runs/<id>/proposals/<proposal_id>/apply` and `.../cancel` (CHAT-PROPOSALS-01): the owner applies or
+/// dismisses a task change an answer proposed. Only the owner: a brain or a worker never applies one, and the actor
+/// is the credential's, never the body's.
+async fn proposal_action(
+    state: AppState,
+    identity: Identity,
+    id: String,
+    proposal: String,
+    apply: bool,
+) -> Result<Response, ApiError> {
+    let caller = Caller::of(&identity);
+    caller.require_controller()?;
+    caller.require_admin(if apply {
+        "Only the owner can apply a proposal"
+    } else {
+        "Only the owner can dismiss a proposal"
+    })?;
+    let actor = caller.actor();
+    let command = Command::Operator(if apply {
+        Op::ApplyProposal {
+            run_id: id,
+            proposal_id: proposal,
+            actor: actor.clone(),
+        }
+    } else {
+        Op::CancelProposal {
+            run_id: id,
+            proposal_id: proposal,
+            actor: actor.clone(),
+        }
+    });
+    reply_response(submit(&state, command, &actor).await?)
+}
+
+async fn apply_proposal(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path((id, proposal)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    proposal_action(state, identity, id, proposal, true).await
+}
+
+async fn cancel_proposal(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path((id, proposal)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    proposal_action(state, identity, id, proposal, false).await
+}
+
 async fn retry(
     State(state): State<AppState>,
     identity: Identity,
@@ -479,6 +548,9 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/runs/{id}/messages", post(message))
         .route("/api/v1/runs/{id}/cancel", post(cancel))
         .route("/api/v1/runs/{id}/restart-step", post(restart_step))
+        .route("/api/v1/runs/{id}/move-step", post(move_step))
+        .route("/api/v1/runs/{id}/proposals/{proposal}/apply", post(apply_proposal))
+        .route("/api/v1/runs/{id}/proposals/{proposal}/cancel", post(cancel_proposal))
         .route("/api/v1/runs/{id}/retry", post(retry))
         .route("/api/v1/runs/{id}/repair", post(repair))
         .route("/api/v1/runs/{id}/update-destination", post(update_destination))

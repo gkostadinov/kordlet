@@ -32,8 +32,9 @@ pub type FreeBytes = fn(&Path) -> std::io::Result<u64>;
 pub const DISK_FULL: &str = "disk_full";
 
 /// Whether a command starts new work: submitting a run, creating or restoring a card, a brainstorm that will
-/// queue work, a claim, a retry, repair or restart of a step (RESTART-STEP-01), a new project. These are refused below
-/// the free-space floor.
+/// queue work, a claim, a retry, repair or restart of a step (RESTART-STEP-01), a move of a step or an applied task
+/// change, which may restart a step or plan again (CHAT-PROPOSALS-01), a new project. These are refused below the
+/// free-space floor.
 pub fn starts_new_work(cmd: &Command) -> bool {
     match cmd {
         Command::Run(c) => matches!(c, run::Cmd::Submit { .. }),
@@ -45,7 +46,11 @@ pub fn starts_new_work(cmd: &Command) -> bool {
         Command::Worker(c) => matches!(c, worker::Cmd::Claim { .. }),
         Command::Operator(c) => matches!(
             c,
-            operator::Cmd::Retry { .. } | operator::Cmd::Repair { .. } | operator::Cmd::RestartStep { .. }
+            operator::Cmd::Retry { .. }
+                | operator::Cmd::Repair { .. }
+                | operator::Cmd::RestartStep { .. }
+                | operator::Cmd::MoveStep { .. }
+                | operator::Cmd::ApplyProposal { .. }
         ),
         Command::Project(c) => matches!(c, project::Cmd::Create { .. } | project::Cmd::Import { .. }),
         _ => false,
@@ -261,6 +266,26 @@ mod tests {
             guard.admit(&restart),
             Err(SubmitError::LowDisk { free: 10, floor: 100 })
         );
+        // CHAT-PROPOSALS-01: an applied task change may restart a step or plan again; a move may restart one. A
+        // dismissal starts nothing.
+        let apply = Command::Operator(operator::Cmd::ApplyProposal {
+            run_id: "run-1".into(),
+            proposal_id: "prop-1".into(),
+            actor: "operator".into(),
+        });
+        let moved = Command::Operator(operator::Cmd::MoveStep {
+            run_id: "run-1".into(),
+            body: serde_json::Map::new(),
+        });
+        for command in [&apply, &moved] {
+            assert_eq!(guard.admit(command), Err(SubmitError::LowDisk { free: 10, floor: 100 }));
+        }
+        let dismiss = Command::Operator(operator::Cmd::CancelProposal {
+            run_id: "run-1".into(),
+            proposal_id: "prop-1".into(),
+            actor: "operator".into(),
+        });
+        assert_eq!(guard.admit(&dismiss), Ok(()));
         assert_eq!(guard.admit(&setting), Ok(()));
         assert!(guard.enter());
         assert!(matches!(

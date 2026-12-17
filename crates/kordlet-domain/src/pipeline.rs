@@ -1549,9 +1549,9 @@ pub fn try_advance(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<NewE
         } else {
             "agent"
         };
-        return Ok(crate::answers::answer_message(
-            ctx, run, step, &summary, "answered", source,
-        ));
+        // An answer may end with a proposed task change; the controller checks it and records it on the message
+        // for the owner to apply (CHAT-PROPOSALS-01).
+        return Ok(crate::proposals::answer(ctx, run, step, &summary, source));
     }
     if job_row.truthy("environment") {
         return Ok(crate::environments::finished(ctx, run, step));

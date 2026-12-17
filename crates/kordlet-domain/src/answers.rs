@@ -962,7 +962,10 @@ fn message_inner(
     }
     let facts_text = Json::Obj(run_obj).dumps(false);
     let recent_text = Json::Arr(recent_items).dumps(true);
-    let conversation = format!("\nConversation:\n{recent_text}");
+    // A card's answer may propose a change to its task, in a block the controller checks and the owner applies
+    // (CHAT-PROPOSALS-01); the note says how, and names the machines a move may name.
+    let proposal_note = crate::proposals::prompt_note(ctx.view, ctx.config, ctx.now, &run_doc);
+    let conversation = format!("{proposal_note}\nConversation:\n{recent_text}");
     let mut harness = run.brain_harness.get().cloned().unwrap_or_else(|| "codex".to_string());
     let policies = effective_projects(ctx.view, ctx.config);
     let project = policies.get(run.project()).cloned().unwrap_or(json!({}));

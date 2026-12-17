@@ -41,6 +41,7 @@ pub mod pipeline;
 pub mod plan;
 pub mod projects;
 pub mod prompts;
+pub mod proposals;
 pub mod publication;
 pub mod recovery;
 pub mod reply;

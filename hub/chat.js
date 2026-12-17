@@ -4,7 +4,8 @@
 
 import { h, icon, markdown, spinner, elapsed, fmtClock, harnessLabel, toDate } from './ui.js';
 import { state, on, openTranscript, workerMachine } from './store.js';
-import { discardPending, sendMessage, decideApproval } from './actions.js';
+import { discardPending, sendMessage, decideApproval, applyProposal, dismissProposal } from './actions.js';
+import { pendingProposal, proposalLines, proposalHeading, proposalStatusText, proposalWarning } from './proposals.js';
 
 const SOURCE_LABEL = {
   controller_live: 'Live status', controller_evidence: 'From recorded evidence', controller: 'Kordlet', agent_evidence: 'Agent answer',
@@ -51,6 +52,35 @@ function approvalActions(message, run) {
   return h('div', { class: 'msg-actions' }, approve, decline);
 }
 
+/**
+ * CHAT-PROPOSALS-01: the task change an answer proposed, as the controller checked it: each change and what it does
+ * in plain words, running work it stops called out, and Apply / Cancel while it is pending. A block the controller
+ * did not offer leaves a short note instead.
+ */
+function proposalView(message, run) {
+  const proposal = message.proposal;
+  if (!proposal) return message.proposal_note ? h('p', { class: 'proposal-note muted small', text: message.proposal_note }) : null;
+  const pending = pendingProposal(message);
+  const lines = proposalLines(proposal).map((line) => h('li', { class: line.stops ? 'stops' : '' }, line.stops ? icon('alert') : null, h('span', { text: line.text })));
+  const card = run?.card_id && state.cards?.get ? state.cards.get(run.card_id) || null : null;
+  const box = h('div', { class: 'proposal ' + (proposal.status || 'pending'), data: { proposal: proposal.id } },
+    h('div', { class: 'proposal-head' }, icon(proposal.stops_running ? 'alert' : 'spark'), h('strong', { text: proposalHeading(proposal) })),
+    h('ul', { class: 'proposal-effects' }, ...lines));
+  if (!pending) {
+    box.append(h('div', { class: 'msg-status small' }, icon(proposal.status === 'applied' ? 'check' : proposal.status === 'refused' ? 'alert' : 'stop'),
+      h('span', { text: proposalStatusText(proposal) })));
+    return box;
+  }
+  const warning = proposalWarning(proposal);
+  if (warning) box.append(h('p', { class: 'proposal-warning small', text: warning }));
+  const apply = h('button', { class: 'btn primary sm', type: 'button', text: 'Apply' });
+  const dismiss = h('button', { class: 'btn sm', type: 'button', text: 'Cancel' });
+  apply.addEventListener('click', async () => { apply.disabled = dismiss.disabled = true; await applyProposal(run.id, proposal, { card }); });
+  dismiss.addEventListener('click', async () => { apply.disabled = dismiss.disabled = true; await dismissProposal(run.id, proposal); });
+  box.append(h('div', { class: 'msg-actions' }, apply, dismiss));
+  return box;
+}
+
 /** Render one recorded run message. */
 export function messageView(message, run, cleanups) {
   if (message.role === 'user' && message.kind === 'steer') {
@@ -82,7 +112,8 @@ export function messageView(message, run, cleanups) {
   return h('div', { class: 'msg assistant' + (message.status === 'failed' ? ' failed' : ''), data: { id: message.id } },
     h('div', { class: 'msg-meta' }, h('span', { class: 'msg-who', text: 'Kordlet' }), h('span', { class: 'msg-source', text: label + (by ? ' · ' + by : '') }), time(message.created_at)),
     markdown(message.text || ''),
-    message.status === 'awaiting_approval' || message.approval_id ? approvalActions(message, run) : null);
+    message.status === 'awaiting_approval' || message.approval_id ? approvalActions(message, run) : null,
+    proposalView(message, run));
 }
 
 /** Locally pending message (sending / failed) for a run. */

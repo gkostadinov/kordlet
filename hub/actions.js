@@ -128,6 +128,33 @@ export async function restartStep(runId, step, { card = null } = {}) {
   } catch (error) { toast(error.message, 'error'); return false; }
 }
 
+/**
+ * CHAT-PROPOSALS-01: apply a task change an answer proposed (POST /runs/<id>/proposals/<proposal_id>/apply, owner
+ * only). The controller checks it again first and refuses a stale one with the reason; nothing is applied then.
+ */
+export async function applyProposal(runId, proposal, { card = null } = {}) {
+  try {
+    const result = await post('/runs/' + encodeURIComponent(runId) + '/proposals/' + encodeURIComponent(proposal.id) + '/apply', {});
+    toast(proposal.stops_running ? 'Applied. Running work stops as described; a moved step keeps its work.' : 'Applied.', 'success', { timeout: 7000 });
+    return result;
+  } catch (error) {
+    toast(error.message, 'error');
+    return null;
+  } finally {
+    loadBoard(); loadRun(runId);
+    if (card) await loadCard(card.id).catch(() => null);
+  }
+}
+
+/** CHAT-PROPOSALS-01: dismiss a pending proposal (POST /runs/<id>/proposals/<proposal_id>/cancel); nothing changes. */
+export async function dismissProposal(runId, proposal) {
+  try {
+    const result = await post('/runs/' + encodeURIComponent(runId) + '/proposals/' + encodeURIComponent(proposal.id) + '/cancel', {});
+    loadRun(runId);
+    return result;
+  } catch (error) { toast(error.message, 'error'); return null; }
+}
+
 export async function deleteCard(card) {
   try {
     const result = await keyed('delete', card.id, (idempotency_key) => post('/cards/' + encodeURIComponent(card.id) + '/delete', { idempotency_key }));

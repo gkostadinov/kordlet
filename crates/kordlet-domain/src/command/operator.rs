@@ -15,6 +15,22 @@ pub enum Cmd {
     /// `POST /api/v1/runs/<id>/restart-step` (RESTART-STEP-01): restart a running agent step on the current execution
     /// settings, keeping its work.
     RestartStep { run_id: String, body: Map<String, Value> },
+    /// `POST /api/v1/runs/<id>/move-step` (CHAT-PROPOSALS-01): run a queued agent step on another machine, or restart a
+    /// running one there keeping its work.
+    MoveStep { run_id: String, body: Map<String, Value> },
+    /// `POST /api/v1/runs/<id>/proposals/<proposal_id>/apply` (CHAT-PROPOSALS-01): apply a task change an answer
+    /// proposed. `actor` is the facade's owner actor; the decider refuses any other.
+    ApplyProposal {
+        run_id: String,
+        proposal_id: String,
+        actor: String,
+    },
+    /// `POST /api/v1/runs/<id>/proposals/<proposal_id>/cancel` (CHAT-PROPOSALS-01): dismiss a pending proposal.
+    CancelProposal {
+        run_id: String,
+        proposal_id: String,
+        actor: String,
+    },
     /// `POST /api/v1/runs/<id>/retry`.
     Retry { run_id: String, body: Map<String, Value> },
     /// `POST /api/v1/runs/<id>/repair`.
@@ -58,6 +74,17 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             crate::operator::cancel(ctx, &run)
         }
         Cmd::RestartStep { run_id, body } => crate::operator::restart_step(ctx, &run_id, &body),
+        Cmd::MoveStep { run_id, body } => crate::proposals::move_step(ctx, &run_id, &body),
+        Cmd::ApplyProposal {
+            run_id,
+            proposal_id,
+            actor,
+        } => crate::proposals::apply(ctx, &run_id, &proposal_id, &actor),
+        Cmd::CancelProposal {
+            run_id,
+            proposal_id,
+            actor,
+        } => crate::proposals::cancel(ctx, &run_id, &proposal_id, &actor),
         Cmd::Retry { run_id, body } => crate::operator::retry(ctx, &run_id, &body),
         Cmd::Repair { run_id, body } => crate::operator::repair(ctx, &run_id, &body),
         Cmd::Control { body } => crate::operator::control(ctx, &body),

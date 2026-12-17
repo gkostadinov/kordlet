@@ -451,6 +451,16 @@ textarea.input { resize: vertical; line-height: 1.5; }
 .msg-notice-body { flex: 1; min-width: 0; }
 .msg-notice-body .md p:last-child { margin: 0; }
 .msg-actions { display: flex; gap: 8px; margin-top: 6px; }
+/* CHAT-PROPOSALS-01: a task change an answer proposed, under the answer. */
+.proposal { margin-top: 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); }
+.proposal-head { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.proposal-head .icon { width: 14px; height: 14px; color: var(--text-3); }
+.proposal-effects { margin: 6px 0 0; padding-left: 18px; font-size: 13px; }
+.proposal-effects li.stops { color: var(--attention); list-style: none; margin-left: -18px; display: flex; gap: 6px; align-items: flex-start; }
+.proposal-effects li.stops .icon { width: 13px; height: 13px; margin-top: 3px; flex: none; }
+.proposal-warning { color: var(--attention); margin: 6px 0 0; }
+.proposal.applied .msg-status .icon { color: var(--success); } .proposal.refused .msg-status { color: var(--attention); }
+.proposal-note { margin: 6px 0 0; }
 .thinking-line { display: flex; align-items: center; gap: 8px; color: var(--text-2); font-size: 13px; }
 .thinking-text { margin-top: 4px; }
 .timeline, .timeline-wrap { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }

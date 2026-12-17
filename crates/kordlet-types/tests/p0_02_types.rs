@@ -405,6 +405,11 @@ fn v1_samples() -> Vec<(&'static str, Option<&'static str>, Value)> {
             json!({"job_id": "job-1", "stage": "implement", "attempt": 1, "worker_id": "worker-1", "harness": "codex", "next_harness": "codex", "actor": "owner"}),
         ),
         (
+            "job.reassigned",
+            run,
+            json!({"job_id": "job-1", "stage": "implement", "status": "queued", "machine": "win-box", "harness": "codex", "previous_harness": "claude", "restart": false, "actor": "owner"}),
+        ),
+        (
             "job.restart_queued",
             run,
             json!({"job_id": "job-1", "stage": "implement", "attempt": 1, "reason": "owner_restart", "message": "Restarting implementation on the current settings; its work is kept", "harness": "codex", "next_harness": "codex", "checkpoint_head": "a".repeat(40)}),
@@ -535,6 +540,26 @@ fn v1_samples() -> Vec<(&'static str, Option<&'static str>, Value)> {
             "answer.retry_requested",
             run,
             json!({"job_id": "job-1", "next_attempt": 2, "actor": "owner"}),
+        ),
+        (
+            "proposal.created",
+            run,
+            json!({"proposal_id": "prop-1", "message_id": "msg-1", "job_id": "job-2", "changes": ["move_step"], "stops_running": false}),
+        ),
+        (
+            "proposal.applied",
+            run,
+            json!({"proposal_id": "prop-1", "message_id": "msg-1", "changes": ["move_step"], "stops_running": false, "actor": "owner"}),
+        ),
+        (
+            "proposal.refused",
+            run,
+            json!({"proposal_id": "prop-1", "message_id": "msg-1", "reason": "win-box is offline", "actor": "owner"}),
+        ),
+        (
+            "proposal.cancelled",
+            run,
+            json!({"proposal_id": "prop-1", "message_id": "msg-1", "actor": "owner"}),
         ),
         (
             "deploy.queued",

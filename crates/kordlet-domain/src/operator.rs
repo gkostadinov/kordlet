@@ -1197,6 +1197,18 @@ pub fn cancel(ctx: &mut Ctx<'_>, run: &Run) -> Result<Decision, Rejection> {
 /// answers `already: true` and changes nothing. If the worker never answers (it went away), the step's lease expires
 /// and the expiry routes it as before.
 pub fn restart_step(ctx: &mut Ctx<'_>, run_id: &str, body: &Map<String, Value>) -> Result<Decision, Rejection> {
+    restart_step_on(ctx, run_id, body, None)
+}
+
+/// [`restart_step`] whose next attempt runs with `harness` when one is given (CHAT-PROPOSALS-01: the owner applied a
+/// proposal that switches the step's agent, or moves it and keeps its agent): it replaces the harness the owner pinned
+/// on the card, which a plain restart moves to. The caller has checked that the project allows it.
+pub fn restart_step_on(
+    ctx: &mut Ctx<'_>,
+    run_id: &str,
+    body: &Map<String, Value>,
+    chosen_harness: Option<&str>,
+) -> Result<Decision, Rejection> {
     use crate::failure_routing::{RESTART_REQUESTED, RESTARTABLE_STAGES, may_have_published, restart_message};
     let run = ctx.view.run(run_id).ok_or(Rejection::NotFound)?;
     let wanted = match body.get("job_id") {
@@ -1283,6 +1295,9 @@ pub fn restart_step(ctx: &mut Ctx<'_>, run_id: &str, body: &Map<String, Value>) 
         if plan::allowed_harnesses(&project).iter().any(|h| h == pinned) {
             next = json!(pinned);
         }
+    }
+    if let Some(chosen) = chosen_harness.filter(|h| !h.is_empty()) {
+        next = json!(chosen);
     }
     let mut request = json!({"attempt": attempt, "at": v1_now(ctx.now), "actor": "owner", "worker_id": worker_id,
         "harness": harness, "next_harness": next});
