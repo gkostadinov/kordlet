@@ -250,16 +250,20 @@ they do not establish an independent capture, passing tests or correctness.
   confined session (`git status --porcelain --ignore-submodules=dirty`); retention's status runs with
   `--ignore-submodules=dirty` for every worktree and checks a filled submodule's own work without its configuration.
   Every other in-job Git command, an unconfined read-only stage's check included, keeps v1's submodule handling. The
-  worker stops a session's whole process tree when it ends: its process group, and every descendant it saw while
-  tracking the tree (every quarter second), wherever it moved to, with the descendants of those it saw. Tracking
-  forgets a process once it exits, so a session that has started thousands of short-lived ones over hours still
-  records a new one (up to 1024 live at once; the worker logs a warning past that). On Linux the session's first process is also a child
-  subreaper (`PR_SET_CHILD_SUBREAPER`), so a process its tools orphan or detach into a session of their own
-  (`setsid`) stays below it while it runs and is seen and stopped with it. What survives is a process that left the
-  tree within the last tracking interval before the session's first process exited (on Linux), or left it by
-  starting a session of its own and being orphaned between two readings (on macOS, which has no subreaper): it keeps
-  writing the workspace under the same profile, though never a Git directory; the pinned commands and the submodule
-  settings are what keep its later changes from steering the worker's Git. The instruction files a CLI looks for
+  worker stops a session's whole process tree when it ends: its process group, every descendant it saw while tracking
+  the tree (every quarter second), wherever it moved to, with the descendants of those it saw (a daemon the session
+  started, such as a terminal multiplexer's server, goes with what it started since), and the members of the process
+  groups they started, so a process started moments before the stop, which stays in its parent's group, goes when the
+  stop kills that parent; each group is read again before it is signalled, and one that emptied, or whose id names
+  another process, is never signalled again. Tracking forgets a process once it exits, so a session that has started
+  thousands of short-lived ones over hours still records a new one (up to 1024 live at once; the worker logs a warning
+  past that). On Linux the session's first process is also a child subreaper (`PR_SET_CHILD_SUBREAPER`), so a process
+  its tools orphan or detach into a session of their own (`setsid`) stays below it while it runs and is seen and stopped
+  with it. What survives is a process that left the tree within the last tracking interval before the session's first
+  process exited (on Linux), or left it by starting a session or group of its own (`setsid`, `setpgid`) and being
+  orphaned between two readings (on macOS, which has no subreaper): it keeps writing the workspace under the same
+  profile, though never a Git directory; the pinned commands and the submodule settings are what keep its later changes
+  from steering the worker's Git. The instruction files a CLI looks for
   above its worktree (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `AGENTS.override.md`) read as missing in those
   denied directories; on macOS any other file there reads as refused (`EPERM`, not `ENOENT`), which a tool that
   searches upward for its own configuration may report, while on Linux a missing one reads as missing. On macOS no

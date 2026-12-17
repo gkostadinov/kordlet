@@ -114,6 +114,35 @@ fn helper() {
             }
             println!("STDIN-CLOSED");
         }
+        "detach-relay" => {
+            // A tool's shell in a session of its own (`relay`), which starts a process (`late-spawner`) and exits; the
+            // orphan then starts a sleeper of its own. Then this leader hangs until the deadline.
+            let relay = std::env::current_dir().unwrap().join("relay");
+            kordlet_proc::spawn_detached(&helper_command(&me, &relay, Duration::from_secs(60))).unwrap();
+            loop {
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        }
+        "relay" => {
+            let late = std::env::current_dir().unwrap().join("late");
+            std::process::Command::new(&me)
+                .args(["--exact", "helper", "--nocapture", "--test-threads=1", "-q"])
+                .current_dir(late)
+                .spawn()
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(1000));
+        }
+        "late-spawner" => {
+            // Orphaned by now; starts the sleeper and exits at once, so only the relay's group still ties the sleeper
+            // to the tree.
+            std::thread::sleep(Duration::from_millis(1500));
+            let sleeper = std::process::Command::new(&me)
+                .args(["--exact", "helper", "--nocapture", "--test-threads=1", "-q"])
+                .current_dir(sleep_dir())
+                .spawn()
+                .unwrap();
+            std::fs::write(Path::new("../..").join(PID_FILE), sleeper.id().to_string()).unwrap();
+        }
         "long-line-then-more" => {
             let mut out = std::io::stdout().lock();
             std::io::Write::write_all(&mut out, b"before\n").unwrap();
@@ -321,6 +350,28 @@ fn a_deadline_always_fails_and_stops_the_whole_tree() {
     let elapsed = seconds(kordlet_proc::continuous_us() - started);
     assert!(elapsed < 8.0, "took {elapsed} s");
     assert!(wait_gone(&grandchild), "the orphaned grandchild survived");
+}
+
+// ORPHAN-STOP-01: a sleeper started by an orphan of a tool's shell in a session of its own, after the shell exited,
+// dies with the stop although its parent exited at once: the stop kills the groups recorded processes started.
+#[cfg(unix)]
+#[test]
+fn an_orphan_in_its_own_session_and_what_it_starts_later_die_with_the_stop() {
+    let fixture = Fixture::new("detach-relay");
+    let relay = fixture.dir.path().join("relay");
+    std::fs::create_dir_all(relay.join("late")).unwrap();
+    std::fs::write(relay.join(ROLE_FILE), "relay").unwrap();
+    std::fs::write(relay.join("late").join(ROLE_FILE), "late-spawner").unwrap();
+    let mut sink = Watcher::new(&fixture);
+    let cancel = CancelToken::new();
+    let watcher_fixture = &fixture;
+    let sleeper = std::thread::scope(|s| {
+        let probe = s.spawn(|| wait_for_grandchild(watcher_fixture));
+        let result = run(&fixture.command(Duration::from_secs(4)), &mut sink, &cancel).unwrap();
+        assert!(result.timed_out);
+        probe.join().unwrap()
+    });
+    assert!(wait_gone(&sleeper), "the orphan's late sleeper survived the stop");
 }
 
 #[test]

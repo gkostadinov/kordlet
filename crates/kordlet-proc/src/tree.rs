@@ -129,7 +129,7 @@ fn descendants_of(roots: &std::collections::BTreeSet<u32>, rows: &[ProcRow]) -> 
                 }
             }
         }
-        if owned.len() == before || owned.len() > MAX_TRACKED {
+        if owned.len() == before || owned.len() - roots.len() > MAX_TRACKED {
             break;
         }
     }
@@ -149,6 +149,11 @@ fn descendants_of(roots: &std::collections::BTreeSet<u32>, rows: &[ProcRow]) -> 
 fn record(known: &mut BTreeMap<u32, ProcRow>, leader: u32, rows: &[ProcRow]) -> bool {
     let live: BTreeMap<u32, &ProcRow> = rows.iter().filter(|r| !r.zombie).map(|r| (r.pid, r)).collect();
     known.retain(|pid, row| live.get(pid).is_some_and(|now| now.start == row.start));
+    for (pid, row) in known.iter_mut() {
+        if let Some(now) = live.get(pid) {
+            *row = **now;
+        }
+    }
     let mut roots: std::collections::BTreeSet<u32> = known.keys().copied().collect();
     roots.insert(leader);
     let mut complete = true;
@@ -163,6 +168,23 @@ fn record(known: &mut BTreeMap<u32, ProcRow>, leader: u32, rows: &[ProcRow]) -> 
         }
     }
     complete
+}
+
+/// Updates `led`, the process groups that recorded processes started (by id, with the birth time of the process that
+/// started each), from the process table `rows`. A group stays while it has a live member, also once the process that
+/// started it exited; it goes for good once a reading finds it empty, or its id names another process (a group id is
+/// the pid of the process that started it, given out again only once the group is empty). A recorded process that
+/// leads its group adds it. `own` is the group of the process that holds the tree, never added. Pure.
+#[cfg(any(unix, test))]
+fn record_groups(led: &mut BTreeMap<u32, u64>, known: &BTreeMap<u32, ProcRow>, rows: &[ProcRow], own: Option<u32>) {
+    let live: BTreeMap<u32, &ProcRow> = rows.iter().filter(|r| !r.zombie).map(|r| (r.pid, r)).collect();
+    let members: std::collections::BTreeSet<u32> = live.values().map(|r| r.pgid).collect();
+    led.retain(|group, start| members.contains(group) && live.get(group).is_none_or(|r| r.start == *start));
+    for row in known.values() {
+        if row.pgid == row.pid && row.pid > 1 && Some(row.pid) != own {
+            led.entry(row.pid).or_insert(row.start);
+        }
+    }
 }
 
 /// Whether `pid` is `root` itself or one of its descendants, by walking parents in a table. Pure. The root must be
@@ -408,6 +430,9 @@ pub struct Spawned {
     /// `track` once found more live descendants than it records (warned once).
     #[cfg(unix)]
     crowded: bool,
+    /// The process groups recorded processes started ([`record_groups`]).
+    #[cfg(unix)]
+    led: BTreeMap<u32, u64>,
     exited: bool,
     /// `stop` has run at least once.
     stopped: bool,
@@ -439,6 +464,7 @@ impl Spawned {
                 known: BTreeMap::new(),
                 identity_ok: true,
                 crowded: false,
+                led: Default::default(),
                 exited: false,
                 stopped: false,
                 finished: false,
@@ -504,7 +530,8 @@ impl Spawned {
             let pid = self.pid();
             match (self.table)() {
                 Some(rows) => {
-                    if !record(&mut self.known, pid, &rows) && !self.crowded {
+                    let complete = self.read(&rows);
+                    if !complete && !self.crowded {
                         self.crowded = true;
                         tracing::warn!(
                             pid,
@@ -554,6 +581,13 @@ impl Spawned {
     /// grace, with `windows::STOPPED_EXIT_CODE` (the runner gives a child that reported a terminal result its grace
     /// before it calls this).
     pub fn stop(&mut self, grace: Duration) -> StopReport {
+        if self.finished {
+            // The leader was reaped: its pid, and so its group id, may belong to another process now.
+            return StopReport {
+                clean: true,
+                leader_had_exited: true,
+            };
+        }
         self.stopped = true;
         let leader_had_exited = self.has_exited().unwrap_or(false);
         #[cfg(unix)]
@@ -561,6 +595,9 @@ impl Spawned {
             self.track();
             let pid = self.pid();
             self.signal_known(libc::SIGTERM);
+            for group in self.groups() {
+                let _ = crate::posix::killpg(group, libc::SIGTERM);
+            }
             let _ = crate::posix::killpg(pid, libc::SIGTERM);
             if !self.wait_exit(grace) {
                 let _ = crate::posix::killpg(pid, libc::SIGKILL);
@@ -569,6 +606,10 @@ impl Spawned {
             }
             // Members of the group that ignored the polite signal, and descendants in their own sessions.
             let _ = crate::posix::killpg(pid, libc::SIGKILL);
+            self.track();
+            for group in self.groups() {
+                let _ = crate::posix::killpg(group, libc::SIGKILL);
+            }
             let mut clean = self.has_exited().unwrap_or(false) && self.settle();
             clean &= self.identity_ok;
             StopReport {
@@ -594,6 +635,28 @@ impl Spawned {
         }
     }
 
+    /// Updates the recorded processes ([`record`]) and the groups they started ([`record_groups`]) from one reading of
+    /// the process table; answers whether every live descendant could be recorded.
+    #[cfg(unix)]
+    fn read(&mut self, rows: &[ProcRow]) -> bool {
+        let pid = self.pid();
+        let complete = record(&mut self.known, pid, rows);
+        let own = rows.iter().find(|r| r.pid == std::process::id()).map(|r| r.pgid);
+        record_groups(&mut self.led, &self.known, rows, own);
+        complete
+    }
+
+    /// The process groups recorded processes started that had members at the last reading ([`record_groups`]), the
+    /// leader's own left out: a process started moments before the stop, too late for a reading, stays in its parent's
+    /// group when the stop kills that parent. Each is the tree's own, and a group the tree only joined (the holder's
+    /// own, when the leader shares it) is never one. Read again right before each signal, since an emptied group's id
+    /// may be given out again.
+    #[cfg(unix)]
+    fn groups(&self) -> Vec<u32> {
+        let pid = self.pid();
+        self.led.keys().copied().filter(|group| *group != pid).collect()
+    }
+
     #[cfg(unix)]
     fn signal_known(&mut self, sig: i32) {
         for row in self.known.values() {
@@ -601,7 +664,9 @@ impl Spawned {
         }
     }
 
-    /// Kills recorded descendants that are still alive and waits briefly; true when none and no group member is left.
+    /// Kills recorded descendants that are still alive, and the members of the leader's group and of the groups
+    /// recorded processes started ([`Self::groups`]), recording at each reading any child a living one started since,
+    /// and waits briefly; true when none is left.
     #[cfg(unix)]
     fn settle(&mut self) -> bool {
         let pid = self.pid();
@@ -611,10 +676,16 @@ impl Spawned {
                 self.identity_ok = false;
                 return false;
             };
+            self.read(&rows);
+            let groups = self.groups();
             let live: Vec<ProcRow> = rows
                 .iter()
                 .filter(|r| !r.zombie && r.pid != pid)
-                .filter(|r| r.pgid == pid || self.known.get(&r.pid).is_some_and(|k| k.start == r.start))
+                .filter(|r| {
+                    r.pgid == pid
+                        || groups.contains(&r.pgid)
+                        || self.known.get(&r.pid).is_some_and(|k| k.start == r.start)
+                })
                 .copied()
                 .collect();
             if live.is_empty() {
@@ -627,8 +698,26 @@ impl Spawned {
                 let _ = signal_identity(&row.identity(), libc::SIGKILL);
             }
             let _ = crate::posix::killpg(pid, libc::SIGKILL);
+            for group in &groups {
+                let _ = crate::posix::killpg(*group, libc::SIGKILL);
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Reaps the leader when it has exited, and its status; `None` while it runs. A reaped tree is never signalled again
+    /// (`stop` and dropping it do nothing), since its pid may be given out again: only for a holder that tracks nothing
+    /// below the leader (the launcher), whose descendants then go on their own.
+    pub fn reap_if_exited(&mut self) -> io::Result<Option<ExitStatus>> {
+        if self.finished {
+            return Ok(None);
+        }
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            self.exited = true;
+            self.finished = true;
+        }
+        Ok(status)
     }
 
     /// Reaps the leader and returns its status. Call after `stop` or once `has_exited` is true and the tree has been
@@ -789,6 +878,58 @@ mod tests {
         rows.extend((0..=MAX_TRACKED as u32).map(|i| row(2000 + i, 10, 2000 + i as u64)));
         assert!(!record(&mut crowded, 10, &rows));
         assert_eq!(crowded.len(), MAX_TRACKED);
+    }
+
+    // ORPHAN-STOP-01: the groups a stop also kills are those recorded processes started: kept while a member lives,
+    // also after the process that started it exited, dropped once empty, and never one a recorded process only joined
+    // (the holder's own group, when the leader did not start a session of its own).
+    #[test]
+    fn a_stop_kills_only_groups_its_recorded_processes_started() {
+        let grouped = |pid: u32, ppid: u32, pgid: u32, start: u64| ProcRow {
+            pgid,
+            ..row(pid, ppid, start)
+        };
+        let shell = grouped(500, 10, 500, 600);
+        let test = grouped(501, 500, 500, 601);
+        let plain = grouped(502, 10, 7, 602);
+        let mut known = BTreeMap::new();
+        let mut led = BTreeMap::new();
+        let ids = |led: &BTreeMap<u32, u64>| led.keys().copied().collect::<Vec<_>>();
+        let rows = [row(1, 0, 0), grouped(10, 7, 7, 100), shell, test, plain];
+        record(&mut known, 10, &rows);
+        record_groups(&mut led, &known, &rows, Some(7));
+        assert_eq!(ids(&led), [500]);
+
+        // The shell exited; the test it started is still in its group.
+        let rows = [row(1, 0, 0), grouped(501, 1, 500, 601)];
+        record(&mut known, 10, &rows);
+        record_groups(&mut led, &known, &rows, Some(7));
+        assert_eq!(ids(&led), [500]);
+
+        // The shell's pid went to an unrelated process that started a group of its own: not the shell's group any more,
+        // and it stays gone.
+        let rows = [row(1, 0, 0), grouped(500, 1, 500, 900), grouped(501, 1, 500, 601)];
+        record(&mut known, 10, &rows);
+        record_groups(&mut led, &known, &rows, Some(7));
+        assert!(led.is_empty());
+        let rows = [row(1, 0, 0), grouped(501, 1, 500, 601)];
+        record_groups(&mut led, &known, &rows, Some(7));
+        assert!(led.is_empty());
+
+        // An emptied group goes.
+        led.insert(500, 600);
+        let rows = [row(1, 0, 0)];
+        record(&mut known, 10, &rows);
+        record_groups(&mut led, &known, &rows, Some(7));
+        assert!(led.is_empty());
+
+        // A recorded process that later starts a group of its own adds it.
+        let rows = [row(1, 0, 0), grouped(10, 7, 7, 100), grouped(600, 10, 7, 700)];
+        record(&mut known, 10, &rows);
+        let rows = [row(1, 0, 0), grouped(10, 7, 7, 100), grouped(600, 10, 600, 700)];
+        record(&mut known, 10, &rows);
+        record_groups(&mut led, &known, &rows, Some(7));
+        assert_eq!(ids(&led), [600]);
     }
 
     #[test]

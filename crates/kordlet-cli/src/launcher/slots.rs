@@ -354,7 +354,8 @@ struct Proc(kordlet_proc::tree::Spawned);
 
 impl Child for Proc {
     fn exited(&mut self) -> Option<bool> {
-        match self.0.child_mut().try_wait() {
+        // Reaped through the tree, so neither `stop` nor dropping it signals the pid afterwards.
+        match self.0.reap_if_exited() {
             Ok(Some(status)) => Some(status.success()),
             Ok(None) => None,
             Err(_) => Some(false),
