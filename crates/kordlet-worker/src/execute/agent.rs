@@ -1743,11 +1743,13 @@ impl WorkerHost {
         let integration = checkout
             .apply_integration(self.artifacts.as_ref())
             .map_err(|e| self.failure(&e))?;
-        // DEST-UPDATE-01: a destination update whose apply left work for an agent is snapshotted now, so its review
-        // learns which files the agent changed. Optional evidence: without it the review is the whole one.
+        // DEST-UPDATE-01: a destination update whose apply left conflicts is snapshotted now, so its review learns
+        // which files the agent changed. `git apply --3way` applies all or nothing: one that failed outright applied
+        // nothing, so there the whole change is the agent's and the review is the whole one (no snapshot). Optional
+        // evidence: without it the review is the whole one too.
         let update_snapshot = integration
             .as_ref()
-            .filter(|i| stage == "implement" && i.mechanical && !(i.applied && i.conflicts.is_empty()))
+            .filter(|i| stage == "implement" && i.mechanical && !i.conflicts.is_empty())
             .and_then(|_| checkout.snapshot_tree().ok());
         let ci_starting_tree = if stage == "implement" && spec.get("ci_source_repair_required") == Some(&json!(true)) {
             git.try_git(&cwd, &["write-tree"])

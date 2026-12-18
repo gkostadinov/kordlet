@@ -3483,6 +3483,7 @@ mod tests {
             .unwrap();
         assert_eq!(unmerged.text().trim(), "shared.txt");
         assert!(!step.git_dir().join("kordlet-update-snapshot.index").exists());
+        assert!(!step.git_dir().join("kordlet-update-snapshot.index.lock").exists());
         // The agent keeps both sides of the conflict and moves the approved feature line, which a comparison of the
         // added and removed lines alone would miss.
         std::fs::write(step.path().join("shared.txt"), "newer\napproved\n").unwrap();

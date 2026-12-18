@@ -280,15 +280,26 @@ pub struct Touched {
 impl Checkout {
     /// DEST-UPDATE-01: a tree of the worktree as it is now (every file but the ignored ones and the dependency
     /// links, as the step's own commit takes them), written through a temporary index, so the worktree's index keeps
-    /// its conflict state for the agent. Taken right after an apply that left work for an agent, so
+    /// its conflict state for the agent. The temporary index starts as a copy of the real one, so Git re-hashes only
+    /// the files that changed, not the whole worktree. Taken right after an apply that left conflicts, so
     /// [`Checkout::touched_since`] names the files the agent changed.
     pub fn snapshot_tree(&self) -> Result<String, FailureCode> {
         let index = self.git_dir().join("kordlet-update-snapshot.index");
-        let _ = std::fs::remove_file(&index);
+        let lock = self.git_dir().join("kordlet-update-snapshot.index.lock");
+        let clear = || {
+            let _ = std::fs::remove_file(&index);
+            let _ = std::fs::remove_file(&lock);
+        };
+        clear();
         let timeout = Duration::from_secs(120);
         let tree = (|| {
-            self.git
-                .run_on_index(&self.path, &index, &["read-tree", "HEAD"], timeout)?;
+            let real = self.git_dir().join("index");
+            let copied =
+                std::fs::symlink_metadata(&real).is_ok_and(|m| m.is_file()) && std::fs::copy(&real, &index).is_ok();
+            if !copied {
+                self.git
+                    .run_on_index(&self.path, &index, &["read-tree", "HEAD"], timeout)?;
+            }
             let mut add = vec!["add", "--all", "--", "."];
             if self.dependency_enabled {
                 add.extend(DEPENDENCY_EXCLUDES);
@@ -297,7 +308,7 @@ impl Checkout {
             let out = self.git.run_on_index(&self.path, &index, &["write-tree"], timeout)?;
             Ok(out.text().trim().to_string())
         })();
-        let _ = std::fs::remove_file(&index);
+        clear();
         tree
     }
 

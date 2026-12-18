@@ -117,11 +117,13 @@ instead of starting from a head that is about to move again. Only work that goes
 running merge, a queued merge that an online, enabled worker could claim (or that was leased in the last ten minutes),
 and an update that has a running or queued step or is in a working status. An update resting in Planned, Implemented
 or Tested counts only while its card is on autopilot, a parked one only while its wait clears without the owner, and a
-run whose merge succeeded (one that deploys next, say) no longer counts. No run holds the waiting updates for more than
-90 minutes: past that, the first one starts anyway, and if it goes stale on that run it simply waits again. Waiting
+run whose merge succeeded (one that deploys next, say) no longer counts. A run that stops progressing (no running step
+with a live lease and no step created, started or finished for 90 minutes) no longer holds the waiting updates: the
+first one starts anyway, and if it goes stale on that run it simply waits again. A run that keeps progressing holds
+them however long it takes. Waiting
 updates go first come, first served by when their merges stopped. Once nothing holds the branch, the first one starts
-from the newest head known: the merge commit a run in flight left after the update began to wait, else the newest head
-a stopped merge saw (both by the controller's clock); a stop for the owner lets the next one go at once. An update whose
+from the newest head known: the merge commit a run in flight left after the update began to wait or up to two minutes
+before the newest receipt was handled, else the newest head a stopped merge saw (both by the controller's clock); a stop for the owner lets the next one go at once. An update whose
 own merge finds the branch moved again queues behind the others like a new one. A waiting card whose task is trashed,
 cancelled or started again leaves the queue. Waiting spends no budget. The card shows **Waiting for another merge**,
 names the task ahead and the branch, and opens that task (**Open the task ahead**); its timeline shows
@@ -133,15 +135,17 @@ keeping the newer branch's work and the approved change's intent, to adapt the c
 it, and to make the code it touched compile with the narrowest fast check; it does not run full test suites, the task's
 original verification or sample steps, or redo finished work, and ends at once when nothing is left. Its task text
 gives the original request only as background (the title and first paragraph, marked as already implemented, tested
-and approved), and its session gets at most 60 minutes. Before the agent starts, the worker snapshots the worktree as
-the apply left it (through a temporary index, so the real index keeps its conflicts); afterwards it records the
+and approved), and its session gets at most 60 minutes. When the apply left conflicts, before the agent starts the
+worker snapshots the worktree as the apply left it (through a temporary copy of the index, so the real index keeps its
+conflicts); afterwards it records the
 conflicts the agent was given and the files the agent changed since the snapshot (`data.integration.changed_files`,
 names only, at most 100, with `changed_files_total` and `changed_files_truncated`). The update's review then gets the
 earlier approval's summary, those conflicts and files, how to read them (`git diff <base> HEAD -- <file>`, which shows
 the approved change and the resolution together, since no diff of the resolution alone is recorded), the whole request
 (up to 9,000 characters) marked as background, and is told not to build or run tests: the trusted tests already ran on
-that snapshot. When the list was cut short or not recorded, or a clean apply is not line for line the approved change,
-the review is the whole one, as before. A rejection goes the normal repair way.
+that snapshot. When the apply failed outright (it applies all or nothing, so the agent applied the whole change), the
+list was cut short or not recorded, or a clean apply is not line for line the approved change, the review is the whole
+one, as before. A rejection goes the normal repair way.
 
 Only a failed artifact read with a normalized temporary transport error can
 retry automatically. Identity, checksum, signature and source mismatches remain

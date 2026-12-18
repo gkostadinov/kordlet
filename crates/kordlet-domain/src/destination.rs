@@ -726,9 +726,10 @@ pub const WAITING_REASON: &str = "destination_update_waiting";
 /// patch that did not apply. It only resolves them and type-checks.
 pub const AGENT_TIMEOUT_S: i64 = 60 * 60;
 
-/// How long one run in flight into a destination may hold the updates waiting for it. A run that stops progressing
-/// without failing (a merge nothing can claim yet, a parked update) would otherwise hold every update into its branch
-/// for good; past this, the first waiting update starts anyway, and an update that goes stale on it waits again.
+/// How long a run in flight into a destination may go without progress (no live lease, no step change) and still
+/// hold the updates waiting for it. A run that stops progressing without failing (a merge nothing can claim yet, a
+/// parked update) would otherwise hold every update into its branch for good; past this, the first waiting update
+/// starts anyway, and an update that goes stale on it waits again. A progressing run holds them however long it takes.
 pub const HOLD_LIMIT_S: f64 = 90.0 * 60.0;
 
 /// How long after its last lease a queued merge still counts as in flight although no online worker can claim it now
@@ -947,18 +948,45 @@ fn in_flight(here: &Here<'_>, project: &str, target: &str, except_root: Option<&
     out
 }
 
-/// The runs in flight into a destination that hold its waiting updates: [`in_flight`] without those that have held
-/// it for [`HOLD_LIMIT_S`] or more (`heads.<key>.held`, stamped by [`start_waiting`] and [`wait`]).
+/// The runs in flight into a destination that hold its waiting updates: [`in_flight`] without those that stopped
+/// progressing ([`progressing`]). A healthy run holds them however long it takes: starting the next update past it
+/// would only go stale on its merge and spend update budget.
 fn blockers(here: &Here<'_>, queue: &Value, project: &str, target: &str, except_root: Option<&str>) -> Vec<Value> {
     let held = g(g(g(queue, "heads"), &dest_key(project, target)), "held");
-    let now = here.now_s();
     in_flight(here, project, target, except_root)
         .into_iter()
-        .filter(|run| {
-            let since = gs(run, "id").and_then(|id| py_num(g(held, id)));
-            since.is_none_or(|since| now - since < HOLD_LIMIT_S)
-        })
+        .filter(|run| progressing(here, run, held))
         .collect()
+}
+
+/// Whether a run in flight is still progressing: a running step holds a live lease, or a step of the run changed
+/// (was created, started or finished) less than [`HOLD_LIMIT_S`] ago. A run none of whose steps records when it
+/// changed is measured from when it began to hold the destination (`held`).
+fn progressing(here: &Here<'_>, run: &Value, held: &Value) -> bool {
+    let id = gs(run, "id").unwrap_or_default();
+    let now = here.now_s();
+    let steps = here.view.steps_of_run(id);
+    let mut last: Option<f64> = None;
+    for step in &steps {
+        let job = step.to_v1();
+        if gs(&job, "status") == Some("running")
+            && here
+                .view
+                .lease(step.id())
+                .is_some_and(|lease| (lease.lease_until_us as i64) > here.now.0)
+        {
+            return true;
+        }
+        for key in ["created_at", "started_at", "completed_at", "updated_at"] {
+            if let Some(at) = gs(&job, key).and_then(kordlet_types::time::parse_rfc3339).map(epoch_s) {
+                last = Some(last.map_or(at, |l: f64| l.max(at)));
+            }
+        }
+    }
+    match last.or_else(|| py_num(g(held, id))) {
+        Some(at) => now - at < HOLD_LIMIT_S,
+        None => true,
+    }
 }
 
 /// Stamps when each run in flight into a destination began to hold its waiting updates, and forgets the runs no
@@ -1087,16 +1115,26 @@ fn note(queue: &mut Value, key: &str, head: &Value, at: f64, (head_key, at_key):
     update(queue, json!({"heads": heads}));
 }
 
-/// The head a waiting update starts from: the merge commit a watched run left after the update began to wait, else
-/// the newest head a stopped merge's receipt saw (both by the controller's clock), else its own receipt's.
+/// How long before a receipt's handling a watched merge may have completed and still be preferred to the head the
+/// receipt saw: the worker observed the branch before the controller handled the receipt.
+const MERGE_RECEIPT_SLACK_S: f64 = 120.0;
+
+/// The head a waiting update starts from: the merge commit a watched run left after the update began to wait or the
+/// newest receipt was handled (less [`MERGE_RECEIPT_SLACK_S`]), else the newest head a stopped merge's receipt saw
+/// (both by the controller's clock), else its own receipt's.
 fn start_head(known: &Value, entry: &Value) -> (Value, Value) {
     let since = entry_since(entry);
     let merged = g(known, "merged_head");
     let merged_at = py_num(g(known, "merged_at"));
     let observed_at = py_num(g(known, "at"));
+    // A receipt is stamped when the controller handled it, after the worker observed the branch: a merge that
+    // completed up to MERGE_RECEIPT_SLACK_S before that may be newer than what the receipt saw.
+    let latest = match (since, observed_at) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
     if is_sha(merged)
-        && let Some(at) = merged_at.filter(|at| since.is_none_or(|since| *at > since))
-        && observed_at.is_none_or(|observed| at >= observed)
+        && let Some(at) = merged_at.filter(|at| latest.is_none_or(|latest| *at + MERGE_RECEIPT_SLACK_S >= latest))
     {
         return (merged.clone(), json!(at));
     }
@@ -1371,6 +1409,14 @@ pub(crate) fn start_waiting(work: &mut Work<'_, '_>, seams: &Seams) {
         update(&mut queue, json!({"heads": heads_now}));
         if entries.iter().any(|e| entry_key(e) == *key) {
             hold(&mut queue, key, &flying, now_s);
+        } else {
+            // Nobody waits: a stamp kept now would count against the next waiter.
+            let mut heads_now = g(&queue, "heads").as_object().cloned().unwrap_or_default();
+            if let Some(Value::Object(known)) = heads_now.get_mut(key)
+                && known.remove("held").is_some()
+            {
+                update(&mut queue, json!({"heads": heads_now}));
+            }
         }
     }
     // Per destination, in the order of its first waiting entry: start the first one when nothing holds it.
@@ -1477,13 +1523,17 @@ fn refresh_waiting(work: &mut Work<'_, '_>, entry: &Value, ahead: &(Ahead, usize
         return;
     };
     let wait = g(&state, WAIT_KEY).clone();
-    if gs(&wait, "ahead_run_id") == Some(ahead.0.run_id.as_str()) && py_int(g(&wait, "others")) == Some(ahead.1 as i128)
-    {
-        return;
-    }
     let Some(root) = work.run(&root_id) else {
         return;
     };
+    // A card that began to wait before its progress named the stopped merge gets it too (its skip action needs it).
+    let named = truthy(g(g(&root, "ci_recovery"), "merge_job_id"));
+    if named
+        && gs(&wait, "ahead_run_id") == Some(ahead.0.run_id.as_str())
+        && py_int(g(&wait, "others")) == Some(ahead.1 as i128)
+    {
+        return;
+    }
     let run_id = gs(entry, "run_id").unwrap_or_default().to_string();
     let job_id = gs(entry, "job_id").unwrap_or_default().to_string();
     let Some(run) = work.run(&run_id) else {
@@ -1818,7 +1868,11 @@ pub fn narrow_review(view: &dyn View, run: &Value) -> Option<NarrowReview> {
     }
     // Only an agent's resolution with the files it touched is reviewed narrowly; a clean apply that is not line for
     // line the approved change, a list cut short, or none recorded gets the whole review.
+    // `git apply --3way` applies all or nothing: only an apply that left conflicts applied the rest of the approved
+    // change, so only then does the approval stand for the files the agent did not change. One that failed outright
+    // applied nothing, and the agent may have re-applied only part of the change.
     if !is_true(g(integration, "resolved_by_agent"))
+        || g(integration, "conflicts").as_array().is_none_or(|c| c.is_empty())
         || !g(integration, "changed_files").is_array()
         || is_true(g(integration, "changed_files_truncated"))
     {
@@ -1850,16 +1904,10 @@ pub fn narrow_review(view: &dyn View, run: &Value) -> Option<NarrowReview> {
             clip(&approval, APPROVAL_CLIP)
         ));
     }
-    if conflicts.is_empty() {
-        text.push_str(&format!(
-            "\nThe approved change did not apply cleanly to {target} at {base}; an agent applied the rest."
-        ));
-    } else {
-        text.push_str(&format!(
-            "\nApplying the approved change to {target} at {base} left conflicts in: {}; an agent resolved them.",
-            list(&conflicts)
-        ));
-    }
+    text.push_str(&format!(
+        "\nApplying the approved change to {target} at {base} left conflicts in: {}; an agent resolved them.",
+        list(&conflicts)
+    ));
     if changed.is_empty() {
         text.push_str(
             "\nThe agent changed no file after the apply; check only that the change works with the newer destination \
@@ -2976,6 +3024,92 @@ mod tests {
     }
 
     #[test]
+    fn a_run_that_keeps_progressing_holds_the_waiting_updates_however_long_it_takes() {
+        let mut world = World::new();
+        other_task(&mut world, "b", "Other task", "running");
+        stop_on(&mut world, "run-root", "job-merge", E);
+        assert_eq!(queue(&world), ["run-root"]);
+        // Two hours on, its running merge still holds a live lease.
+        world.now = TsUs(NOW.0 + 120 * 60 * TsUs::SECOND);
+        world.view.leases.insert(
+            "job-b-merge".into(),
+            kordlet_types::LeaseState {
+                step: "job-b-merge".into(),
+                attempt: 1,
+                token_hash: Vec::new(),
+                lease_until_us: (world.now.0 + 60 * TsUs::SECOND) as u64,
+                last_beat_us: world.now.0 as u64,
+            },
+        );
+        tick(&mut world);
+        assert_eq!(queue(&world), ["run-root"], "a live lease is progress");
+        // Its lease lapses, but its merge started again an hour ago: measured from that change, it still holds.
+        world.view.leases.clear();
+        let started = kordlet_types::time::rfc3339(TsUs(NOW.0 + 60 * 60 * TsUs::SECOND));
+        world.patch("step", "job-b-merge", json!({"started_at": started}));
+        tick(&mut world);
+        assert_eq!(queue(&world), ["run-root"], "a step changed less than 90 minutes ago");
+        // Ninety minutes after that change with no progress, it no longer holds the waiting update.
+        world.now = TsUs(NOW.0 + 151 * 60 * TsUs::SECOND);
+        tick(&mut world);
+        assert!(queue(&world).is_empty());
+        assert!(active_update(&world, "run-root").is_some());
+    }
+
+    #[test]
+    fn a_hold_is_forgotten_once_nobody_waits_so_a_later_waiter_gets_its_full_wait() {
+        let mut world = World::new();
+        other_task(&mut world, "b", "Other task", "running");
+        stop_on(&mut world, "run-root", "job-merge", E);
+        let held = |world: &World| {
+            world
+                .view
+                .setting(QUEUE_KEY)
+                .map(|q| q["heads"]["demo release"].get("held").cloned())
+                .unwrap_or_default()
+        };
+        assert!(held(&world).is_some());
+        // The waiting card is trashed: nobody waits, so the stamp on the run ahead goes.
+        world.setting(
+            "task_lifecycle:card-root",
+            json!({"deleted_at": "2026-01-01T00:00:00Z"}),
+        );
+        tick(&mut world);
+        assert!(queue(&world).is_empty());
+        assert_eq!(held(&world), None);
+        // Ninety-one minutes later another merge stops behind the same run: it waits its own ninety minutes.
+        world.now = TsUs(NOW.0 + 91 * 60 * TsUs::SECOND);
+        other_task(&mut world, "c", "Third task", "failed");
+        stop_on(&mut world, "run-c", "job-c-merge", E);
+        assert_eq!(queue(&world), ["run-c"]);
+        assert_eq!(active_update(&world, "run-c"), None);
+        assert_eq!(
+            world.run("run-c")["ci_recovery"]["waiting_for"]["run_id"],
+            json!("run-b")
+        );
+    }
+
+    #[test]
+    fn a_card_that_began_waiting_without_naming_its_merge_gets_the_skip_action_on_the_next_tick() {
+        let mut world = World::new();
+        other_task(&mut world, "b", "Other task", "running");
+        stop_on(&mut world, "run-root", "job-merge", E);
+        // A progress written before it named the stopped merge.
+        let mut progress = world.run("run-root")["ci_recovery"].clone();
+        if let Value::Object(map) = &mut progress {
+            map.remove("merge_run_id");
+            map.remove("merge_job_id");
+        }
+        world.patch("run", "run-root", json!({"ci_recovery": progress}));
+        tick(&mut world);
+        let progress = &world.run("run-root")["ci_recovery"];
+        assert_eq!(
+            (progress["merge_run_id"].as_str(), progress["merge_job_id"].as_str()),
+            (Some("run-root"), Some("job-merge"))
+        );
+    }
+
+    #[test]
     fn a_waiting_update_starts_from_the_newest_merge_into_its_branch_whatever_clock_its_receipt_used() {
         let mut world = World::new();
         publisher(&mut world);
@@ -3127,6 +3261,12 @@ mod tests {
             (
                 "run-w",
                 json!({"mechanical": false, "resolved_by_agent": true, "conflicts": ["src/a.rs"]}),
+            ),
+            // An apply that failed outright applied nothing: the agent may have re-applied only part of the change.
+            (
+                "run-y",
+                json!({"mechanical": false, "resolved_by_agent": true, "applied": false, "conflicts": [],
+                       "changed_files": ["src/a.rs"], "changed_files_total": 1, "changed_files_truncated": false}),
             ),
             (
                 "run-x",
