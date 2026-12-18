@@ -1,10 +1,11 @@
 name = "a-claude-plan-uses-the-native-schema-read-only-and-arrives-whole-above-24000-characters"
 area = "pipeline"
 description = """
-Claude plans in the provider's native structured-output mode: plan permission mode, read-only tools and a closed JSON
-schema that bounds the task list to 12 tasks, names the two harnesses and allows exactly the three requirement fields. A
-plan larger than the 24000 characters a summary may hold still reaches the controller as a whole object, with its session
-and its usage, and every task prompt is intact."""
+Claude plans in the provider's native structured-output mode: plan permission mode, read-only tools (and its read-only
+subagents, which a plan may use unless the run or the project turns them off) and a closed JSON schema that bounds the
+task list to 12 tasks, names the two harnesses and allows exactly the three requirement fields. A plan larger than the
+24000 characters a summary may hold still reaches the controller as a whole object, with its session and its usage,
+and every task prompt is intact."""
 guarantees = [3, 7]
 covers = [
   "tests/test_plan_transport.py::test_claude_native_plan_schema_preserves_readonly_permission_and_scope_requirements",
@@ -42,7 +43,7 @@ cli = "claude"
 stage = "plan"
 when_stdin = ["Plan this human request"]
 when_argv = ["\"additionalProperties\":false", "\"minItems\":1,\"maxItems\":12", "\"harness\":{\"enum\":[\"codex\",\"claude\"]}", "\"worker_id\"", "\"machines\"", "\"capabilities\""]
-expect_argv = ["-p", "--output-format", "stream-json", "--permission-mode", "plan", "--tools", "Read,Grep,Glob", "--allowedTools", "--json-schema"]
+expect_argv = ["-p", "--output-format", "stream-json", "--permission-mode", "plan", "--tools", "Read,Grep,Glob,Task", "--allowedTools", "--json-schema"]
 forbid_argv = ["bypassPermissions", "dangerously"]
 lines = [
   "{\"type\": \"system\", \"subtype\": \"init\", \"model\": \"fake-claude\", \"tools\": [\"Read\"], \"session_id\": \"provider-plan-session\"}",
