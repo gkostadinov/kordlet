@@ -336,6 +336,35 @@ fn a_task_follow_up_starts_one_linked_child_from_the_verified_source() {
     assert!(matches!(other, Err(Rejection::Conflict(_))), "{other:?}");
 }
 
+// AUTO-TITLE-01: the card of a new task the chat asked for has no title of the owner's: it starts with the
+// placeholder from the task's text, and its planner is asked to name it.
+#[test]
+fn a_task_follow_up_card_starts_with_a_placeholder_its_plan_may_rename() {
+    let (mut d, parent) = completed_parent();
+    let body = json!({"kind": "task", "text": "Also export **JSON**. Keep the CSV as it is.",
+        "idempotency_key": "follow-title"});
+    let reply = d.message(&parent, body).expect("a task follow-up");
+    let child_id = reply["message"]["action"]["run_id"]
+        .as_str()
+        .expect("a child run")
+        .to_string();
+    let card_id = d.run_doc(&child_id)["card_id"].as_str().expect("a card").to_string();
+    let card = d.view.card(&card_id).expect("the card").to_v1();
+    assert_eq!(
+        (&card["title"], &card["title_source"]),
+        (&json!("Also export JSON"), &json!("derived"))
+    );
+    let planner = d
+        .view
+        .steps_of_run(&child_id)
+        .into_iter()
+        .find(|s| s.stage() == "plan")
+        .expect("a planner")
+        .to_v1();
+    let prompt = planner["prompt"].as_str().unwrap_or_default();
+    assert!(prompt.contains(kordlet_domain::pipeline::PLAN_TITLE_NOTE), "{prompt}");
+}
+
 #[test]
 fn a_merge_follow_up_without_publication_enrollment_is_recorded_blocked() {
     let (mut d, parent) = completed_parent();

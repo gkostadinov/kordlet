@@ -97,6 +97,33 @@ When no explicit agent override is supplied, the lead plans and the validated
 plan can delegate implementation tasks to either allowed harness. An explicit
 card assignment pins those implementation tasks to the selected harness.
 
+### A card's title
+
+A card made without a `title` gets a placeholder at once: the first sentence of the
+description's first line that says something (fenced code skipped), in plain words
+(markdown markers and extra whitespace taken out), at most 70 characters, cut at a word
+with "…" when it is longer. Its accepted plan then names it
+(AUTO-TITLE-01). The card records where its title came from in `title_source`:
+
+- `owner`: a title given when the card was made (`POST /api/v1/cards`, the MCP
+  `card_create`), or changed later with `POST /api/v1/cards/<id>` (a title sent back
+  unchanged keeps its source). No plan ever renames it,
+  and a card made before titles had a source counts as the owner's.
+- `derived`: the placeholder of a card made without a title, which also covers a new
+  task the chat asked for. Its planner is asked for a top-level `title` of at most 60
+  characters, in plain words, without a trailing period; the plan's schema allows it.
+- `plan`: the title the card's accepted plan gave it. A later plan of the card (a replan,
+  a move back to Plan) may rename it again.
+
+When a plan is accepted for a `derived` or `plan` card and holds a non-empty `title`, the
+card takes it (whitespace collapsed, markdown markers and a trailing period taken out,
+clipped to 60 characters at a word) and `card.retitled {card_id, from, to, source: "plan"}`
+is recorded on the run, which the task's timeline shows as a muted line. A plan without
+a title changes nothing. A placeholder or a plan's title is not repeated in the request
+the planner reads, which is the description alone. The linked tasks Kordlet makes itself
+(destination updates, CI repairs, merges) keep the titles they are made with. A handback
+keeps `title_source`: v1 stores a card's fields whole, and a flip brings it back.
+
 ### Machines a plan names
 
 A plan task that must run on a particular machine names it in

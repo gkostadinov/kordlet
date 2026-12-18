@@ -222,6 +222,9 @@ v1_events! {
     CardComputerUseRequested => "card.computer_use_requested",
     CardComputerUseDecided => "card.computer_use_decided",
     CardComputerUseNoted => "card.computer_use_noted",
+    // v2 only (AUTO-TITLE-01): a card's accepted plan renamed a card whose title was a placeholder or an earlier
+    // plan's.
+    CardRetitled => "card.retitled",
     MessageAction => "message.action",
     // Brainstorms.
     BrainstormCreated => "brainstorm.created",

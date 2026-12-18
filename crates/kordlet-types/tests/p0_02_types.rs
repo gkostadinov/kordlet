@@ -634,6 +634,11 @@ fn v1_samples() -> Vec<(&'static str, Option<&'static str>, Value)> {
             run,
             json!({"card_id": "card-1", "job_id": "job-1", "stage": "implement", "worker_id": "worker-1", "kind": "site", "name": "example.org"}),
         ),
+        (
+            "card.retitled",
+            run,
+            json!({"card_id": "card-1", "from": "Add a CSV export to the reports", "to": "CSV export for reports", "source": "plan"}),
+        ),
         ("message.action", run, json!({"message_id": "msg-1"})),
         (
             "brainstorm.created",

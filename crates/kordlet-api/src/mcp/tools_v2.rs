@@ -109,14 +109,15 @@ pub fn tools() -> &'static Value {
             tool(
                 "card_create",
                 "Hand work to the swarm: create a card. It may not merge or deploy without the owner.",
-                json!({"project": project.clone(), "title": text_schema(1, 200, "Title"),
+                json!({"project": project.clone(),
+                    "title": text_schema(1, 200, "Title; left out, the card gets one from its description and its plan names it"),
                     "description": text_schema(1, 20000, "What the card asks for"),
                     "lane": {"type": "string", "enum": ["plan", "backlog"], "description": "plan starts at once (default); backlog waits"},
                     "computer_use": {"type": "object", "additionalProperties": false, "required": ["level"],
                         "description": "What the card may use of a machine's screen; it waits for the owner's approval",
                         "properties": computer_use_properties()},
                     "idempotency_key": key.clone()}),
-                &["title", "description", "idempotency_key"],
+                &["description", "idempotency_key"],
             ),
             tool(
                 "card_computer_use",

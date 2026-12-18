@@ -1,0 +1,8 @@
+# Rust tests added by work package AUTO-TITLE-01 (a card made without a title gets a placeholder from its description's
+# first sentence and is named by its accepted plan; an owner's title is never renamed; the title's source survives a
+# handback and a flip), per crate.
+package = "AUTO-TITLE-01"
+
+[added]
+kordlet-compat-v1 = 2
+kordlet-domain = 7

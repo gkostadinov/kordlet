@@ -4,7 +4,7 @@
 
 import { post, get, api, idemKey, settleKey, ApiError } from './api.js';
 import { state, emit, putCard, loadBoard, loadCard, loadRun, loadSnapshot, putDraft, loadDraft, loadNodes, loadProjects, applyTranscript } from './store.js';
-import { toast, uid, short } from './ui.js';
+import { toast, uid } from './ui.js';
 import { laneLabel, transitionLabel } from './model.js';
 
 async function keyed(scope, signature, run) {
@@ -23,9 +23,11 @@ export async function createTask({ project, text, mode = 'auto', harness = null,
   const description = text.trim();
   const body = {
     project, description,
-    title: title || short(description.split('\n')[0], 180),
     autopilot: mode === 'auto', start_immediately: mode === 'auto', lane: 'backlog',
   };
+  // AUTO-TITLE-01: only a title the owner typed is sent; without one the controller makes a placeholder from the
+  // description, and the task's plan names it.
+  if (title && title.trim()) body.title = title.trim();
   if (harness) body.assignee = { harness };
   if (typeof ciAutofix === 'boolean') body.ci_autofix = ciAutofix;
   if (targetBranch) body.target_branch = targetBranch;

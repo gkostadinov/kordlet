@@ -86,6 +86,9 @@ pub fn claude_mode(stage: &str, requested: SandboxMode, machine_bypass: bool) ->
 
 /// v1's `--json-schema` text for a plan: `json.dumps(adapters._plan_schema(), separators=(",", ":"))`, byte for byte.
 pub const V1_PLAN_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"properties":{"summary":{"type":"string","maxLength":2000},"tasks":{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"title":{"type":"string","minLength":1,"maxLength":240},"prompt":{"type":"string","minLength":1,"maxLength":12000},"harness":{"enum":["codex","claude"]},"depends_on":{"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"maxItems":12},"requirements":{"type":"object","additionalProperties":false,"properties":{"worker_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"machines":{"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"maxItems":12},"capabilities":{"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"maxItems":12}}}},"required":["id","title","prompt","harness","depends_on"]},"minItems":1,"maxItems":12}},"required":["summary","tasks"]}"#;
+/// AUTO-TITLE-01: the plan schema a Rust worker passes, v1's with an optional top-level `title` (the name the plan
+/// gives its card's work) after the summary, in v1's key order and spacing.
+pub const PLAN_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"properties":{"summary":{"type":"string","maxLength":2000},"title":{"type":"string","maxLength":120},"tasks":{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"title":{"type":"string","minLength":1,"maxLength":240},"prompt":{"type":"string","minLength":1,"maxLength":12000},"harness":{"enum":["codex","claude"]},"depends_on":{"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"maxItems":12},"requirements":{"type":"object","additionalProperties":false,"properties":{"worker_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"machines":{"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"maxItems":12},"capabilities":{"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"maxItems":12}}}},"required":["id","title","prompt","harness","depends_on"]},"minItems":1,"maxItems":12}},"required":["summary","tasks"]}"#;
 /// v1's `--json-schema` text for a review verdict: `json.dumps(adapters._review_schema(), separators=(",", ":"))`.
 pub const V1_REVIEW_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"properties":{"approved":{"type":"boolean"},"summary":{"type":"string","maxLength":12000}},"required":["approved","summary"]}"#;
 /// v1's `--json-schema` text for a brainstorm reply: `json.dumps(brainstorm.response_schema(), separators=(",", ":"))`,
@@ -95,7 +98,7 @@ pub const V1_BRAINSTORM_SCHEMA: &str = r#"{"type":"object","properties":{"summar
 /// The `--json-schema` argument for a schema. A schema equal to one of v1's is passed as v1's exact text (its key
 /// order and spacing), so the CLI sees the same arguments from either worker; any other schema is compact JSON.
 pub fn schema_text(schema: &Value) -> String {
-    for literal in [V1_PLAN_SCHEMA, V1_REVIEW_SCHEMA, V1_BRAINSTORM_SCHEMA] {
+    for literal in [V1_PLAN_SCHEMA, PLAN_SCHEMA, V1_REVIEW_SCHEMA, V1_BRAINSTORM_SCHEMA] {
         if serde_json::from_str::<Value>(literal).is_ok_and(|v| &v == schema) {
             return literal.to_string();
         }
@@ -456,6 +459,7 @@ mod tests {
     fn a_v1_schema_is_passed_as_v1_wrote_it() {
         for (stage, literal) in [
             ("plan", V1_PLAN_SCHEMA),
+            ("plan", PLAN_SCHEMA),
             ("review", V1_REVIEW_SCHEMA),
             ("brainstorm", V1_BRAINSTORM_SCHEMA),
         ] {
@@ -468,6 +472,12 @@ mod tests {
             assert_eq!(argv[at + 1], literal, "{stage}");
         }
         assert!(V1_PLAN_SCHEMA.contains(r#""minItems":1,"maxItems":12"#));
+        // AUTO-TITLE-01: the plan schema differs from v1's only by its optional top-level title.
+        let mut plan: Value = serde_json::from_str(PLAN_SCHEMA).unwrap();
+        let title = plan["properties"].as_object_mut().unwrap().remove("title");
+        assert_eq!(title, Some(serde_json::json!({"type": "string", "maxLength": 120})));
+        assert_eq!(plan, serde_json::from_str::<Value>(V1_PLAN_SCHEMA).unwrap());
+        assert!(!PLAN_SCHEMA.contains(r#""required":["summary","tasks","title"]"#));
         let other = serde_json::json!({"type": "object", "required": []});
         assert_eq!(schema_text(&other), r#"{"required":[],"type":"object"}"#);
     }

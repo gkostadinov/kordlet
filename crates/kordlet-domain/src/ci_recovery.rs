@@ -1175,8 +1175,13 @@ pub(crate) fn create_child(
     };
     let card_id = work.uid("card");
     let run_id = work.uid("run");
+    // AUTO-TITLE-01: a new task the chat asked for (planned, from the exact source) has no title of the owner's: it
+    // gets the placeholder from its text and its plan names it. A linked task Kordlet makes itself keeps its title.
+    let derived = req.kind == "task" && req.seed_mode == "snapshot" && req.external_plan.is_none();
     let title = if req.kind == "merge" {
         "Merge verified results".to_string()
+    } else if derived {
+        crate::board::card::derived_title(&req.text)
     } else {
         clip(first_line(&req.text), 120)
     };
@@ -1212,16 +1217,24 @@ pub(crate) fn create_child(
         "completion_action": action, "terminal_permissions": g(&child, "terminal_permissions"),
         "ci_autofix": g(&child, "ci_autofix"), "created_at": now, "updated_at": now,
         "continuation": {"source_run_id": parent_id, "source_head": req.source_head}});
+    let mut card = card;
+    if derived && let Value::Object(map) = &mut card {
+        map.insert(
+            crate::board::card::TITLE_SOURCE.into(),
+            json!(crate::board::card::TITLE_DERIVED),
+        );
+    }
     work.put(RUN, &child);
     work.put(CARD, &card);
     let joined = allowed.join(", ");
     let prompt = format!(
         "Plan the NEW follow-up task below from the exact supplied verified source. Read AGENTS.md and repository rules. \
          Do not change source while planning. Return ONLY JSON {{summary,tasks}}, with 1–12 tasks, each with id,title,prompt,harness,depends_on. \
-         Task harnesses must be one of {joined}. {}\
+         Task harnesses must be one of {joined}. {}{}\
          Do not include test, review, merge or deploy tasks; the controller owns those stages. \
          Original request is bounded historical context, not permission for new unrelated work.\n\nNEW follow-up task:\n{}\n\nOriginal request context (excerpt):\n{}",
         crate::pipeline::plan_machines_note(&machines),
+        if derived { crate::pipeline::PLAN_TITLE_NOTE } else { "" },
         req.text,
         clip(gs(parent, "idea").unwrap_or_default(), 6000)
     );

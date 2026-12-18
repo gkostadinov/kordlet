@@ -44,8 +44,8 @@ fn text(value: &Value, key: &str) -> String {
 }
 
 /// How a flow ended, in terms that do not depend on generated ids: every run's request, status, summary and
-/// verified commit, the stage, status, attempt and result of each of its steps, and every card's title and lane,
-/// each list sorted.
+/// verified commit, the stage, status, attempt and result of each of its steps, and every card's title, where the
+/// title came from (AUTO-TITLE-01: a card field v1 keeps for the Rust controller) and lane, each list sorted.
 pub fn outcome(flow: &EngineFlow) -> Value {
     let world = flow.sim.world();
     let mut runs: Vec<Value> = world
@@ -71,7 +71,10 @@ pub fn outcome(flow: &EngineFlow) -> Value {
     runs.sort_by_key(Value::to_string);
     let mut cards: Vec<Value> = world
         .docs_of(&card::KIND)
-        .map(|d| json!({"title": text(&d.doc, "title"), "lane": text(&d.doc, "lane")}))
+        .map(|d| {
+            json!({"title": text(&d.doc, "title"), "title_source": text(&d.doc, "title_source"),
+                "lane": text(&d.doc, "lane")})
+        })
         .collect();
     cards.sort_by_key(Value::to_string);
     json!({"runs": runs, "cards": cards})

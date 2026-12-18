@@ -88,6 +88,17 @@ pub fn success_for(stage: &str) -> Value {
     }
 }
 
+/// AUTO-TITLE-01: [`success_for`]'s plan with the name it gives its card's work, which renames a card made without
+/// a title.
+pub fn named_plan() -> Value {
+    ok_result(
+        &json!({"summary": "Plan ready", "title": "CSV export", "tasks": [{"id": "feature", "title": "Feature",
+            "prompt": "Implement the requested feature", "harness": "codex", "depends_on": []}]})
+        .to_string(),
+        json!({}),
+    )
+}
+
 thread_local! {
     /// The flags a flow made on this thread starts with: none, except inside [`with_flags`].
     static FLOW_FLAGS: std::cell::RefCell<Flags> = std::cell::RefCell::new(Flags::none());
@@ -507,6 +518,7 @@ pub fn card_to_merge(seed: u64) -> (EngineFlow, String, Vec<String>) {
     let card = flow.create_card("Add a CSV export");
     let stages = drain(&mut flow, &["worker-1"], |job| match text(job, "stage") {
         "merge" => merged_result(BASE, 7),
+        "plan" => named_plan(),
         stage => success_for(stage),
     });
     (flow, card, stages)
@@ -847,6 +859,12 @@ mod tests {
         );
         assert_eq!(text(&card, "lane"), "done", "{card:?}");
         assert_eq!(card["merge"]["pr_number"], json!(7), "{card:?}");
+        // AUTO-TITLE-01: made without a title, the card is named by its plan.
+        assert_eq!(
+            (text(&card, "title"), text(&card, "title_source")),
+            ("CSV export", "plan"),
+            "{card:?}"
+        );
         let run = flow.run(&run_id);
         assert_eq!(text(&run, "status"), "completed", "{run:?}");
         assert_eq!(run["completion"]["action"], json!("merge"), "{run:?}");

@@ -72,7 +72,8 @@ pub fn response_schema() -> Value {
     )
 }
 
-/// v1 `adapters._plan_schema()`.
+/// v1 `adapters._plan_schema()`, with an optional top-level `title`: the short name the plan gives its card's work
+/// (AUTO-TITLE-01), which a closed schema would otherwise refuse.
 pub fn plan_schema() -> Value {
     let requirements = json!({"type": "object", "additionalProperties": false, "properties": {
         "worker_id": key(), "machines": {"type": "array", "items": key(), "maxItems": 12},
@@ -85,6 +86,7 @@ pub fn plan_schema() -> Value {
         "required": ["id", "title", "prompt", "harness", "depends_on"]});
     json!({"type": "object", "additionalProperties": false,
         "properties": {"summary": {"type": "string", "maxLength": 2000},
+            "title": {"type": "string", "maxLength": 120},
             "tasks": {"type": "array", "items": task, "minItems": 1, "maxItems": 12}},
         "required": ["summary", "tasks"]})
 }

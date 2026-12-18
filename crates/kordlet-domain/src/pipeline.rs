@@ -1046,6 +1046,12 @@ pub fn plan_machines_note(machines: &[plan::Machine]) -> String {
     )
 }
 
+/// AUTO-TITLE-01: the planner brief's request for a name of the card's work, given when the card has no title of the
+/// owner's (`board::card::renamed_by_plan`); the accepted plan's `title` then names the card. It goes into the
+/// `task_shape` value, as [`plan_machines_note`] does, so no kit prompt file changes.
+pub const PLAN_TITLE_NOTE: &str = "The JSON may also hold a top-level title: a short name for this task, at most 60 \
+     characters, in plain words, without a trailing period. ";
+
 /// v1 `submit` (`controller.py:216-306`).
 pub fn submit(
     ctx: &mut Ctx<'_>,
@@ -1220,10 +1226,12 @@ pub fn submit(
     let mut run = Row::new(run::KIND, doc);
     run.put(&mut out);
     let mut lane_card = None;
+    let mut named_by_plan = false;
     if lane_context.is_some() {
         let card_id = run.str("card_id").to_string();
         let stored = ctx.view.card(&card_id).ok_or(Rejection::NotFound)?.to_v1();
         let stored = stored.as_object().cloned().unwrap_or_default();
+        named_by_plan = crate::board::card::renamed_by_plan(&stored);
         let mut card = apply_lifecycle(ctx.view, stored.clone());
         if g(&card, "project") != &json!(project) {
             return Err(bad("Card project does not match its run"));
@@ -1271,6 +1279,10 @@ pub fn submit(
             .push_str(&plan_machines_note(&crate::nodes::project_machines(
                 ctx.view, ctx.config, &project,
             )));
+        // AUTO-TITLE-01: a card without a title of the owner's is named by its plan.
+        if named_by_plan {
+            vars.task_shape.push_str(PLAN_TITLE_NOTE);
+        }
         // `RoleRouting`: an Auto card's planner takes the brain's route; an external plan runs no planner session.
         let routed = if external.is_null() {
             crate::routing_policy::route_step(ctx, &run.cur, "plan", Some(&brain), &allowed, &Map::new(), None)
@@ -4706,6 +4718,48 @@ mod tests {
         match decision.reply {
             Reply::V1(run) => run["id"].as_str().unwrap().to_string(),
             other => panic!("unexpected reply {other:?}"),
+        }
+    }
+
+    // AUTO-TITLE-01: the planner of a card without a title of the owner's (a placeholder, or an earlier plan's) is
+    // asked to name the card's work; one whose title is the owner's, or a card's from before titles had a source, is
+    // not, and its brief is as before.
+    #[test]
+    fn the_plan_brief_asks_for_a_title_only_for_a_card_without_the_owners() {
+        for (source, asked) in [
+            (Some("derived"), true),
+            (Some("plan"), true),
+            (Some("owner"), false),
+            (None, false),
+        ] {
+            let mut world = World::new();
+            let mut card = json!({"id": "card-1", "project": "demo", "title": "Add a CSV export", "lane": "backlog",
+                "assignee": {"harness": "codex"}, "autopilot": true});
+            if let Some(source) = source {
+                card["title_source"] = json!(source);
+            }
+            world.view.put(&crate::entities::card::Card::from_v1(&card).unwrap());
+            let lane = json!({"card_id": "card-1", "assignee": {"harness": "codex"}, "autopilot": true});
+            let body = json!({"project": "demo", "idea": "Add a CSV export", "idempotency_key": "lane-1",
+                "brain_harness": "codex", "source": "kanban:card-1"});
+            let decision = world
+                .decide(Command::Run(RunCmd::Submit {
+                    body: body.as_object().cloned().unwrap(),
+                    terminal_permissions: None,
+                    lane_context: Some(lane),
+                }))
+                .unwrap();
+            let Reply::V1(run) = decision.reply else {
+                panic!("unexpected reply")
+            };
+            let prompt = world
+                .step_of(run["id"].as_str().unwrap(), "plan")
+                .prompt
+                .as_deref()
+                .unwrap_or_default()
+                .to_string();
+            assert_eq!(prompt.contains(PLAN_TITLE_NOTE), asked, "{source:?}: {prompt}");
+            assert!(prompt.contains("Return ONLY JSON with summary and tasks."), "{prompt}");
         }
     }
 

@@ -530,6 +530,34 @@ async fn a_participant_works_only_within_its_projects_and_cannot_publish_or_make
         .await
         .unwrap();
     assert_eq!(created["id"], again["id"], "the same key never creates twice");
+    // AUTO-TITLE-01: the title is optional; left out, the card gets the placeholder its plan may rename.
+    let untitled = mcp
+        .tool(
+            "card_create",
+            json!({"description": "Export **YAML** too. It is asked for.", "lane": "backlog",
+                "idempotency_key": "participant-key-untitled"}),
+        )
+        .await
+        .unwrap();
+    let stored = r
+        .state
+        .controller
+        .live()
+        .card(untitled["id"].as_str().unwrap())
+        .unwrap()
+        .to_v1();
+    assert_eq!(
+        (&stored["title"], &stored["title_source"]),
+        (&json!("Export YAML too"), &json!("derived"))
+    );
+    let titled = r
+        .state
+        .controller
+        .live()
+        .card(created["id"].as_str().unwrap())
+        .unwrap()
+        .to_v1();
+    assert_eq!(titled["title_source"], "owner");
     let card = r
         .state
         .controller

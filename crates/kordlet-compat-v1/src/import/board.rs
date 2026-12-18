@@ -52,4 +52,26 @@ mod tests {
         assert_eq!(doc.get("revision"), Some(&json!(7)));
         assert!(matches!(&ops[1], Op::Clear { .. }));
     }
+
+    // AUTO-TITLE-01: where a card's title came from is a field of its document, which v1 keeps without knowing it and
+    // a flip back brings home, so a card the Rust controller named keeps that across a handback.
+    #[test]
+    fn a_card_keeps_where_its_title_came_from() {
+        for source in ["derived", "plan", "owner"] {
+            let row = V1Row {
+                table: "board_cards".into(),
+                key: json!(["card-1"]),
+                columns: serde_json::from_value(json!({
+                    "id": "card-1", "project": "demo",
+                    "data": {"id": "card-1", "project": "demo", "title": "CSV export", "title_source": source}
+                }))
+                .unwrap(),
+                nonfinite: false,
+            };
+            let ops = ops_for_row(&row).ops;
+            let Op::Doc { doc, .. } = &ops[0] else { panic!("doc") };
+            assert_eq!(doc.get("title_source"), Some(&json!(source)));
+            assert_eq!(doc.get("title"), Some(&json!("CSV export")));
+        }
+    }
 }

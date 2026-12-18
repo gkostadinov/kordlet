@@ -591,3 +591,50 @@ fn a_parallel_review_started_while_the_flag_was_on_reaches_v1_cancelled_after_th
         "a v1 review is left alone"
     );
 }
+
+// AUTO-TITLE-01: a card the Rust controller named after its plan reaches v1 with its title and where the title came
+// from, which v1 keeps without knowing it, so a flip back brings both home and a later plan renames only that card.
+#[test]
+fn a_handback_keeps_where_a_cards_title_came_from() {
+    let (_v1, _dir, j, _epoch) = flagged();
+    let cards: Vec<EntityDoc> = [
+        ("card-named", "plan"),
+        ("card-placeholder", "derived"),
+        ("card-owned", "owner"),
+    ]
+    .iter()
+    .map(|(id, source)| EntityDoc {
+        kind: kordlet_domain::entities::card::KIND,
+        id: (*id).into(),
+        rev: 1,
+        status: None,
+        doc: json!({"id": id, "project": "demo", "title": "CSV export", "title_source": source,
+                "description": "Add a CSV export to the reports page", "lane": "backlog", "autopilot": false,
+                "run_id": null, "revision": 0, "created_at": "2026-01-01T00:00:00+00:00",
+                "updated_at": "2026-01-01T00:00:00+00:00"}),
+    })
+    .collect();
+    j.writer()
+        .submit(move |tx| {
+            for card in &cards {
+                tx.put_entity(card)?;
+            }
+            Ok(())
+        })
+        .wait()
+        .unwrap();
+    let report = handback::handback(&j, &opts()).unwrap();
+    let conn = db::open(&report.mirror.path, Mode::ReadOnly, pragmas()).unwrap();
+    for (id, source) in [
+        ("card-named", "plan"),
+        ("card-placeholder", "derived"),
+        ("card-owned", "owner"),
+    ] {
+        let card = data_of(&conn, "SELECT data FROM board_cards WHERE id = ?1", id);
+        assert_eq!(
+            (&card["title"], &card["title_source"]),
+            (&json!("CSV export"), &json!(source)),
+            "{id}"
+        );
+    }
+}

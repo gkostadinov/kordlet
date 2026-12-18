@@ -7140,12 +7140,13 @@ pub(crate) mod tests {
         assert_eq!(job_schema("implement", &json!({"review_output": "pull_request"})), None);
     }
 
-    /// The schema of each structured stage reaches Claude as v1's exact `--json-schema` text.
+    /// The schema of each structured stage reaches Claude as v1's exact `--json-schema` text; a plan's as v1's with
+    /// the optional title its card is named by (AUTO-TITLE-01), in v1's key order.
     #[test]
     fn every_stage_schema_is_passed_to_claude_as_v1_wrote_it() {
-        use kordlet_exec::claude::argv::{V1_BRAINSTORM_SCHEMA, V1_PLAN_SCHEMA, V1_REVIEW_SCHEMA, schema_text};
+        use kordlet_exec::claude::argv::{PLAN_SCHEMA, V1_BRAINSTORM_SCHEMA, V1_REVIEW_SCHEMA, schema_text};
         for (stage, literal) in [
-            ("plan", V1_PLAN_SCHEMA),
+            ("plan", PLAN_SCHEMA),
             ("review", V1_REVIEW_SCHEMA),
             ("brainstorm", V1_BRAINSTORM_SCHEMA),
         ] {

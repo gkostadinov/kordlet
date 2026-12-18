@@ -318,7 +318,7 @@ idles out (two hours) or is dropped as its caller's oldest.
 | `memory_note` | Leave a note for consolidation. A note is never a fact. |
 | `atlas_lookup` | A subtree's summary, only for the tree hash given. |
 | `cards_list`, `card_get`, `run_get` | Read cards and runs of the participant's projects. |
-| `card_create` | Hand work to the swarm. A participant's card may not merge or deploy without the owner. Its optional `computer_use` request waits for the owner. |
+| `card_create` | Hand work to the swarm. A participant's card may not merge or deploy without the owner. Its optional `computer_use` request waits for the owner. `title` is optional: left out, the card gets a placeholder from its description and its plan names it ([kanban](../kanban.md#a-cards-title), AUTO-TITLE-01). |
 | `card_computer_use` | Ask for computer use on a card, `{card_id, level, apps, sites, idempotency_key}`. The request waits for the owner's approval and grants nothing until then. |
 | `card_steer` | Guide a running card. |
 | `approvals_request` | Ask the owner to decide on an action the session wants to take itself, at no tier below the action's floor. Kordlet executes nothing; at most five wait per session. |

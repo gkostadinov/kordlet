@@ -66,6 +66,7 @@ function eventLine(event, run, retries = new Map()) {
     case 'approval.requested': return { tone: 'attention', text: 'Approval requested for ' + (data.environment || 'deploy') };
     case 'approval.approved': return { tone: 'success', text: 'Approved ' + (data.environment || 'deploy') };
     case 'approval.rejected': return { tone: 'muted', text: 'Declined ' + (data.environment || 'deploy') };
+    case 'card.retitled': return data.to ? { tone: 'muted', text: 'Named “' + short(data.to, 80) + '” by its plan' } : null;
     default: return null;
   }
 }

@@ -121,6 +121,247 @@ fn first_line(text: &str) -> &str {
     &text[..end]
 }
 
+// --- titles (AUTO-TITLE-01) ---------------------------------------------------------------------------------------
+
+/// AUTO-TITLE-01: the card field that says where its title came from: [`TITLE_OWNER`] (given when the card was made,
+/// or edited since), [`TITLE_DERIVED`] (the placeholder made from its description) or [`TITLE_PLAN`] (named by its
+/// accepted plan). A card without the field (one made before it existed) counts as the owner's.
+pub const TITLE_SOURCE: &str = "title_source";
+/// The title the owner (or whoever made the card) gave it, or edited: never renamed.
+pub const TITLE_OWNER: &str = "owner";
+/// The placeholder made from the description when the card was made without a title.
+pub const TITLE_DERIVED: &str = "derived";
+/// The title the card's accepted plan gave it; a later plan may rename it again.
+pub const TITLE_PLAN: &str = "plan";
+/// The longest placeholder title, its "…" included.
+pub const DERIVED_TITLE_MAX: usize = 70;
+/// The longest title a plan gives its card.
+pub const PLAN_TITLE_MAX: usize = 60;
+
+/// Whether the card's plan may name it: its title is the placeholder or an earlier plan's.
+pub fn renamed_by_plan(card: &Doc) -> bool {
+    matches!(text(card, TITLE_SOURCE), Some(TITLE_DERIVED | TITLE_PLAN))
+}
+
+/// AUTO-TITLE-01: the placeholder title of a card made without one: the first sentence of its description (of its
+/// first line that says something, as v1's title was the first line), with markdown markers and extra whitespace
+/// taken out, at most [`DERIVED_TITLE_MAX`] characters, cut at a word with "…" when it is longer. Never empty.
+pub fn derived_title(description: &str) -> String {
+    let sentence = first_sentence(&first_plain_line(description));
+    let title = word_clip(&sentence, DERIVED_TITLE_MAX, true);
+    if !title.is_empty() {
+        return title;
+    }
+    let plain = description.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = word_clip(&plain, DERIVED_TITLE_MAX, true);
+    if title.is_empty() {
+        "New task".to_string()
+    } else {
+        title
+    }
+}
+
+/// AUTO-TITLE-01: the card title a plan's `title` gives, in plain words: whitespace collapsed, markdown markers and a
+/// trailing period taken out, at most [`PLAN_TITLE_MAX`] characters cut at a word. `None` when the plan gave none.
+pub fn plan_title(value: Option<&Value>) -> Option<String> {
+    let raw = value?.as_str()?;
+    let plain = inline_plain(raw).split_whitespace().collect::<Vec<_>>().join(" ");
+    let plain = plain.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    let title = word_clip(plain, PLAN_TITLE_MAX, false);
+    (!title.is_empty()).then_some(title)
+}
+
+/// The first line of a markdown text that says something, as plain words: fenced code and lines of markers only are
+/// skipped, as v1's title took the first line.
+fn first_plain_line(text: &str) -> String {
+    let mut fenced = false;
+    let breaks = |c: char| {
+        matches!(
+            c,
+            '\n' | '\r' | '\u{0b}' | '\u{0c}' | '\u{1c}' | '\u{1d}' | '\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+        )
+    };
+    for line in text.split(breaks) {
+        let line = line.trim();
+        if line.starts_with("```") || line.starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        let plain = inline_plain(block_marker(line))
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !plain.is_empty() {
+            return plain;
+        }
+    }
+    String::new()
+}
+
+/// A line without its block markers: headings, quotes, list bullets and numbers, task boxes.
+fn block_marker(line: &str) -> &str {
+    let mut rest = line;
+    loop {
+        let before = rest;
+        if let Some(stripped) = rest.strip_prefix('>') {
+            rest = stripped.trim_start();
+        }
+        let hashes = rest.chars().take_while(|c| *c == '#').count();
+        if (1..=6).contains(&hashes) && rest[hashes..].starts_with([' ', '\t']) {
+            rest = rest[hashes..].trim_start();
+        }
+        for bullet in ["- ", "* ", "+ "] {
+            if let Some(stripped) = rest.strip_prefix(bullet) {
+                rest = stripped.trim_start();
+            }
+        }
+        let digits = rest.chars().take_while(char::is_ascii_digit).count();
+        if (1..=9).contains(&digits) && (rest[digits..].starts_with(". ") || rest[digits..].starts_with(") ")) {
+            rest = rest[digits + 2..].trim_start();
+        }
+        for box_ in ["[ ] ", "[x] ", "[X] "] {
+            if let Some(stripped) = rest.strip_prefix(box_) {
+                rest = stripped.trim_start();
+            }
+        }
+        if rest == before {
+            return rest;
+        }
+    }
+}
+
+/// Text without its inline markdown: a link or an image becomes its text, and emphasis, code and strike-through
+/// markers go (an underscore inside a word, as in `snake_case`, stays).
+fn inline_plain(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        // `[text](target)` and `![alt](target)` keep their text.
+        if c == '[' || (c == '!' && chars.get(i + 1) == Some(&'[')) {
+            let open = if c == '!' { i + 1 } else { i };
+            if let Some(close) = chars[open..].iter().position(|ch| *ch == ']').map(|p| open + p)
+                && chars.get(close + 1) == Some(&'(')
+                && let Some(end) = chars[close + 1..]
+                    .iter()
+                    .position(|ch| *ch == ')')
+                    .map(|p| close + 1 + p)
+            {
+                out.extend(&chars[open + 1..close]);
+                i = end + 1;
+                continue;
+            }
+        }
+        // `<https://...>` keeps its address.
+        if c == '<'
+            && chars[i + 1..].starts_with(&['h', 't', 't', 'p'])
+            && let Some(end) = chars[i..].iter().position(|ch| *ch == '>').map(|p| i + p)
+        {
+            out.extend(&chars[i + 1..end]);
+            i = end + 1;
+            continue;
+        }
+        let prev = i.checked_sub(1).map(|p| chars[p]);
+        let next = chars.get(i + 1).copied();
+        let edge = |ch: Option<char>| ch.is_none_or(|ch| ch.is_whitespace() || ch.is_ascii_punctuation());
+        match c {
+            '*' | '`' => {}
+            '~' if next == Some('~') || prev == Some('~') => {}
+            '_' if edge(prev) || edge(next) => {}
+            _ => out.push(c),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The first sentence of plain text, without the period that ends it (a question or an exclamation keeps its mark),
+/// and without a trailing colon, semicolon or comma.
+fn first_sentence(text: &str) -> String {
+    const ABBREVIATIONS: [&str; 6] = ["e.g", "i.e", "vs", "cf", "etc", "approx"];
+    let chars: Vec<char> = text.chars().collect();
+    let mut end = chars.len();
+    for (i, c) in chars.iter().enumerate() {
+        let closes = matches!(c, '。' | '！' | '？')
+            || (matches!(c, '.' | '!' | '?') && chars.get(i + 1).is_none_or(|n| n.is_whitespace()));
+        if !closes {
+            continue;
+        }
+        if *c == '.' {
+            let word: String = chars[..i]
+                .iter()
+                .rev()
+                .take_while(|ch| !ch.is_whitespace())
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            if ABBREVIATIONS.contains(&word.to_lowercase().as_str()) {
+                continue;
+            }
+            end = i;
+        } else {
+            end = i + 1;
+        }
+        break;
+    }
+    let sentence: String = chars[..end].iter().collect();
+    sentence
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ':' | ';' | ',' | '.'))
+        .to_string()
+}
+
+/// `text` trimmed, at most `max` characters: a longer one is cut at the last whole word that fits (a word longer than
+/// half of it is cut where it must be), with "…" at the end when `ellipsis` (counted in `max`).
+fn word_clip(text: &str, max: usize, ellipsis: bool) -> String {
+    let text = text.trim();
+    if char_len(text) <= max {
+        return text.to_string();
+    }
+    let room = max.saturating_sub(usize::from(ellipsis));
+    let head: String = text.chars().take(room).collect();
+    let whole_word = text.chars().nth(room).is_some_and(char::is_whitespace);
+    let cut = match head.rfind(char::is_whitespace) {
+        _ if whole_word => head.as_str(),
+        Some(at) if char_len(&head[..at]) * 2 >= room => &head[..at],
+        _ => head.as_str(),
+    };
+    let cut = cut.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-' | '(' | '—'));
+    if ellipsis { format!("{cut}…") } else { cut.to_string() }
+}
+
+/// AUTO-TITLE-01: names the card after its accepted plan, when its title is the placeholder or an earlier plan's: the
+/// card takes `title` and [`TITLE_PLAN`], and `card.retitled` records the change on the run's timeline. An owner's
+/// title (or a card without [`TITLE_SOURCE`]) is never renamed, and the same title changes nothing.
+pub(crate) fn retitle_from_plan(
+    work: &mut Work<'_, '_>,
+    card_id: &str,
+    run_id: &str,
+    title: &str,
+) -> Result<(), Rejection> {
+    let mut card = work.raw(card_id)?;
+    if !renamed_by_plan(&card) {
+        return Ok(());
+    }
+    let from = text(&card, "title").unwrap_or_default().to_string();
+    if from == title {
+        return Ok(());
+    }
+    card.insert("title".to_string(), json!(title));
+    card.insert(TITLE_SOURCE.to_string(), json!(TITLE_PLAN));
+    work.put_card(card);
+    work.push(Some(event(
+        "card.retitled",
+        json!({"card_id": card_id, "from": from, "to": title, "source": TITLE_PLAN}),
+        Some(run_id),
+    )));
+    Ok(())
+}
+
 /// v1 `identifier` (`config.py:27-30`): `[A-Za-z0-9][A-Za-z0-9_.-]{0,95}`.
 pub fn identifier(value: &str, name: &str) -> Result<(), Rejection> {
     let mut chars = value.chars();
@@ -566,7 +807,15 @@ pub(crate) fn create_with(
         _ => return bad("Describe the task in 1–20000 characters"),
     };
     let description = py_strip(description).to_string();
-    let title = match body.get("title").filter(|v| truthy(v)) {
+    // AUTO-TITLE-01: a card made without a title gets a placeholder from its description, which its plan may rename;
+    // the request's identity keeps v1's title (the description's first line), so a retried request is the same one.
+    let owner_title = body.get("title").filter(|v| truthy(v));
+    let title_source = if owner_title.is_some() {
+        TITLE_OWNER
+    } else {
+        TITLE_DERIVED
+    };
+    let title = match owner_title {
         Some(value) => value.clone(),
         None => Value::String(clip(first_line(&description), 120)),
     };
@@ -709,7 +958,12 @@ pub(crate) fn create_with(
     };
     put("id", json!(card_id));
     put("project", json!(project));
-    put("title", json!(title));
+    if title_source == TITLE_DERIVED {
+        put("title", json!(derived_title(&description)));
+    } else {
+        put("title", json!(title));
+    }
+    put(TITLE_SOURCE, json!(title_source));
     put("description", json!(description));
     put("lane", json!("backlog"));
     put(
@@ -1121,6 +1375,7 @@ pub fn update(ctx: &mut Ctx<'_>, card_id: &str, body: &Map<String, Value>) -> Re
     if (body.contains_key("title") || body.contains_key("description")) && truthy_at(&card, "run_id") {
         return bad("Move the card to Backlog before changing its task scope");
     }
+    let title_before = card.get("title").cloned();
     for (key, limit) in [("title", 240usize), ("description", 20000)] {
         if let Some(value) = body.get(key) {
             match value.as_str() {
@@ -1130,6 +1385,11 @@ pub fn update(ctx: &mut Ctx<'_>, card_id: &str, body: &Map<String, Value>) -> Re
                 _ => return bad(&format!("Invalid card {key}")),
             }
         }
+    }
+    // AUTO-TITLE-01: a title the owner changed is theirs, which no plan renames; a form sending the card's title back
+    // unchanged keeps where it came from.
+    if body.contains_key("title") && card.get("title") != title_before.as_ref() {
+        card.insert(TITLE_SOURCE.to_string(), json!(TITLE_OWNER));
     }
     if let Some(value) = body.get("assignee") {
         card.insert(
@@ -3308,18 +3568,133 @@ mod tests {
         assert_eq!(card["target_branch"], "main");
     }
 
+    // AUTO-TITLE-01: a card made without a title gets a placeholder from its description's first sentence, at most
+    // 70 characters cut at a word with "…", which its plan may rename; one made with a title keeps it as the owner's.
     #[test]
-    fn a_title_falls_back_to_the_first_line_clipped_to_120_characters() {
+    fn a_card_without_a_title_gets_a_placeholder_from_its_first_sentence() {
         let mut w = World::new();
+        let raw = |w: &World, card: &Doc| obj(w.view.entity(card_entity::KIND, &id_of(card)).unwrap());
+        let card = w
+            .create(
+                json!({"description": "Add a CSV export to the reports page. Users ask for it every week.",
+                "start_immediately": false}),
+            )
+            .unwrap();
+        let stored = raw(&w, &card);
+        assert_eq!(
+            (&stored["title"], &stored[TITLE_SOURCE]),
+            (&json!("Add a CSV export to the reports page"), &json!("derived"))
+        );
+        let card = w
+            .create(
+                json!({"title": "  CSV export ", "description": "Add a CSV export. Soon.",
+                "start_immediately": false}),
+            )
+            .unwrap();
+        let stored = raw(&w, &card);
+        assert_eq!(
+            (&stored["title"], &stored[TITLE_SOURCE]),
+            (&json!("CSV export"), &json!("owner"))
+        );
         let long = "é".repeat(130);
         let card = w
             .create(json!({"description": format!("{long}\nsecond"), "start_immediately": false}))
             .unwrap();
-        assert_eq!(card["title"].as_str().unwrap().chars().count(), 120);
+        assert_eq!(card["title"], json!(format!("{}…", "é".repeat(69))));
         let card = w
             .create(json!({"description": "a\u{2028}b", "start_immediately": false}))
             .unwrap();
         assert_eq!(card["title"], "a");
+        // The request's identity keeps v1's title, the first line: retried, it is the same card.
+        let body = json!({"description": "Fix the **login** page. It fails.", "start_immediately": false,
+            "idempotency_key": "same-request"});
+        let first = w.create(body.clone()).unwrap();
+        assert_eq!(first["title"], "Fix the login page");
+        assert_eq!(id_of(&w.create(body).unwrap()), id_of(&first));
+    }
+
+    #[test]
+    fn a_placeholder_title_is_the_first_sentence_in_plain_words() {
+        for (description, title) in [
+            ("Add a CSV export", "Add a CSV export"),
+            (
+                "## Reports: add a **CSV** export\n\nMore detail",
+                "Reports: add a CSV export",
+            ),
+            (
+                "- [ ] Fix `snake_case` names in _the_ parser",
+                "Fix snake_case names in the parser",
+            ),
+            (
+                "> See [the export page](https://example.org/x) first. Then fix it",
+                "See the export page first",
+            ),
+            (
+                "```\nlet x = 1;\n```\nWhy does the build fail? It used to pass",
+                "Why does the build fail?",
+            ),
+            (
+                "Use the cache, e.g. the build one. Then",
+                "Use the cache, e.g. the build one",
+            ),
+            ("Bump to v1.2.3 now", "Bump to v1.2.3 now"),
+            ("Do the following:\n1. one", "Do the following"),
+            ("1. Rename the exporter", "Rename the exporter"),
+            ("修复登录页面。然后部署", "修复登录页面。"),
+            ("~~old~~ new name", "old new name"),
+            ("**", "**"),
+        ] {
+            assert_eq!(derived_title(description), title, "{description:?}");
+        }
+        let long = "Make the reports page export every visible column as a CSV file that opens in spreadsheets";
+        let title = derived_title(long);
+        assert_eq!(
+            title,
+            "Make the reports page export every visible column as a CSV file that…"
+        );
+        assert!(title.chars().count() <= DERIVED_TITLE_MAX);
+        assert_eq!(derived_title(&"x".repeat(100)).chars().count(), DERIVED_TITLE_MAX);
+    }
+
+    #[test]
+    fn a_plans_title_is_plain_words_of_at_most_60_characters() {
+        assert_eq!(
+            plan_title(Some(&json!("  CSV   export for reports. "))),
+            Some("CSV export for reports".into())
+        );
+        assert_eq!(
+            plan_title(Some(&json!("**Retry** `failed` uploads"))),
+            Some("Retry failed uploads".into())
+        );
+        let long = "Export every visible column of the reports page as a CSV file for spreadsheets";
+        let title = plan_title(Some(&json!(long))).unwrap();
+        assert_eq!(title, "Export every visible column of the reports page as a CSV");
+        assert!(title.chars().count() <= PLAN_TITLE_MAX);
+        for nothing in [json!(""), json!("  . "), json!(null), json!(5), json!(["CSV"])] {
+            assert_eq!(plan_title(Some(&nothing)), None, "{nothing}");
+        }
+        assert_eq!(plan_title(None), None);
+    }
+
+    // AUTO-TITLE-01: a changed title is the owner's, which no plan renames; editing anything else, or sending the title
+    // back unchanged, keeps the source.
+    #[test]
+    fn an_edited_title_is_the_owners() {
+        let mut w = World::new();
+        let card = w
+            .create(json!({"description": "Add a CSV export. Soon.", "start_immediately": false}))
+            .unwrap();
+        let id = id_of(&card);
+        let source = |w: &World| obj(w.view.entity(card_entity::KIND, &id).unwrap())[TITLE_SOURCE].clone();
+        w.update(&id, json!({"description": "Add a CSV and a JSON export"}))
+            .unwrap();
+        assert_eq!(source(&w), "derived");
+        w.update(&id, json!({"title": " Add a CSV export ", "autopilot": false}))
+            .unwrap();
+        assert_eq!(source(&w), "derived", "the same title sent back is not an edit");
+        let edited = w.update(&id, json!({"title": "Exports"})).unwrap();
+        assert_eq!(edited["title"], "Exports");
+        assert_eq!(source(&w), "owner");
     }
 
     #[test]

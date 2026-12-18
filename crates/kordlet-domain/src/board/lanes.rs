@@ -963,7 +963,9 @@ fn to_plan(seams: &dyn Seams, work: &mut Work<'_, '_>, card_id: &str, before: Do
     }
     let title = text(&card, "title").unwrap_or_default().to_string();
     let description = text(&card, "description").unwrap_or_default().to_string();
-    let idea = if description.starts_with(&title) {
+    // AUTO-TITLE-01: a placeholder or a plan's title adds nothing the description does not say, as v1's title made
+    // from the description's first line did not.
+    let idea = if description.starts_with(&title) || board_card::renamed_by_plan(&card) {
         description
     } else {
         format!("{title}\n\n{description}")
@@ -1236,6 +1238,8 @@ fn advance(seams: &dyn Seams, work: &mut Work<'_, '_>, run: &Doc, job: &Doc, str
             let project_id = text(run, "project").unwrap_or_default().to_string();
             let machines = work.seam(|c| crate::nodes::project_machines(c.view, c.config, &project_id));
             let structured = crate::plan::resolve_machines(&structured, &machines).unwrap_or(structured);
+            // AUTO-TITLE-01: the name the plan gives the card's work (a folded plan keeps only its tasks).
+            let named = board_card::plan_title(structured.get("title"));
             let plan = seams.single_step(structured, &Value::Object(project));
             let summary = match plan.get("summary") {
                 None => "Plan ready".to_string(),
@@ -1251,6 +1255,10 @@ fn advance(seams: &dyn Seams, work: &mut Work<'_, '_>, run: &Doc, job: &Doc, str
             state(work, &run_id, set, "planned", &summary, Some("plan"))?;
             if autopilot {
                 attempt(work, |w| implement(seams, w, &run_id, &card))?;
+            }
+            // After the steps were queued, so nothing written from the card as it was read above undoes the name.
+            if let Some(title) = named {
+                board_card::retitle_from_plan(work, &card_id, &run_id, &title)?;
             }
         }
         "implement" => {
@@ -1666,6 +1674,143 @@ mod tests {
         );
         let implement = w.steps(&run).into_iter().find(|s| s["stage"] == "implement").unwrap();
         assert_eq!(implement["requirements"]["machines"], json!(["win-box"]));
+    }
+
+    /// AUTO-TITLE-01: the queued planner step of the card's run finishes with `plan`; answers the events of its
+    /// advance.
+    fn finish_plan(w: &mut World, card_id: &str, plan: Value) -> Vec<NewEvent> {
+        let run_id = text(&w.card(card_id), "run_id").unwrap_or_default().to_string();
+        let job = w
+            .steps(&run_id)
+            .into_iter()
+            .find(|s| text(s, "stage") == Some("plan") && text(s, "status") == Some("queued"))
+            .expect("a planner step");
+        let id = text(&job, "id").unwrap_or_default().to_string();
+        let completed = now_text(w.now);
+        w.patch(
+            crate::entities::step::KIND,
+            &id,
+            json!({"status": "succeeded", "completed_at": completed, "result": {"ok": true,
+                "summary": plan.to_string(), "data": {"git": {"base_commit": BASE, "head": BASE}}}}),
+        );
+        let step = w.view.step(&id).expect("step");
+        let run = w.view.run(text(&job, "run_id").unwrap_or_default()).expect("run");
+        let events = {
+            let mut ctx = Ctx {
+                view: &w.view,
+                now: w.now,
+                config: &w.config,
+                flags: &w.flags,
+                prompts: &crate::board::completion::fixtures::NoKit,
+                entropy: &mut w.entropy,
+            };
+            advance_lane_with(&w.fake, &mut ctx, &run, &step).unwrap_or_default()
+        };
+        w.view.apply_events(&events);
+        events
+    }
+
+    fn titled(title: Option<&str>) -> Value {
+        let mut plan = json!({"summary": "Plan ready", "tasks": [{"id": "feature", "title": "Feature",
+            "prompt": "Implement the requested feature", "harness": "codex", "depends_on": []}]});
+        if let Some(title) = title {
+            plan["title"] = json!(title);
+        }
+        plan
+    }
+
+    fn retitles(events: &[NewEvent]) -> Vec<Value> {
+        events
+            .iter()
+            .filter_map(|e| match &e.event {
+                kordlet_types::Event::V1(v1) if v1.kind() == "card.retitled" => {
+                    Some(json!({"run_id": v1.run_id(), "data": v1.data()}))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    // AUTO-TITLE-01: a card made without a title is named by its accepted plan: it takes the plan's title (plain, at
+    // most 60 characters) and the source `plan`, and the run's timeline says so; its run was asked for the description
+    // alone, the placeholder adding nothing.
+    #[test]
+    fn a_cards_plan_names_a_card_made_without_a_title() {
+        let mut w = World::new();
+        let card = w
+            .create(json!({"description": "Add a CSV export to the reports page. Users ask for it weekly."}))
+            .unwrap();
+        let id = id_of(&card);
+        let run = text(&card, "run_id").unwrap().to_string();
+        assert_eq!(
+            text(&w.run_doc(&run), "idea"),
+            Some("Add a CSV export to the reports page. Users ask for it weekly.")
+        );
+        let events = finish_plan(&mut w, &id, titled(Some("CSV export for reports.")));
+        let named = w.card(&id);
+        assert_eq!(
+            (&named["title"], &named["title_source"]),
+            (&json!("CSV export for reports"), &json!("plan"))
+        );
+        assert_eq!(
+            retitles(&events),
+            [
+                json!({"run_id": run, "data": {"card_id": id, "from": "Add a CSV export to the reports page",
+                "to": "CSV export for reports", "source": "plan"}})
+            ]
+        );
+        // The implementation was queued as before.
+        assert!(w.steps(&run).iter().any(|s| s["stage"] == "implement"));
+    }
+
+    // AUTO-TITLE-01: an owner's title, or a card's from before titles had a source, is never renamed; a plan without a
+    // title changes nothing; a later plan renames a title an earlier plan gave.
+    #[test]
+    fn a_plan_renames_only_a_placeholder_or_an_earlier_plans_title() {
+        let mut w = World::new();
+        let card = w
+            .create(json!({"title": "Exports", "description": "Add a CSV export"}))
+            .unwrap();
+        let events = finish_plan(&mut w, &id_of(&card), titled(Some("CSV export")));
+        assert_eq!(w.card(&id_of(&card))["title"], "Exports");
+        assert!(retitles(&events).is_empty());
+        let card = w.create(json!({"description": "Add a JSON export"})).unwrap();
+        let id = id_of(&card);
+        w.patch(crate::entities::card::KIND, &id, json!({"title_source": null}));
+        let events = finish_plan(&mut w, &id, titled(Some("JSON export")));
+        assert_eq!(
+            w.card(&id)["title"],
+            "Add a JSON export",
+            "a card without a source is the owner's"
+        );
+        assert!(retitles(&events).is_empty());
+        let card = w.create(json!({"description": "Add an XML export"})).unwrap();
+        let id = id_of(&card);
+        for (plan, title, source) in [
+            (titled(None), "Add an XML export", "derived"),
+            (titled(Some("  ")), "Add an XML export", "derived"),
+            (titled(Some("XML export")), "XML export", "plan"),
+        ] {
+            let run = text(&w.card(&id), "run_id").unwrap().to_string();
+            finish_plan(&mut w, &id, plan);
+            let named = w.card(&id);
+            assert_eq!(
+                (&named["title"], &named["title_source"]),
+                (&json!(title), &json!(source))
+            );
+            // Back to Backlog and planned again, as a replan of the card would be.
+            let revision = w.card(&id)["revision"].as_i64().unwrap_or(0);
+            w.patch(crate::entities::run::KIND, &run, json!({"status": "cancelled"}));
+            w.patch(
+                crate::entities::card::KIND,
+                &id,
+                json!({"run_id": null, "lane": "backlog", "revision": revision + 1}),
+            );
+            w.mv(&id, "plan").unwrap();
+        }
+        let events = finish_plan(&mut w, &id, titled(Some("XML and YAML export")));
+        assert_eq!(w.card(&id)["title"], "XML and YAML export");
+        assert_eq!(retitles(&events)[0]["data"]["from"], "XML export");
     }
 
     #[test]
