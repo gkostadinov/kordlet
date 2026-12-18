@@ -953,6 +953,46 @@ fn recover(
                 let new_id = new_step.id().to_string();
                 let mut new_job = tx.step(ctx.view, &new_id).unwrap_or(new_step).to_v1();
                 let not_before = now + retry_after.as_f64();
+                let mut target = target.clone();
+                if new_stage == "implement" {
+                    // An implementation the plan pinned to machines (or to capabilities such as a desktop) is repaired
+                    // there too: a repair elsewhere cannot do what the step needs (a Windows desktop validation on a
+                    // Mac). A recovery target on another machine is dropped, keeping only its agent.
+                    let pinned = ctx
+                        .view
+                        .steps_of_run(&run_id)
+                        .iter()
+                        .map(|s| s.to_v1())
+                        .filter(|j| j.get("stage").and_then(Value::as_str) == Some("implement"))
+                        .filter_map(|j| j.get("requirements").and_then(Value::as_object).cloned())
+                        .rfind(|r| r.get("machines").is_some_and(|m| truthy(Some(m))));
+                    if let Some(original) = pinned {
+                        let mut requirements = new_job
+                            .get("requirements")
+                            .and_then(Value::as_object)
+                            .cloned()
+                            .unwrap_or_default();
+                        for key in ["machines", "capabilities"] {
+                            if let Some(value) = original.get(key).filter(|v| truthy(Some(v))) {
+                                requirements.insert(key.to_string(), value.clone());
+                            }
+                        }
+                        let machines = requirements.get("machines").cloned().unwrap_or(Value::Null);
+                        set(&mut new_job, "requirements", Value::Object(requirements));
+                        let elsewhere = target
+                            .get("worker_id")
+                            .and_then(Value::as_str)
+                            .and_then(|w| ctx.view.worker(w))
+                            .map(|w| w.to_v1())
+                            .is_some_and(|w| {
+                                let machine = w.get("machine").cloned().unwrap_or(Value::Null);
+                                !machines.as_array().is_some_and(|list| list.contains(&machine))
+                            });
+                        if elsewhere && let Some(map) = target.as_object_mut() {
+                            map.remove("worker_id");
+                        }
+                    }
+                }
                 set(&mut new_job, "recovery_target", target.clone());
                 set(&mut new_job, "recovery_failure_id", json!(failure_id));
                 set(&mut new_job, "recovery_not_before", float(not_before));
@@ -2275,6 +2315,25 @@ mod tests {
             ..FAKES
         };
         assert!(world.recover("job-review", &seams).is_none());
+    }
+
+    #[test]
+    fn a_repair_of_an_implementation_pinned_to_a_machine_stays_on_that_machine() {
+        let mut world = World::new();
+        let mut implement = world.step("job-impl");
+        implement["requirements"] = json!({"machines": ["win-box"], "capabilities": ["desktop"]});
+        world.view.put(&Step::from_v1(&implement).unwrap());
+        let events = world.recover("job-review", &FAKES).unwrap();
+        assert_eq!(v1_kinds(&events), ["recovery.repair"]);
+        let new_id = world.run()["recovery"]["job_id"].as_str().unwrap().to_string();
+        let repair = world.step(&new_id);
+        assert_eq!(repair["requirements"]["machines"], json!(["win-box"]));
+        assert_eq!(repair["requirements"]["capabilities"], json!(["desktop"]));
+        // worker-b is on host-b: the repair keeps its agent but not that worker.
+        assert_eq!(
+            repair["recovery_target"],
+            json!({"harness": "codex", "stage": "implement"})
+        );
     }
 
     #[test]

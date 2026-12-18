@@ -1,0 +1,5 @@
+# An automatic repair of an implementation pinned to machines stays on those machines.
+package = "REPAIR-PIN-01"
+
+[added]
+kordlet-domain = 1
