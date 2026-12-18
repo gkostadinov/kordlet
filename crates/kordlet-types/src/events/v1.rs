@@ -187,6 +187,9 @@ v1_events! {
     CiRecoverySuperseded => "ci_recovery.superseded",
     DestinationUpdateRequested => "destination_update.requested",
     DestinationUpdateQueued => "destination_update.queued",
+    // v2 only (DEST-UPDATE-01): a merge stopped on a moved destination waits for the update or merge into that
+    // destination ahead of it, and is brought up to date when its turn comes.
+    DestinationUpdateWaiting => "destination_update.waiting",
     ReviewCarried => "review.carried",
     // Answers.
     AnswerAnswered => "answer.answered",

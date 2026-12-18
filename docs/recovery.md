@@ -23,7 +23,7 @@ and is reconsidered when eligible workers or other facts change.
 | Parallel steps changed the same lines | Queue a step that combines them, then rerun tests and review. |
 | A worker stopped, or its lease ran out, during a step | Retry the step elsewhere. A merge that never started is queued again (three times at most); one cut off mid-run waits for reconciliation. |
 | A worker cannot take its project lock on the shared hub | Hand the step to another worker. Before taking a lock, a worker releases its own recorded lock that no job of its own holds. |
-| The destination branch moved before the merge | A linked task re-applies the verified change to the newer branch. If it applies cleanly, no agent runs: Test runs again, and when the change is line-for-line the reviewed one its approval carries over. A conflict gets an agent, then Test and a review of the integration. |
+| The destination branch moved before the merge | A linked task re-applies the verified change to the newer branch, one task at a time per branch: while another update or merge into that branch is in flight, it waits its turn. If it applies cleanly, no agent runs: Test runs again, and when the change is line-for-line the reviewed one its approval carries over. A conflict gets an agent that only resolves it and type-checks, then Test and a review of what the update changed. |
 | An implementation step runs out of time | Retry it with twice the time. Work the step finished is committed and handed to the retry, unless conflicts were left unresolved. |
 | A fresh follow-up fails temporarily | Retry only that question; historical project results stay unchanged. |
 | An exact published PR is waiting for normal GitHub checks or reviews | Release the worker and poll the same merge job and PR within a separate bounded publication wait. |
@@ -110,6 +110,28 @@ either limit the update stops and names the busy branch. The owner's
 While the update runs, the original card's notice names the branch that moved, says that an agent is merging it in
 and fixing any conflicts, and opens the update task's own card (**Open the update task**). The stopped merge shows in
 its timeline as the change being brought up to date, not as a failure, and its step panel says what happens next.
+
+One change is brought up to date at a time per branch. When a merge finds its branch moved while another update or
+merge into the same project and branch is in flight, or while an earlier stopped merge waits for one, its update waits
+instead of starting from a head that is about to move again. Waiting updates go first come, first served by when their
+merges stopped. Once nothing is in flight into the branch, the first one starts from the newest head known (the merge
+commit of the change that just landed, or the newest head a stopped merge saw); a stop for the owner lets the next one
+go at once. An update whose own merge finds the branch moved again queues behind the others like a new one. A waiting
+card whose task is trashed, cancelled or started again leaves the queue. Waiting spends no budget. The card shows
+**Waiting for another merge**, names the task ahead and the branch, and opens that task (**Open the task ahead**); its
+timeline shows `destination_update.waiting`. **Bring up to date and merge** while another is in flight also waits, and
+its answer says so (`waiting: true`, `notice`).
+
+An update's agent runs only when the verified change does not apply cleanly. It is told to resolve what the apply left,
+keeping the newer branch's work and the approved change's intent, to adapt the change only where the newer code requires
+it, and to make the code it touched compile with the narrowest fast check; it does not run full test suites, the task's
+original verification or sample steps, or redo finished work, and ends at once when nothing is left. Its task text
+gives the original request only as background (the title and first paragraph, marked as already implemented, tested
+and approved), and its session gets at most 30 minutes. The worker records the conflicts it was given and the files
+where the result differs from the approved change (`data.integration.changed_files`, names only). The update's review
+gets the earlier approval's summary, those conflicts and files, how to read them (`git diff <base> HEAD -- <file>`,
+which shows the approved change and the resolution together, since no diff of the resolution alone is recorded), and is
+told not to build or run tests: the trusted tests already ran on that snapshot. A rejection goes the normal repair way.
 
 Only a failed artifact read with a normalized temporary transport error can
 retry automatically. Identity, checksum, signature and source mismatches remain

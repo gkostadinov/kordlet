@@ -1,0 +1,10 @@
+# Rust tests added by work package DEST-UPDATE-01 (one destination update at a time per branch: a merge that finds its
+# branch moved while another update or merge into it is in flight waits its turn and starts from the newest head; the
+# update's agent only resolves and type-checks, with the request as background; the update's review checks only what
+# the update changed against the approved change), per crate.
+package = "DEST-UPDATE-01"
+
+[added]
+kordlet-domain = 10
+kordlet-targets = 2
+kordlet-worker = 1

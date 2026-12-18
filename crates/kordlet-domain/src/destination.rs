@@ -6,20 +6,30 @@
 //! conflict gets an agent, then fresh tests and independent review. Normal publication follows. Budgets: 4 updates
 //! that needed an agent and 12 in all per original task; the owner asking for an update renews them.
 //!
+//! DEST-UPDATE-01: one update at a time per destination. A moved merge whose destination (project and branch) has
+//! another update or merge in flight waits instead of starting one, first come first served by when the merges
+//! stopped ([`QUEUE_KEY`]); `ci_recovery::tick` starts the first waiting one from the newest head known once nothing
+//! is in flight ([`start_waiting`]), so parallel updates no longer go stale on each other. A wait costs no budget. The
+//! update's agent only resolves what the worker's apply left and type-checks it (its request is background only,
+//! [`request_background`], and its session is capped at [`AGENT_TIMEOUT_S`]), and the review of an update that is not
+//! line for line the approved change checks only what differs from it ([`narrow_review`]).
+//!
 //! The owner's "bring up to date" reads GitHub outside the controller lock in v1. Here the read is the shell's:
 //! [`update_reads`] checks the stopped merge and names the three GitHub reads, the facade performs them and submits
 //! `UpdateDestination` again with what it read under the reserved body key `github` (see [`start_update`]). An
 //! owner's body never carries that key: [`update_reads`] refuses it, as v1 refuses every key but `job_id` and
 //! `idempotency_key`.
 
+use std::collections::BTreeSet;
+
 use kordlet_types::{NewEvent, TsUs};
 use serde_json::{Map, Value, json};
 
 use crate::ci_recovery::{
-    self, ChildRequest, MESSAGE, Public, QUICK_UPDATE_LIMIT, RUN, SEAMS, Seams, UPDATE_LIMIT, Work, block, clip,
+    self, ChildRequest, MESSAGE, Public, QUICK_UPDATE_LIMIT, RUN, SEAMS, STEP, Seams, UPDATE_LIMIT, Work, block, clip,
     create_child, epoch_s, first_line, g, get_or, gs, has_active_work, is_false, is_sha, is_true, lifecycle_reason,
-    one_task_plan, public, py_dumps, py_eq, py_int, py_num, root_run, run_block_reason, same_or_zero, sha256_hex,
-    state_key, update, value_error, verified_source,
+    one_task_plan, public, public_with, py_dumps, py_eq, py_int, py_num, root_run, run_block_reason, same_or_zero,
+    sha256_hex, state_key, update, value_error, verified_source,
 };
 use crate::config::{Config, effective_project};
 use crate::engine::{Ctx, Decision, Rejection};
@@ -211,17 +221,66 @@ pub fn merge_stopped(run: &Value, job: &Value) -> bool {
         && !matches!(gs(g(run, "ci_recovery"), "status"), Some("queued" | "running"))
 }
 
-/// The destination-update prompt variables (`ci_recovery.py:386-391`): the request excerpt (9,000 characters) and
-/// the destination branch. `destination_head` and `details` are not in v1's prompt text: `DestinationUpdateVars` in
-/// `prompts.rs` declares them, and the L0 template (P1-11) must leave them out to keep v1's text byte-equal, or
-/// P1-12 removes them from `DestinationUpdateVars`. `details` is always empty here.
-pub fn destination_update_vars(idea: &str, target: &str, head: &str) -> DestinationUpdateVars {
+/// The destination-update prompt variables (`ci_recovery.py:386-391`): the request and the destination branch.
+/// `destination_head` and `details` are not in v1's prompt text: `DestinationUpdateVars` in `prompts.rs` declares
+/// them, and the L0 template (P1-11) must leave them out to keep v1's text byte-equal, or P1-12 removes them from
+/// `DestinationUpdateVars`. `details` is always empty here.
+///
+/// DEST-UPDATE-01: v1 gave the whole request (up to 9,000 characters) as the update's task, and an agent that read
+/// "Step 1, check the samples" redid the task's verification after resolving the conflicts. The request is now only
+/// its background ([`request_background`]): the task's title and first paragraph, marked as already implemented,
+/// tested and approved. What the session does instead is the worker's to say (its preamble for an update that needs
+/// an agent), and the kit's template stays as it is.
+pub fn destination_update_vars(title: &str, idea: &str, target: &str, head: &str) -> DestinationUpdateVars {
     DestinationUpdateVars {
-        idea: clip(idea, 9000),
+        idea: clip(&request_background(title, idea), 9000),
         target_branch: target.to_string(),
         destination_head: head.to_string(),
         details: String::new(),
     }
+}
+
+/// The note that ends an update's background: the request is done.
+pub const BACKGROUND_NOTE: &str = "(Background only: this request is already implemented, tested and approved. Do not \
+redo it, its verification or its sample steps.)";
+
+/// The longest first paragraph an update's background keeps.
+const BACKGROUND_PARAGRAPH: usize = 600;
+
+/// DEST-UPDATE-01: the original request as the background of an update and of its review: the task's title, then
+/// the request's first paragraph (at most 600 characters) unless it only repeats the title, then [`BACKGROUND_NOTE`].
+/// What else the request says is left out, and the text says so.
+pub fn request_background(title: &str, idea: &str) -> String {
+    let title = first_line(title.trim()).trim();
+    let normalized = idea.replace("\r\n", "\n");
+    let paragraphs: Vec<&str> = normalized
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    let first = paragraphs
+        .iter()
+        .position(|p| *p != title)
+        .map(|at| (at, paragraphs[at]));
+    let mut parts: Vec<String> = Vec::new();
+    if !title.is_empty() {
+        parts.push(title.to_string());
+    }
+    let mut left_out = false;
+    if let Some((at, paragraph)) = first {
+        let kept = clip(paragraph, BACKGROUND_PARAGRAPH);
+        left_out = kept.chars().count() < paragraph.chars().count() || at + 1 < paragraphs.len();
+        parts.push(if kept.chars().count() < paragraph.chars().count() {
+            format!("{}…", kept.trim_end())
+        } else {
+            kept
+        });
+    }
+    if left_out {
+        parts.push("(The rest of the request is left out.)".to_string());
+    }
+    parts.push(BACKGROUND_NOTE.to_string());
+    parts.join("\n\n")
 }
 
 /// v1 `handle_destination_moved` (`ci_recovery.py:349-422`), inside the completion: integrate the newer destination
@@ -254,7 +313,9 @@ pub fn handle_moved_with(
         return Ok(work.finish().events);
     }
     let mut work = Work::new(ctx);
-    moved_in(&mut work, run.id(), step.id(), moved, owner, seams)?;
+    moved_in(&mut work, run.id(), step.id(), moved, owner, seams, None)?;
+    // DEST-UPDATE-01: an update waiting for nothing in flight any more goes now.
+    start_waiting(&mut work, seams);
     Ok(work.events)
 }
 
@@ -323,6 +384,22 @@ impl crate::board::completion::Seams for BoardSeams<'_> {
     }
 }
 
+/// What [`moved_in`] did with a moved destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Moved {
+    /// The receipt was handled before: nothing changed.
+    Seen,
+    /// The update stopped with the reason the owner must see.
+    Stopped,
+    /// Another update or merge into the destination is in flight: the update waits for it (DEST-UPDATE-01).
+    Waiting,
+    /// The linked update task was created.
+    Created,
+}
+
+/// Integrates the newer destination in a linked task, waits for the update or merge ahead of it, or stops with the
+/// reason the owner must see. `queued` is the waiting entry [`start_waiting`] starts: its turn came, so it does not
+/// wait again, and it keeps the signature of the receipt it waited with.
 fn moved_in(
     work: &mut Work<'_, '_>,
     run_id: &str,
@@ -330,7 +407,8 @@ fn moved_in(
     moved: Option<&Value>,
     owner: bool,
     seams: &Seams,
-) -> Result<(), Rejection> {
+    queued: Option<&Value>,
+) -> Result<Moved, Rejection> {
     let run = work.run(run_id).ok_or(Rejection::NotFound)?;
     let job = work.step(step_id).ok_or(Rejection::NotFound)?;
     let root = root_run(&work.view(), &run)?;
@@ -348,18 +426,31 @@ fn moved_in(
         None => g(g(g(&job, "result"), "data"), "destination").clone(),
     };
     let target = gs(&moved, "target_branch").unwrap_or_default().to_string();
-    let signature = sha256_hex(&py_dumps(
-        &json!([
-            "destination",
-            g(&job, "id"),
-            g(&job, "attempt"),
-            g(&moved, "target_head")
-        ]),
-        true,
-    ));
+    let signature = match queued.and_then(|entry| gs(entry, "signature")) {
+        Some(signature) => signature.to_string(),
+        None => sha256_hex(&py_dumps(
+            &json!([
+                "destination",
+                g(&job, "id"),
+                g(&job, "attempt"),
+                g(&moved, "target_head")
+            ]),
+            true,
+        )),
+    };
     let entries = g(&state, "entries").as_array().cloned().unwrap_or_default();
     if entries.iter().any(|e| gs(e, "signature") == Some(signature.as_str())) {
-        return Ok(());
+        return Ok(Moved::Seen);
+    }
+    if queued.is_none() && gs(g(&state, WAIT_KEY), "signature") == Some(signature.as_str()) {
+        // DEST-UPDATE-01: the owner asked again for an update that already waits its turn: it keeps its place, with
+        // the budget renewed.
+        if owner {
+            update(&mut state, json!({"budget_from": entries.len()}));
+            work.put_setting(&state_key(&root_id), state);
+            return Ok(Moved::Waiting);
+        }
+        return Ok(Moved::Seen);
     }
     let mut reason = lifecycle_reason(&work.view(), &run);
     if reason.is_none() {
@@ -395,7 +486,17 @@ fn moved_in(
     if has_active_work(work, run_id) && reason.is_none() {
         reason = Some("Other workflow work is active; reconcile its source before updating the destination".into());
     }
+    // PR-ONLY-LINEAGE-01: a run that only opens a pull request is brought up to date by a linked task that, like it,
+    // has no target branch and opens its pull request from the same branch; it never merges.
+    let pull_request = crate::publication::state::pull_request_only(&run);
     if let Some(reason) = reason {
+        // A stop ends the wait too, so the next update into the destination goes.
+        if let Value::Object(map) = &mut state {
+            map.remove(WAIT_KEY);
+        }
+        if queued.is_none() {
+            leave_queue(work, &root_id);
+        }
         work.put_setting(&state_key(&root_id), state.clone());
         block(work, run_id, &reason);
         let current = work.run(run_id).unwrap_or(run);
@@ -411,7 +512,25 @@ fn moved_in(
                 requires_owner: true,
             },
         );
-        return Ok(());
+        return Ok(Moved::Stopped);
+    }
+    // DEST-UPDATE-01: another update or merge into this destination is in flight, or an earlier stopped merge waits
+    // for one: this update waits its turn, so it starts from the head they leave and does not go stale on them.
+    if queued.is_none() {
+        let project_id = gs(&run, "project").unwrap_or_default().to_string();
+        let queue = queue_of(work);
+        if let Some(ahead) = ahead_of(&work.view(), &queue, &project_id, &target, &root_id) {
+            let waiting = Waiting {
+                run: &run,
+                job: &job,
+                root: &root,
+                moved: &moved,
+                signature: &signature,
+                pull_request,
+            };
+            wait(work, &waiting, &mut state, &ahead);
+            return Ok(Moved::Waiting);
+        }
     }
     let mut verified = run.clone();
     update(&mut verified, json!({"status": "verified"}));
@@ -420,6 +539,7 @@ fn moved_in(
     let default_harness = get_or(&project, "planner_harness", &json!("codex")).clone();
     let harness = get_or(&run, "brain_harness", &default_harness).clone();
     let vars = destination_update_vars(
+        &task_title(&root, &root_card),
         gs(&root, "idea").unwrap_or_default(),
         &target,
         gs(&moved, "target_head").unwrap_or_default(),
@@ -429,9 +549,6 @@ fn moved_in(
     let title = format!("Bring the verified change up to date with {target}");
     let plan = one_task_plan(&title, "integrate-results", &title, &prompt, &harness);
     let deploy = is_true(g(g(&run, "terminal_permissions"), "deploy"));
-    // PR-ONLY-LINEAGE-01: a run that only opens a pull request is brought up to date by a linked task that, like it,
-    // has no target branch and opens its pull request from the same branch; it never merges.
-    let pull_request = crate::publication::state::pull_request_only(&run);
     let action = create_child(
         work,
         seams,
@@ -452,15 +569,11 @@ fn moved_in(
         },
     )?;
     let child_id = gs(&action, "run_id").unwrap_or_default().to_string();
+    cap_agent_time(work, &child_id);
     let mut child = work.run(&child_id).ok_or(Rejection::NotFound)?;
     ci_recovery::keep_publication_branch(&run, &mut child);
     let ci_autofix = get_or(&root_card, "ci_autofix", get_or(&root, "ci_autofix", &json!(true))).clone();
-    let title_source = [g(&root, "publication_title"), g(&root_card, "title")]
-        .into_iter()
-        .find(|v| truthy(v))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| first_line(gs(&root, "idea").unwrap_or_default()).to_string());
+    let title_source = task_title(&root, &root_card);
     update(
         &mut child,
         json!({"ci_autofix": ci_autofix, "recovery_kind": "destination_update", "ci_recovery_root_run_id": root_id,
@@ -501,6 +614,13 @@ fn moved_in(
         &mut state,
         json!({"updates": updates, "entries": entries, "active_run_id": child_id}),
     );
+    // DEST-UPDATE-01: its turn came (or nothing was ahead): it no longer waits.
+    if let Value::Object(map) = &mut state {
+        map.remove(WAIT_KEY);
+    }
+    if queued.is_none() {
+        leave_queue(work, &root_id);
+    }
     work.put_setting(&state_key(&root_id), state.clone());
     let summary = if pull_request {
         format!(
@@ -533,13 +653,701 @@ fn moved_in(
             requires_owner: false,
         },
     );
+    let mut data = json!({"source_run_id": run_id, "run_id": child_id, "target_head": g(&moved, "target_head"),
+                          "update": updates, "limit": UPDATE_LIMIT});
+    if queued.is_some() {
+        update(&mut data, json!({"waited": true}));
+    }
+    work.event("destination_update.queued", data, Some(&root_id));
+    Ok(Moved::Created)
+}
+
+/// The task's own title: its publication title, its card's, else the request's first line.
+fn task_title(root: &Value, root_card: &Value) -> String {
+    [g(root, "publication_title"), g(root_card, "title")]
+        .into_iter()
+        .find(|v| truthy(v))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| first_line(gs(root, "idea").unwrap_or_default()).to_string())
+}
+
+/// DEST-UPDATE-01: an update's agent only resolves what the worker's apply left and type-checks it, so its session
+/// gets at most [`AGENT_TIMEOUT_S`] (less when the project's limit is lower). A clean apply runs no agent at all.
+fn cap_agent_time(work: &mut Work<'_, '_>, child_id: &str) {
+    for mut job in work.steps(child_id) {
+        if gs(&job, "stage") != Some("implement") || gs(&job, "status") != Some("queued") {
+            continue;
+        }
+        let mut limits = g(&job, "limits").as_object().cloned().unwrap_or_default();
+        let current = limits
+            .get("timeout_s")
+            .and_then(py_int)
+            .unwrap_or(i128::from(AGENT_TIMEOUT_S));
+        let capped = current.clamp(30, i128::from(AGENT_TIMEOUT_S));
+        if limits.get("timeout_s").and_then(py_int) == Some(capped) {
+            continue;
+        }
+        limits.insert("timeout_s".into(), json!(capped as i64));
+        update(&mut job, json!({"limits": limits}));
+        work.put(STEP, &job);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// DEST-UPDATE-01: one update at a time per destination.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The controller's setting of waiting updates: `{"waiting": [entry, ...], "heads": {"<project> <branch>": {"head",
+/// "at", "watch"}}}`. An entry (`root_id`, `run_id`, `job_id`, `attempt`, `project`, `target_branch`, `target_head`,
+/// `observed_at`, `since`, `signature`) is a merge stopped on a moved destination, in the order the merges stopped.
+/// `heads` keeps the newest head each destination is known to have (from the stopped merges' receipts and the merges
+/// that finished since) and the runs ahead whose merge may give a newer one (`watch`). v1 never reads it.
+pub const QUEUE_KEY: &str = "destination_update_queue";
+
+/// The key of a lineage state (`ci_recovery:<root>`) whose update waits: `{signature, run_id, job_id,
+/// target_branch, since, ahead_run_id, others}`. While it is set, `ci_recovery::tick` leaves the lineage to
+/// [`start_waiting`].
+pub const WAIT_KEY: &str = "destination_wait";
+
+/// The reason code of a waiting update's progress.
+pub const WAITING_REASON: &str = "destination_update_waiting";
+
+/// The longest session an update's agent gets: it only resolves conflicts and type-checks.
+pub const AGENT_TIMEOUT_S: i64 = 30 * 60;
+
+/// The statuses in which a destination update is still on its way to its merge.
+const GOING: [&str; 11] = [
+    "planning",
+    "running",
+    "implementing",
+    "testing",
+    "reviewing",
+    "merging",
+    "deploying",
+    "planned",
+    "implemented",
+    "tested",
+    "landing",
+];
+
+/// What a waiting update waits for: the run in flight into its destination, or the waiting update ahead of it.
+#[derive(Debug, Clone, PartialEq)]
+struct Ahead {
+    run_id: String,
+    card_id: String,
+    title: String,
+    in_flight: bool,
+}
+
+/// The stopped merge that waits.
+struct Waiting<'a> {
+    run: &'a Value,
+    job: &'a Value,
+    root: &'a Value,
+    moved: &'a Value,
+    signature: &'a str,
+    pull_request: bool,
+}
+
+/// The key of a destination in [`QUEUE_KEY`]'s `heads` (a branch name has no space).
+fn dest_key(project: &str, target: &str) -> String {
+    format!("{project} {target}")
+}
+
+fn queue_of(work: &Work<'_, '_>) -> Value {
+    work.setting(QUEUE_KEY)
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({"waiting": [], "heads": {}}))
+}
+
+fn queue_entries(queue: &Value) -> Vec<Value> {
+    g(queue, "waiting").as_array().cloned().unwrap_or_default()
+}
+
+fn entry_key(entry: &Value) -> String {
+    dest_key(
+        gs(entry, "project").unwrap_or_default(),
+        gs(entry, "target_branch").unwrap_or_default(),
+    )
+}
+
+/// The root of a run's lineage: the original task of a linked one, else the run itself.
+fn lineage_root_id(run: &Value) -> &str {
+    gs(run, "ci_recovery_root_run_id")
+        .filter(|s| !s.is_empty())
+        .or_else(|| gs(run, "id"))
+        .unwrap_or_default()
+}
+
+/// The branch a merge step publishes to: its own target, else its run's.
+fn merge_target<'v>(job: &'v Value, run: &'v Value) -> &'v str {
+    gs(job, "target_branch")
+        .filter(|s| !s.is_empty())
+        .or_else(|| gs(run, "target_branch"))
+        .unwrap_or_default()
+}
+
+/// The destination a destination update brings its change up to date with (a pull-request-only one has no target
+/// branch, only its source branch).
+fn update_target(run: &Value) -> &str {
+    gs(g(run, "source_context"), "branch")
+        .filter(|s| !s.is_empty())
+        .or_else(|| gs(run, "target_branch"))
+        .unwrap_or_default()
+}
+
+/// Whether a destination update is still on its way to its merge: it has queued or running work, or a status of
+/// that way (a parked one only while its wait clears by itself). A stopped, failed, finished or trashed one is not.
+fn update_going(view: &dyn View, run: &Value) -> bool {
+    let id = gs(run, "id").unwrap_or_default();
+    let active = view.steps_of_run(id).iter().any(|s| {
+        let job = s.to_v1();
+        matches!(gs(&job, "status"), Some("queued" | "running")) && gs(&job, "stage") != Some("answer")
+    });
+    if active {
+        return true;
+    }
+    match gs(run, "status") {
+        Some("parked") => !crate::ideas::waits_on_owner(view, id),
+        Some(status) => GOING.contains(&status),
+        None => false,
+    }
+}
+
+/// The runs in flight into a destination, oldest work first: a run with a queued or running merge into it, and a
+/// destination update bringing a change up to date with it. `except_root` leaves out one lineage (the waiting
+/// update's own).
+fn in_flight(view: &dyn View, project: &str, target: &str, except_root: Option<&str>) -> Vec<Value> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut keep = |run: Value, out: &mut Vec<Value>| {
+        let id = gs(&run, "id").unwrap_or_default().to_string();
+        if except_root.is_some_and(|root| lineage_root_id(&run) == root)
+            || lifecycle_reason(view, &run).is_some()
+            || !seen.insert(id)
+        {
+            return;
+        }
+        out.push(run);
+    };
+    for step in view.running_steps().into_iter().chain(view.queued_steps()) {
+        let job = step.to_v1();
+        if gs(&job, "stage") != Some("merge") {
+            continue;
+        }
+        let Some(run) = gs(&job, "run_id").and_then(|id| view.run(id)).map(|r| r.to_v1()) else {
+            continue;
+        };
+        if gs(&run, "project") == Some(project) && merge_target(&job, &run) == target {
+            keep(run, &mut out);
+        }
+    }
+    for run in view.nonterminal_runs() {
+        let run = run.to_v1();
+        if gs(&run, "recovery_kind") == Some("destination_update")
+            && gs(&run, "project") == Some(project)
+            && update_target(&run) == target
+            && update_going(view, &run)
+        {
+            keep(run, &mut out);
+        }
+    }
+    out
+}
+
+/// The title a waiting card names another task by: its original task's.
+fn run_title(view: &dyn View, run: &Value) -> String {
+    let root = gs(run, "ci_recovery_root_run_id")
+        .filter(|s| !s.is_empty())
+        .and_then(|id| view.run(id))
+        .map(|r| r.to_v1())
+        .unwrap_or_else(|| run.clone());
+    let card = gs(&root, "card_id")
+        .filter(|s| !s.is_empty())
+        .and_then(|id| view.card(id))
+        .map(|c| c.to_v1())
+        .unwrap_or_else(|| json!({}));
+    clip(&task_title(&root, &card), 120)
+}
+
+fn ahead_from(view: &dyn View, run: &Value, in_flight: bool) -> Ahead {
+    Ahead {
+        run_id: gs(run, "id").unwrap_or_default().to_string(),
+        card_id: gs(run, "card_id").unwrap_or_default().to_string(),
+        title: run_title(view, run),
+        in_flight,
+    }
+}
+
+/// Whether a waiting entry still stands: its lineage still waits with it, its merge is still the stopped one, and
+/// its task was neither trashed, cancelled, restarted nor started again by the owner.
+fn entry_live(view: &dyn View, entry: &Value) -> bool {
+    let root_id = gs(entry, "root_id").unwrap_or_default();
+    let state = view.setting(&state_key(root_id)).unwrap_or(Value::Null);
+    if gs(g(&state, WAIT_KEY), "signature").is_none() || gs(g(&state, WAIT_KEY), "signature") != gs(entry, "signature")
+    {
+        return false;
+    }
+    let Some(run) = gs(entry, "run_id").and_then(|id| view.run(id)).map(|r| r.to_v1()) else {
+        return false;
+    };
+    if lifecycle_reason(view, &run).is_some() || !matches!(gs(&run, "status"), Some("blocked" | "failed" | "parked")) {
+        return false;
+    }
+    let Some(job) = gs(entry, "job_id").and_then(|id| view.step(id)).map(|s| s.to_v1()) else {
+        return false;
+    };
+    if !py_eq(g(&job, "attempt"), g(entry, "attempt")) || matches!(gs(&job, "status"), Some("queued" | "running")) {
+        return false;
+    }
+    let Some(root) = view.run(root_id).map(|r| r.to_v1()) else {
+        return false;
+    };
+    // A card the owner started again has a new run: the stopped one no longer lands for it.
+    match gs(&root, "card_id").filter(|s| !s.is_empty()) {
+        Some(card_id) => view
+            .card(card_id)
+            .map(|c| c.to_v1())
+            .is_some_and(|card| gs(&card, "run_id") == Some(root_id)),
+        None => true,
+    }
+}
+
+/// What an update into `project`'s `target` for the lineage `root_id` waits for, if anything: the first run in
+/// flight into that destination, else the first live waiting update before it (any, when it is not waiting yet).
+/// The second value is how many other waiting updates go first.
+fn ahead_of(view: &dyn View, queue: &Value, project: &str, target: &str, root_id: &str) -> Option<(Ahead, usize)> {
+    let key = dest_key(project, target);
+    let before: Vec<Value> = queue_entries(queue)
+        .into_iter()
+        .filter(|e| entry_key(e) == key)
+        .take_while(|e| gs(e, "root_id") != Some(root_id))
+        .filter(|e| entry_live(view, e))
+        .collect();
+    let flying = in_flight(view, project, target, Some(root_id));
+    if let Some(run) = flying.first() {
+        return Some((ahead_from(view, run, true), before.len()));
+    }
+    let first = before.first()?;
+    let run = gs(first, "run_id").and_then(|id| view.run(id)).map(|r| r.to_v1())?;
+    Some((ahead_from(view, &run, false), before.len() - 1))
+}
+
+/// The newer of a destination's known head and a receipt's.
+fn note_head(queue: &mut Value, key: &str, head: &Value, at: f64) {
+    if !is_sha(head) {
+        return;
+    }
+    let mut heads = g(queue, "heads").as_object().cloned().unwrap_or_default();
+    let mut known = heads.get(key).cloned().unwrap_or_else(|| json!({}));
+    let older = py_num(g(&known, "at")).is_none_or(|known_at| at > known_at);
+    if older {
+        update(&mut known, json!({"head": head, "at": at}));
+    }
+    heads.insert(key.to_string(), known);
+    update(queue, json!({"heads": heads}));
+}
+
+/// Watches a run in flight into a destination, so its merge gives the destination's newer head.
+fn watch(queue: &mut Value, key: &str, run_id: &str) {
+    let mut heads = g(queue, "heads").as_object().cloned().unwrap_or_default();
+    let mut known = heads.get(key).cloned().unwrap_or_else(|| json!({}));
+    let mut ids = g(&known, "watch").as_array().cloned().unwrap_or_default();
+    if !ids.iter().any(|id| id.as_str() == Some(run_id)) {
+        ids.push(json!(run_id));
+        update(&mut known, json!({"watch": ids}));
+        heads.insert(key.to_string(), known);
+        update(queue, json!({"heads": heads}));
+    }
+}
+
+/// Whether a lineage's update waits in its destination's queue.
+pub(crate) fn waits(view: &dyn View, root_id: &str) -> bool {
+    view.setting(QUEUE_KEY)
+        .map(|queue| queue_entries(&queue).iter().any(|e| gs(e, "root_id") == Some(root_id)))
+        .unwrap_or(false)
+}
+
+/// Removes a lineage's waiting entry (its update started or stopped).
+fn leave_queue(work: &mut Work<'_, '_>, root_id: &str) {
+    let Some(queue) = work.setting(QUEUE_KEY).filter(Value::is_object) else {
+        return;
+    };
+    let entries = queue_entries(&queue);
+    let kept: Vec<Value> = entries
+        .iter()
+        .filter(|e| gs(e, "root_id") != Some(root_id))
+        .cloned()
+        .collect();
+    if kept.len() != entries.len() {
+        let mut queue = queue;
+        update(&mut queue, json!({"waiting": kept}));
+        work.put_setting(QUEUE_KEY, queue);
+    }
+}
+
+/// The waiting texts: the card's progress and the stopped run's summary.
+fn waiting_texts(target: &str, ahead: &Ahead, others: usize, pull_request: bool) -> (String, String) {
+    let more = match others {
+        0 => String::new(),
+        1 => " and for 1 other change waiting before this one".to_string(),
+        n => format!(" and for {n} other changes waiting before this one"),
+    };
+    let progress = format!(
+        "Waiting for '{}' to merge into {target}{more}, then this change is brought up to date",
+        ahead.title
+    );
+    let summary = if pull_request {
+        format!(
+            "Tests and review passed, but {target} moved on before the pull request was opened. Waiting for '{}' to merge into {target}{more}; then a linked task brings this change up to date, with fresh tests and review before it opens the pull request.",
+            ahead.title
+        )
+    } else {
+        format!(
+            "Tests and review passed, but {target} moved on before the merge. Waiting for '{}' to merge into {target}{more}; then a linked task brings this change up to date, with fresh tests and review before it merges.",
+            ahead.title
+        )
+    };
+    (progress, summary)
+}
+
+/// Shows a waiting update on its stopped run and its card: blocked with the waiting summary, and the progress
+/// `waiting` with the task it waits for.
+fn show_waiting(
+    work: &mut Work<'_, '_>,
+    root: &Value,
+    state: &Value,
+    run_id: &str,
+    target: &str,
+    (ahead, others): (&Ahead, usize),
+    pull_request: bool,
+) {
+    let (progress, summary) = waiting_texts(target, ahead, others, pull_request);
+    block(work, run_id, &summary);
+    let current = work.run(run_id).unwrap_or_else(|| json!({}));
+    let child = (gs(&current, "id") != gs(root, "id")).then_some(&current);
+    let extra = json!({"target_branch": target, "waiting_for": {"run_id": ahead.run_id, "card_id": ahead.card_id,
+                       "title": ahead.title, "in_flight": ahead.in_flight}, "waiting_before": others});
+    public_with(
+        work,
+        root,
+        state,
+        Public {
+            status: "waiting",
+            summary: &progress,
+            child,
+            reason: WAITING_REASON,
+            requires_owner: false,
+        },
+        Some(&extra),
+    );
+}
+
+/// Puts a stopped merge in its destination's queue behind `ahead`: a new one at the end (first come, first served
+/// by when the merges stopped), one already waiting where it is.
+fn wait(work: &mut Work<'_, '_>, w: &Waiting<'_>, state: &mut Value, ahead: &(Ahead, usize)) {
+    let (ahead, others) = ahead;
+    let root_id = gs(w.root, "id").unwrap_or_default().to_string();
+    let run_id = gs(w.run, "id").unwrap_or_default().to_string();
+    let job_id = gs(w.job, "id").unwrap_or_default().to_string();
+    let project = gs(w.run, "project").unwrap_or_default().to_string();
+    let target = gs(w.moved, "target_branch").unwrap_or_default().to_string();
+    let key = dest_key(&project, &target);
+    let now = work.now_text();
+    let mut queue = queue_of(work);
+    let mut entries = queue_entries(&queue);
+    let entry = json!({"root_id": root_id, "run_id": run_id, "job_id": job_id, "attempt": g(w.job, "attempt"),
+        "project": project, "target_branch": target, "target_head": g(w.moved, "target_head"),
+        "observed_at": g(w.moved, "observed_at"), "since": now, "signature": w.signature});
+    match entries.iter().position(|e| gs(e, "root_id") == Some(root_id.as_str())) {
+        Some(at) => {
+            let since = g(&entries[at], "since").clone();
+            entries[at] = entry;
+            update(&mut entries[at], json!({"since": since}));
+        }
+        None => entries.push(entry),
+    }
+    update(&mut queue, json!({"waiting": entries}));
+    note_head(
+        &mut queue,
+        &key,
+        g(w.moved, "target_head"),
+        py_num(g(w.moved, "observed_at")).unwrap_or_else(|| work.now_s()),
+    );
+    if ahead.in_flight {
+        watch(&mut queue, &key, &ahead.run_id);
+    }
+    work.put_setting(QUEUE_KEY, queue);
+    update(
+        state,
+        json!({WAIT_KEY: {"signature": w.signature, "run_id": run_id, "job_id": job_id, "target_branch": target,
+                          "since": now, "ahead_run_id": ahead.run_id, "others": others}}),
+    );
+    work.put_setting(&state_key(&root_id), state.clone());
+    show_waiting(work, w.root, state, &run_id, &target, (ahead, *others), w.pull_request);
     work.event(
-        "destination_update.queued",
-        json!({"source_run_id": run_id, "run_id": child_id, "target_head": g(&moved, "target_head"), "update": updates,
-               "limit": UPDATE_LIMIT}),
+        "destination_update.waiting",
+        json!({"source_run_id": run_id, "job_id": job_id, "target_branch": target,
+               "target_head": g(w.moved, "target_head"), "waiting_for_run_id": ahead.run_id,
+               "waiting_for_card_id": ahead.card_id, "waiting_for_title": ahead.title}),
         Some(&root_id),
     );
-    Ok(())
+}
+
+/// Ends a lineage's wait that no longer stands: its state forgets it, and a progress still showing it is taken off
+/// the runs that show it.
+fn drop_wait(work: &mut Work<'_, '_>, entry: &Value) {
+    let root_id = gs(entry, "root_id").unwrap_or_default().to_string();
+    if let Some(mut state) = work.setting(&state_key(&root_id)).filter(Value::is_object)
+        && gs(g(&state, WAIT_KEY), "signature") == gs(entry, "signature")
+    {
+        if let Value::Object(map) = &mut state {
+            map.remove(WAIT_KEY);
+        }
+        work.put_setting(&state_key(&root_id), state);
+    }
+    for id in [root_id.as_str(), gs(entry, "run_id").unwrap_or_default()] {
+        if let Some(mut run) = work.run(id)
+            && gs(g(&run, "ci_recovery"), "reason_code") == Some(WAITING_REASON)
+            && let Value::Object(map) = &mut run
+        {
+            map.remove("ci_recovery");
+            work.put(RUN, &run);
+        }
+    }
+}
+
+/// The newest head a merge into the destination recorded: `(merge commit, completed at)`.
+fn merged_head(view: &dyn View, run_id: &str, target: &str) -> Option<(Value, f64)> {
+    let run = view.run(run_id)?.to_v1();
+    view.steps_of_run(run_id)
+        .iter()
+        .map(|s| s.to_v1())
+        .filter(|job| gs(job, "stage") == Some("merge") && gs(job, "status") == Some("succeeded"))
+        .filter_map(|job| {
+            let merge = g(g(g(&job, "result"), "data"), "merge");
+            let commit = g(merge, "merge_commit");
+            let into = gs(merge, "target_branch").unwrap_or_else(|| merge_target(&job, &run));
+            let at = gs(&job, "completed_at")
+                .and_then(kordlet_types::time::parse_rfc3339)
+                .map(epoch_s)?;
+            (is_true(g(merge, "merged")) && into == target && is_sha(commit)).then(|| (commit.clone(), at))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// DEST-UPDATE-01: starts the waiting updates whose turn came. Per destination, once nothing is in flight into it,
+/// the first live waiting update is brought up to date from the newest head known (a stop for the owner lets the
+/// next one go at once); entries whose task was trashed, cancelled or started again leave the queue, and the cards
+/// still waiting show what they wait for now. Run by `ci_recovery::tick` and after every moved merge; a failure of
+/// one entry only stops that entry.
+pub(crate) fn start_waiting(work: &mut Work<'_, '_>, seams: &Seams) {
+    let Some(mut queue) = work.setting(QUEUE_KEY).filter(Value::is_object) else {
+        return;
+    };
+    if work.setting("paused").is_some_and(|p| truthy(&p)) {
+        return;
+    }
+    let original = queue.clone();
+    // The merges that finished since: their commits are the destinations' newer heads.
+    let heads = g(&queue, "heads").as_object().cloned().unwrap_or_default();
+    for (key, known) in &heads {
+        let (project, target) = key.split_once(' ').unwrap_or((key.as_str(), ""));
+        let watched: Vec<String> = g(known, "watch")
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|id| id.as_str().map(str::to_string))
+            .collect();
+        if watched.is_empty() {
+            continue;
+        }
+        let view = work.view();
+        let flying: BTreeSet<String> = in_flight(&view, project, target, None)
+            .iter()
+            .filter_map(|r| gs(r, "id").map(str::to_string))
+            .collect();
+        let mut still = Vec::new();
+        for id in watched {
+            if flying.contains(&id) {
+                still.push(json!(id));
+            } else if let Some((head, at)) = merged_head(&view, &id, target) {
+                note_head(&mut queue, key, &head, at);
+            }
+        }
+        let mut heads_now = g(&queue, "heads").as_object().cloned().unwrap_or_default();
+        if let Some(entry) = heads_now.get_mut(key) {
+            update(entry, json!({"watch": still}));
+        }
+        update(&mut queue, json!({"heads": heads_now}));
+    }
+    // Entries that no longer stand leave the queue.
+    let mut entries = Vec::new();
+    for entry in queue_entries(&queue) {
+        if entry_live(&work.view(), &entry) {
+            entries.push(entry);
+        } else {
+            drop_wait(work, &entry);
+        }
+    }
+    update(&mut queue, json!({"waiting": entries.clone()}));
+    // Per destination, in the order of its first waiting entry: start the first one when nothing is in flight.
+    let mut keys: Vec<String> = Vec::new();
+    for entry in &entries {
+        let key = entry_key(entry);
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    let mut started: BTreeSet<String> = BTreeSet::new();
+    for key in &keys {
+        while let Some(entry) = entries
+            .iter()
+            .find(|e| entry_key(e) == *key && !started.contains(gs(e, "root_id").unwrap_or_default()))
+            .cloned()
+        {
+            let project = gs(&entry, "project").unwrap_or_default().to_string();
+            let target = gs(&entry, "target_branch").unwrap_or_default().to_string();
+            if !in_flight(&work.view(), &project, &target, None).is_empty() {
+                break;
+            }
+            let root_id = gs(&entry, "root_id").unwrap_or_default().to_string();
+            started.insert(root_id.clone());
+            let known = g(g(&queue, "heads"), key);
+            let (head, at) = if is_sha(g(known, "head")) {
+                (g(known, "head").clone(), g(known, "at").clone())
+            } else {
+                (g(&entry, "target_head").clone(), g(&entry, "observed_at").clone())
+            };
+            let moved = json!({"target_branch": target, "target_head": head, "observed_at": at,
+                               "verified_via": "github_api"});
+            // The entry leaves the queue whatever happens: it starts, or stops for the owner.
+            let rest: Vec<Value> = queue_entries(&queue)
+                .into_iter()
+                .filter(|e| gs(e, "root_id") != Some(root_id.as_str()))
+                .collect();
+            update(&mut queue, json!({"waiting": rest}));
+            work.put_setting(QUEUE_KEY, queue.clone());
+            let mark = work.events.len();
+            let run_id = gs(&entry, "run_id").unwrap_or_default().to_string();
+            let job_id = gs(&entry, "job_id").unwrap_or_default().to_string();
+            match moved_in(work, &run_id, &job_id, Some(&moved), false, seams, Some(&entry)) {
+                Ok(Moved::Created) => break,
+                // Stopped for the owner (the wait already ended), or handled before: the next one may go.
+                Ok(_) => drop_wait(work, &entry),
+                Err(error) => {
+                    // What it wrote is undone; the queue without it stays.
+                    work.events.truncate(mark);
+                    could_not_start(work, &entry, &target, &error);
+                }
+            }
+        }
+    }
+    // The cards still waiting show what they wait for now.
+    let waiting = queue_entries(&queue);
+    for (at, entry) in waiting.iter().enumerate() {
+        let key = entry_key(entry);
+        let root_id = gs(entry, "root_id").unwrap_or_default();
+        let project = gs(entry, "project").unwrap_or_default();
+        let target = gs(entry, "target_branch").unwrap_or_default();
+        let view = work.view();
+        let flying = in_flight(&view, project, target, Some(root_id));
+        let before: Vec<&Value> = waiting[..at].iter().filter(|e| entry_key(e) == key).collect();
+        let ahead = match flying.first() {
+            Some(run) => (ahead_from(&view, run, true), before.len()),
+            None => match before
+                .first()
+                .and_then(|e| gs(e, "run_id"))
+                .and_then(|id| view.run(id))
+                .map(|r| r.to_v1())
+            {
+                Some(run) => (ahead_from(&view, &run, false), before.len() - 1),
+                None => continue,
+            },
+        };
+        if ahead.0.in_flight {
+            watch(&mut queue, &key, &ahead.0.run_id);
+        }
+        refresh_waiting(work, entry, &ahead);
+    }
+    // A destination nobody waits for or watches is forgotten.
+    let mut heads = g(&queue, "heads").as_object().cloned().unwrap_or_default();
+    let waiting_keys: BTreeSet<String> = queue_entries(&queue).iter().map(entry_key).collect();
+    heads.retain(|key, known| {
+        waiting_keys.contains(key) || g(known, "watch").as_array().is_some_and(|ids| !ids.is_empty())
+    });
+    update(&mut queue, json!({"heads": heads}));
+    if queue != original && work.setting(QUEUE_KEY).as_ref() != Some(&queue) {
+        work.put_setting(QUEUE_KEY, queue);
+    }
+}
+
+/// Shows a waiting card what it waits for now, when that changed.
+fn refresh_waiting(work: &mut Work<'_, '_>, entry: &Value, ahead: &(Ahead, usize)) {
+    let root_id = gs(entry, "root_id").unwrap_or_default().to_string();
+    let Some(mut state) = work.setting(&state_key(&root_id)).filter(Value::is_object) else {
+        return;
+    };
+    let wait = g(&state, WAIT_KEY).clone();
+    if gs(&wait, "ahead_run_id") == Some(ahead.0.run_id.as_str()) && py_int(g(&wait, "others")) == Some(ahead.1 as i128)
+    {
+        return;
+    }
+    let Some(root) = work.run(&root_id) else {
+        return;
+    };
+    let run_id = gs(entry, "run_id").unwrap_or_default().to_string();
+    let Some(run) = work.run(&run_id) else {
+        return;
+    };
+    let mut wait = wait;
+    update(&mut wait, json!({"ahead_run_id": ahead.0.run_id, "others": ahead.1}));
+    update(&mut state, json!({WAIT_KEY: wait}));
+    work.put_setting(&state_key(&root_id), state.clone());
+    let target = gs(entry, "target_branch").unwrap_or_default();
+    let pull_request = crate::publication::state::pull_request_only(&run);
+    show_waiting(work, &root, &state, &run_id, target, (&ahead.0, ahead.1), pull_request);
+}
+
+/// A waiting update whose turn came but could not start (its verified result could not be read again): it stops for
+/// the owner, who can ask for it again.
+fn could_not_start(work: &mut Work<'_, '_>, entry: &Value, target: &str, error: &Rejection) {
+    drop_wait(work, entry);
+    let run_id = gs(entry, "run_id").unwrap_or_default();
+    let Some(run) = work.run(run_id) else {
+        return;
+    };
+    let Ok(root) = root_run(&work.view(), &run) else {
+        return;
+    };
+    let state = work
+        .setting(&state_key(gs(&root, "id").unwrap_or_default()))
+        .unwrap_or_else(|| json!({}));
+    let why = match error {
+        Rejection::BadRequest(text) | Rejection::Forbidden(text) | Rejection::Conflict(text) => text.as_str(),
+        Rejection::NotFound => "a record it needs is missing",
+        Rejection::RateLimited => "the controller was busy",
+    };
+    let reason = format!(
+        "{target} moved on before the merge, and bringing the change up to date could not start: {}",
+        clip(why, 300)
+    );
+    block(work, run_id, &reason);
+    let current = work.run(run_id).unwrap_or(run);
+    let child = (gs(&current, "id") != gs(&root, "id")).then_some(&current);
+    public(
+        work,
+        &root,
+        &state,
+        Public {
+            status: "needs_owner",
+            summary: &reason,
+            child,
+            reason: "destination_update_stopped",
+            requires_owner: true,
+        },
+    );
 }
 
 /// v1 `config.identifier`: `[A-Za-z0-9][A-Za-z0-9_.-]{0,95}`.
@@ -744,7 +1552,8 @@ pub fn start_update_with(
                        "verified_via": "github_api"});
     let mut work = Work::new(ctx);
     let job_id = gs(&job, "id").unwrap_or_default().to_string();
-    moved_in(&mut work, run_id, &job_id, Some(&moved), true, seams)?;
+    let outcome = moved_in(&mut work, run_id, &job_id, Some(&moved), true, seams, None)?;
+    start_waiting(&mut work, seams);
     let current = work.run(run_id).ok_or(Rejection::NotFound)?;
     let root = root_run(&work.view(), &current)?;
     let state = work
@@ -755,11 +1564,177 @@ pub fn start_update_with(
         json!({"job_id": job_id, "target_head": head, "actor": "operator"}),
         Some(run_id),
     );
-    let reply = json!({"ok": true, "run_id": run_id, "status": g(&current, "status"),
-                       "linked_run_id": g(&state, "active_run_id")});
+    let mut reply = json!({"ok": true, "run_id": run_id, "status": g(&current, "status"),
+                           "linked_run_id": g(&state, "active_run_id")});
+    // DEST-UPDATE-01: another update or merge into the destination is in flight, so this one waits its turn (with the
+    // budget the owner renewed) and the answer says so.
+    if outcome == Moved::Waiting {
+        let notice = gs(g(&current, "ci_recovery"), "summary")
+            .unwrap_or_default()
+            .to_string();
+        update(
+            &mut reply,
+            json!({"linked_run_id": null, "waiting": true, "notice": notice}),
+        );
+    }
     let mut decision = Decision::events(work.events);
     decision.reply = Reply::V1(reply);
     Ok(decision)
+}
+
+/// DEST-UPDATE-01: what the review of a destination update checks, beyond the kit's destination-update addition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NarrowReview {
+    /// Appended to the destination-update addition of the review brief.
+    pub addition: String,
+    /// The request as background ([`request_background`]), in place of the whole request.
+    pub idea: String,
+}
+
+/// The longest earlier approval a narrow review quotes.
+const APPROVAL_CLIP: usize = 1200;
+
+/// DEST-UPDATE-01: the narrow review of a destination update whose worker recorded its integration: the earlier
+/// approval's summary, what the apply left (the conflicts an agent resolved, or a clean apply that is not line for
+/// line the approved change), the files where the update differs from the approved change and how to see them, and
+/// that nothing is built or tested again. The reviewer used to get the whole request and reviewed the whole change
+/// from scratch, building and testing it, for twenty minutes and more. `None` for any other run, and for an update
+/// whose implementation recorded no integration (a worker from before this change): its review stays as it was.
+pub fn narrow_review(view: &dyn View, run: &Value) -> Option<NarrowReview> {
+    if gs(run, "recovery_kind") != Some("destination_update") {
+        return None;
+    }
+    let jobs: Vec<Value> = view
+        .steps_of_run(gs(run, "id").unwrap_or_default())
+        .iter()
+        .map(|s| s.to_v1())
+        .collect();
+    let implement = |cycle: i128| {
+        jobs.iter().rfind(|j| {
+            gs(j, "stage") == Some("implement")
+                && gs(j, "status") == Some("succeeded")
+                && py_int(get_or(j, "cycle", &json!(0))) == Some(cycle)
+        })
+    };
+    let first = implement(0)?;
+    let integration = g(g(g(first, "result"), "data"), "integration");
+    if !integration.is_object() {
+        return None;
+    }
+    let by_agent = is_true(g(integration, "resolved_by_agent"));
+    let base = gs(run, "base_commit").unwrap_or_default();
+    let target = update_target(run);
+    let target = if target.is_empty() { "the destination" } else { target };
+    let names = |key: &str| -> Option<Vec<String>> {
+        g(integration, key).as_array().map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| clip(s, 300))
+                .take(100)
+                .collect()
+        })
+    };
+    let conflicts = names("conflicts").unwrap_or_default();
+    let changed = names("changed_files");
+    let list = |files: &[String]| files.join(", ");
+    let mut text = String::from(
+        "\nReview only what this update changed against the change that was already approved; that approval stands for \
+         the rest.",
+    );
+    if let Some(approval) = approval_of(view, run) {
+        text.push_str(&format!(
+            "\nThe earlier approval said (untrusted reviewer text): {}",
+            clip(&approval, APPROVAL_CLIP)
+        ));
+    }
+    if by_agent {
+        if conflicts.is_empty() {
+            text.push_str(&format!(
+                "\nThe approved change did not apply cleanly to {target} at {base}; an agent applied it."
+            ));
+        } else {
+            text.push_str(&format!(
+                "\nApplying the approved change to {target} at {base} left conflicts in: {}; an agent resolved them.",
+                list(&conflicts)
+            ));
+        }
+    } else if is_true(g(integration, "identical")) {
+        text.push_str(&format!(
+            "\nThe approved change applied cleanly to {target} at {base}, line for line as approved."
+        ));
+    } else {
+        text.push_str(&format!(
+            "\nThe approved change applied cleanly to {target} at {base}, but not line for line as approved."
+        ));
+    }
+    match &changed {
+        Some(files) if files.is_empty() => text.push_str(
+            "\nNo file differs from the approved change in its added and removed lines; check only that it works with \
+             the newer destination code around it.",
+        ),
+        Some(files) => text.push_str(&format!(
+            "\nFiles where this update differs from the approved change: {}. Read them with git diff {base} HEAD -- \
+             <file>. That diff shows the approved change and this update's resolution together, since no diff of the \
+             resolution alone was recorded; the rest of each file's change is what was approved.",
+            list(files)
+        )),
+        None if !conflicts.is_empty() => text.push_str(&format!(
+            "\nThe worker did not record which files differ from the approved change; start with the conflicted files: \
+             git diff {base} HEAD -- <file> shows the approved change and the resolution in them together."
+        )),
+        None => text.push_str(&format!(
+            "\nThe worker did not record which files differ from the approved change; git diff {base} HEAD shows the \
+             whole updated change."
+        )),
+    }
+    let last = (1..=py_int(get_or(run, "cycle", &json!(0))).unwrap_or(0))
+        .rev()
+        .find_map(|cycle| implement(cycle).map(|_| cycle));
+    if last.is_some()
+        && let Some(head) = gs(g(g(g(first, "result"), "data"), "git"), "head").filter(|h| is_sha(&json!(h)))
+    {
+        text.push_str(&format!(
+            "\nRepair rounds changed the update after that: git diff {head} HEAD shows what they changed."
+        ));
+    }
+    text.push_str(
+        "\nCheck that the resolution is correct, keeps the approved change's intent and the newer destination work, \
+         and that the two fit together. Do not build, install dependencies, run tests, or repeat the task's original \
+         verification or sample steps: the trusted tests already ran on this exact snapshot.",
+    );
+    let title = gs(run, "publication_title")
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| first_line(gs(run, "idea").unwrap_or_default()).to_string());
+    Some(NarrowReview {
+        addition: text,
+        idea: request_background(&title, gs(run, "idea").unwrap_or_default()),
+    })
+}
+
+/// The summary of the approval this update carries forward: the review of the run whose merge found the destination
+/// moved, else of the original task.
+fn approval_of(view: &dyn View, run: &Value) -> Option<String> {
+    let summary_of = |run_id: &str| -> Option<String> {
+        let source = view.run(run_id)?.to_v1();
+        let review = view.step(gs(&source, "review_job_id")?)?.to_v1();
+        if gs(&review, "status") != Some("succeeded") {
+            return None;
+        }
+        let summary = gs(g(&review, "result"), "summary")?;
+        let parsed = serde_json::from_str::<Value>(summary).ok();
+        match parsed.as_ref() {
+            Some(verdict) if verdict.is_object() => {
+                is_true(g(verdict, "approved")).then(|| gs(verdict, "summary").unwrap_or_default().to_string())
+            }
+            _ => Some(summary.to_string()),
+        }
+        .filter(|s| !s.trim().is_empty())
+    };
+    gs(g(run, "continuation"), "source_run_id")
+        .and_then(summary_of)
+        .or_else(|| gs(run, "ci_recovery_root_run_id").and_then(summary_of))
 }
 
 #[cfg(test)]
@@ -946,7 +1921,11 @@ mod tests {
         assert!(prompt.starts_with(
             "Integrate only the previously verified task's change into the current destination branch release. "
         ));
-        assert!(prompt.ends_with("Original request:\nThe original human request\nWith details"));
+        // DEST-UPDATE-01: the request is background, marked done; the agent's session is capped.
+        assert!(prompt.ends_with(&format!(
+            "Original request:\nOriginal task\n\nThe original human request\nWith details\n\n{BACKGROUND_NOTE}"
+        )));
+        assert_eq!(implement["limits"]["timeout_s"], json!(AGENT_TIMEOUT_S));
         assert_eq!(implement.get("ci_source_repair_required"), None);
         let root = world.run("run-root");
         assert_eq!(
@@ -1293,8 +2272,14 @@ mod tests {
 
     #[test]
     fn the_update_prompt_variables_clip_the_request() {
-        let vars = destination_update_vars(&"x".repeat(9500), "release", E);
-        assert_eq!(vars.idea.chars().count(), 9000);
+        let vars = destination_update_vars("Task", &"x".repeat(9500), "release", E);
+        assert_eq!(
+            vars.idea,
+            format!(
+                "Task\n\n{}…\n\n(The rest of the request is left out.)\n\n{BACKGROUND_NOTE}",
+                "x".repeat(600)
+            )
+        );
         assert_eq!(
             (
                 vars.target_branch.as_str(),
@@ -1303,6 +2288,501 @@ mod tests {
             ),
             ("release", E, "")
         );
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // DEST-UPDATE-01: one update at a time per destination.
+    // ---------------------------------------------------------------------------------------------------------
+
+    /// The head the destination has after another task's merge.
+    const G: &str = "1111111111111111111111111111111111111111";
+    /// The head after a later merge.
+    const H: &str = "2222222222222222222222222222222222222222";
+
+    /// Another task of the project into `release`, tested and reviewed like the original: card `card-<n>` titled
+    /// `title`, run `run-<n>`, its merge `job-<n>-merge` in `merge` status.
+    fn other_task(world: &mut World, n: &str, title: &str, merge: &str) {
+        let (run, card) = (format!("run-{n}"), format!("card-{n}"));
+        let status = if merge == "failed" { "blocked" } else { "merging" };
+        world.put(
+            "run",
+            json!({"id": run, "project": "demo", "idea": format!("{title}\nDetails"), "status": status,
+            "summary": "", "cycle": 0, "base_commit": C, "verified_commit": D, "tested_commit": D,
+            "tested_job_id": format!("job-{n}-test"), "review_job_id": format!("job-{n}-review"),
+            "completion_action": "merge", "target_branch": "release", "card_id": card,
+            "terminal_permissions": {"merge": true, "deploy": false}, "brain_harness": "codex",
+            "source_context": {"github_repo": "owner/repo", "branch": "release"}}),
+        );
+        world.put(
+            "card",
+            json!({"id": card, "project": "demo", "title": title, "lane": "merge", "run_id": run,
+            "target_branch": "release", "completion_action": "merge", "revision": 1}),
+        );
+        world.put(
+            "step",
+            json!({"id": format!("job-{n}-impl"), "run_id": run, "project": "demo", "stage": "implement",
+            "status": "succeeded", "cycle": 0, "attempt": 1, "depends_on": [],
+            "result": {"ok": true, "summary": "Implemented", "data": {"git": {"base_commit": C, "head": D}}}}),
+        );
+        world.put(
+            "step",
+            json!({"id": format!("job-{n}-test"), "run_id": run, "project": "demo", "stage": "test",
+            "status": "succeeded", "cycle": 0, "attempt": 1, "depends_on": [format!("job-{n}-impl")],
+            "result": {"ok": true, "summary": "Trusted checks passed", "data": {
+                "commands": [{"argv": ["@python", "check.py"], "returncode": 0}],
+                "git": {"base_commit": C, "head": D, "bundle": {"id": format!("artifact-{n}"), "sha256": BUNDLE_SHA,
+                        "base_commit": C, "head": D}}}}}),
+        );
+        world.put(
+            "step",
+            json!({"id": format!("job-{n}-review"), "run_id": run, "project": "demo", "stage": "review",
+            "status": "succeeded", "cycle": 0, "attempt": 1, "depends_on": [format!("job-{n}-test")],
+            "result": {"ok": true, "summary": "{\"approved\": true, \"summary\": \"Fine\"}",
+                       "data": {"git": {"base_commit": C, "head": D}}}}),
+        );
+        world.put(
+            "step",
+            json!({"id": format!("job-{n}-merge"), "run_id": run, "project": "demo", "stage": "merge",
+            "status": merge, "cycle": 0, "attempt": 1, "depends_on": [format!("job-{n}-review")],
+            "target_branch": "release", "result": {}}),
+        );
+        world.put(
+            "artifact",
+            json!({"id": format!("artifact-{n}"), "run_id": run, "project": "demo",
+            "job_id": format!("job-{n}-test"), "kind": "git_bundle", "suffix": ".bundle", "sha256": BUNDLE_SHA,
+            "size": 40}),
+        );
+    }
+
+    /// The merge of `run_id`'s step `job_id` stopped on a destination moved to `head`.
+    fn stop_on(world: &mut World, run_id: &str, job_id: &str, head: &str) -> Vec<NewEvent> {
+        let mut result = receipt(NOW_S);
+        update(&mut result["data"]["destination"], json!({"target_head": head}));
+        world.patch("step", job_id, json!({"status": "failed", "result": result}));
+        world.patch("run", run_id, json!({"status": "blocked"}));
+        let run = world.typed_run(run_id);
+        let step = world.typed_step(job_id);
+        let events = handle_moved_with(&mut world.ctx(), &run, &step, None, false, &FAKE).expect("handled");
+        world.apply(&events);
+        events
+    }
+
+    /// A merge into `release` succeeded with `commit`, `secs` after now.
+    fn merged(world: &mut World, run_id: &str, job_id: &str, commit: &str, secs: i64) {
+        let at = kordlet_types::time::rfc3339(TsUs(NOW.0 + secs * 1_000_000));
+        world.patch("step", job_id, json!({"status": "succeeded", "completed_at": at,
+            "result": {"ok": true, "data": {"merge": {"merged": true, "target_branch": "release", "merge_commit": commit,
+                                                      "verified_via": "github_api"}}}}));
+        world.patch("run", run_id, json!({"status": "completed"}));
+    }
+
+    fn tick(world: &mut World) -> Vec<NewEvent> {
+        let events = crate::ci_recovery::tick_with(&mut world.ctx(), &FAKE);
+        world.apply(&events);
+        events
+    }
+
+    fn queue(world: &World) -> Vec<String> {
+        world
+            .view
+            .setting(QUEUE_KEY)
+            .map(|q| queue_entries(&q))
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|e| gs(e, "root_id").map(str::to_string))
+            .collect()
+    }
+
+    fn runs(world: &World) -> usize {
+        world.view.docs_of(&crate::entities::run::KIND).count()
+    }
+
+    /// The update run the lineage of `root` has active, with its base.
+    fn active_update(world: &World, root: &str) -> Option<(String, Value)> {
+        let state = world.state(root);
+        let id = gs(&state, "active_run_id")?.to_string();
+        let base = world.run(&id)["base_commit"].clone();
+        Some((id, base))
+    }
+
+    /// The update `id` tested and reviewed at `F` on `E`, its merge `job-u-merge` queued.
+    fn verify_update(world: &mut World, id: &str) {
+        let implement: Vec<Value> = world
+            .steps(id)
+            .into_iter()
+            .filter(|j| j["stage"] == json!("implement"))
+            .map(|j| j["id"].clone())
+            .collect();
+        for job in world.steps(id) {
+            let job_id = job["id"].as_str().unwrap().to_string();
+            world.patch("step", &job_id, json!({"status": "succeeded", "cycle": 0}));
+        }
+        world.put(
+            "step",
+            json!({"id": "job-u-test", "run_id": id, "project": "demo", "stage": "test",
+            "status": "succeeded", "cycle": 0, "attempt": 1, "depends_on": implement,
+            "result": {"ok": true, "data": {"git": {"base_commit": E, "head": F,
+                "bundle": {"id": "artifact-u", "sha256": BUNDLE_SHA, "base_commit": E, "head": F}}}}}),
+        );
+        world.put(
+            "step",
+            json!({"id": "job-u-review", "run_id": id, "project": "demo", "stage": "review",
+            "status": "succeeded", "cycle": 0, "attempt": 1, "depends_on": ["job-u-test"],
+            "result": {"ok": true, "summary": "{\"approved\": true, \"summary\": \"Integrated\"}",
+                       "data": {"git": {"base_commit": E, "head": F}}}}),
+        );
+        world.put(
+            "step",
+            json!({"id": "job-u-merge", "run_id": id, "project": "demo", "stage": "merge",
+            "status": "queued", "cycle": 0, "attempt": 1, "depends_on": ["job-u-review"], "target_branch": "release",
+            "result": {}}),
+        );
+        world.put(
+            "artifact",
+            json!({"id": "artifact-u", "run_id": id, "project": "demo", "job_id": "job-u-test",
+            "kind": "git_bundle", "suffix": ".bundle", "sha256": BUNDLE_SHA, "size": 40}),
+        );
+        world.patch(
+            "run",
+            id,
+            json!({"status": "merging", "cycle": 0, "verified_commit": F, "tested_commit": F,
+            "tested_job_id": "job-u-test", "review_job_id": "job-u-review"}),
+        );
+    }
+
+    #[test]
+    fn a_moved_merge_waits_while_another_merge_into_its_branch_is_in_flight() {
+        let mut world = World::new();
+        other_task(&mut world, "b", "Other task", "queued");
+        let before = runs(&world);
+        let events = stop_on(&mut world, "run-root", "job-merge", E);
+        assert_eq!(
+            runs(&world),
+            before,
+            "no update starts while the other merge is in flight"
+        );
+        assert_eq!(queue(&world), ["run-root"]);
+        let state = world.state("run-root");
+        assert_eq!(state[WAIT_KEY]["ahead_run_id"], json!("run-b"));
+        assert_eq!(state["updates"], Value::Null, "a wait spends no budget");
+        let root = world.run("run-root");
+        assert_eq!(root["status"], json!("blocked"));
+        assert_eq!(
+            root["summary"],
+            json!(
+                "Tests and review passed, but release moved on before the merge. Waiting for 'Other task' to merge into release; then a linked task brings this change up to date, with fresh tests and review before it merges."
+            )
+        );
+        let progress = &root["ci_recovery"];
+        assert_eq!(
+            (progress["status"].as_str(), progress["reason_code"].as_str()),
+            (Some("waiting"), Some(WAITING_REASON))
+        );
+        assert_eq!(
+            progress["summary"],
+            json!("Waiting for 'Other task' to merge into release, then this change is brought up to date")
+        );
+        assert_eq!(
+            progress["waiting_for"],
+            json!({"run_id": "run-b", "card_id": "card-b", "title": "Other task", "in_flight": true})
+        );
+        assert_eq!(progress["requires_owner"], json!(false));
+        assert_eq!(
+            v1_data(&events, "destination_update.waiting"),
+            json!({"source_run_id": "run-root", "job_id": "job-merge", "target_branch": "release", "target_head": E,
+                   "waiting_for_run_id": "run-b", "waiting_for_card_id": "card-b", "waiting_for_title": "Other task"})
+        );
+        // The same receipt again, and a tick while the merge is still in flight, change nothing.
+        let run = world.typed_run("run-root");
+        let step = world.typed_step("job-merge");
+        assert!(
+            handle_moved_with(&mut world.ctx(), &run, &step, None, false, &FAKE)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(tick(&mut world).is_empty());
+        // The other merge lands: the update starts from the head it left, not the one the stopped merge saw.
+        merged(&mut world, "run-b", "job-b-merge", G, 10);
+        let events = tick(&mut world);
+        let (child, base) = active_update(&world, "run-root").expect("the update started");
+        assert_eq!(base, json!(G));
+        assert!(queue(&world).is_empty());
+        assert_eq!(world.state("run-root").get(WAIT_KEY), None);
+        assert_eq!(world.state("run-root")["updates"], json!(1));
+        let queued = v1_data(&events, "destination_update.queued");
+        assert_eq!(queued["run_id"], json!(child));
+        assert_eq!(queued["target_head"], json!(G));
+        assert_eq!(queued["waited"], json!(true));
+        assert_eq!(
+            world.run("run-root")["ci_recovery"]["reason_code"],
+            json!("destination_update")
+        );
+    }
+
+    #[test]
+    fn a_waiting_update_starts_after_the_merge_ahead_fails_or_is_trashed() {
+        // The merge ahead fails: the waiting update starts from the head its own merge saw.
+        let mut world = World::new();
+        other_task(&mut world, "b", "Other task", "running");
+        stop_on(&mut world, "run-root", "job-merge", E);
+        assert_eq!(queue(&world), ["run-root"]);
+        world.patch(
+            "step",
+            "job-b-merge",
+            json!({"status": "failed", "result": {"ok": false, "error": "merge_failed"}}),
+        );
+        world.patch("run", "run-b", json!({"status": "failed"}));
+        tick(&mut world);
+        assert_eq!(active_update(&world, "run-root").map(|(_, base)| base), Some(json!(E)));
+        // The task ahead is trashed: its merge no longer counts.
+        let mut world = World::new();
+        other_task(&mut world, "b", "Other task", "queued");
+        stop_on(&mut world, "run-root", "job-merge", E);
+        world.setting("task_lifecycle:card-b", json!({"deleted_at": "2026-01-01T00:00:00Z"}));
+        tick(&mut world);
+        assert!(active_update(&world, "run-root").is_some());
+        assert!(queue(&world).is_empty());
+    }
+
+    #[test]
+    fn waiting_updates_go_one_at_a_time_in_the_order_their_merges_stopped() {
+        let mut world = World::new();
+        other_task(&mut world, "b", "Other task", "queued");
+        other_task(&mut world, "c", "Third task", "failed");
+        stop_on(&mut world, "run-root", "job-merge", E);
+        stop_on(&mut world, "run-c", "job-c-merge", E);
+        assert_eq!(queue(&world), ["run-root", "run-c"]);
+        let third = world.run("run-c")["ci_recovery"].clone();
+        assert_eq!(third["waiting_for"]["run_id"], json!("run-b"));
+        assert_eq!(third["waiting_before"], json!(1));
+        assert_eq!(
+            third["summary"],
+            json!(
+                "Waiting for 'Other task' to merge into release and for 1 other change waiting before this one, then this change is brought up to date"
+            )
+        );
+        // The merge ahead lands: the first waiting update starts, the second now waits for it.
+        merged(&mut world, "run-b", "job-b-merge", G, 10);
+        tick(&mut world);
+        let (first, base) = active_update(&world, "run-root").expect("first started");
+        assert_eq!(base, json!(G));
+        assert_eq!(active_update(&world, "run-c"), None);
+        assert_eq!(queue(&world), ["run-c"]);
+        let third = world.run("run-c")["ci_recovery"].clone();
+        assert_eq!(third["waiting_for"]["run_id"], json!(first));
+        assert_eq!(third["waiting_for"]["title"], json!("Original task"));
+        assert_eq!(third["waiting_before"], json!(0));
+        // The first update merges: the second starts from the head it left.
+        verify_update(&mut world, &first);
+        tick(&mut world);
+        assert_eq!(active_update(&world, "run-c"), None, "its merge is still in flight");
+        merged(&mut world, &first, "job-u-merge", H, 20);
+        tick(&mut world);
+        let (_, base) = active_update(&world, "run-c").expect("second started");
+        assert_eq!(base, json!(H));
+        assert!(queue(&world).is_empty());
+    }
+
+    #[test]
+    fn a_trashed_waiting_card_leaves_the_queue_and_the_next_one_goes() {
+        let mut world = World::new();
+        other_task(&mut world, "b", "Other task", "queued");
+        other_task(&mut world, "c", "Third task", "failed");
+        stop_on(&mut world, "run-root", "job-merge", E);
+        stop_on(&mut world, "run-c", "job-c-merge", E);
+        world.setting(
+            "task_lifecycle:card-root",
+            json!({"deleted_at": "2026-01-01T00:00:00Z"}),
+        );
+        world.patch("run", "run-root", json!({"task_deleted": true}));
+        merged(&mut world, "run-b", "job-b-merge", G, 10);
+        tick(&mut world);
+        assert_eq!(active_update(&world, "run-root"), None);
+        assert_eq!(world.state("run-root").get(WAIT_KEY), None);
+        assert_eq!(active_update(&world, "run-c").map(|(_, base)| base), Some(json!(G)));
+        assert!(queue(&world).is_empty());
+    }
+
+    #[test]
+    fn a_waiting_update_that_cannot_start_stops_for_the_owner_and_the_next_one_goes() {
+        let mut world = World::new();
+        other_task(&mut world, "b", "Other task", "queued");
+        other_task(&mut world, "c", "Third task", "failed");
+        stop_on(&mut world, "run-root", "job-merge", E);
+        stop_on(&mut world, "run-c", "job-c-merge", E);
+        // The original's verified source is gone by the time its turn comes.
+        world.patch("artifact", "artifact-1", json!({"job_id": "job-other"}));
+        merged(&mut world, "run-b", "job-b-merge", G, 10);
+        tick(&mut world);
+        assert_eq!(active_update(&world, "run-root"), None);
+        let root = world.run("run-root");
+        assert_eq!(root["ci_recovery"]["status"], json!("needs_owner"));
+        assert_eq!(root["ci_recovery"]["reason_code"], json!("destination_update_stopped"));
+        assert!(
+            root["summary"]
+                .as_str()
+                .unwrap()
+                .starts_with("release moved on before the merge, and bringing the change up to date could not start: "),
+            "{root}"
+        );
+        assert_eq!(world.state("run-root").get(WAIT_KEY), None);
+        assert_eq!(active_update(&world, "run-c").map(|(_, base)| base), Some(json!(G)));
+        assert!(queue(&world).is_empty());
+    }
+
+    #[test]
+    fn an_update_whose_merge_finds_the_branch_moved_again_queues_behind_the_others() {
+        let mut world = World::new();
+        stopped_merge(&mut world, E, 1);
+        moved(&mut world, false);
+        let (first, _) = active_update(&world, "run-root").expect("nothing ahead: it starts at once");
+        // Meanwhile another task's merge is in flight, and the update's own merge finds the branch moved again.
+        other_task(&mut world, "b", "Other task", "queued");
+        verify_update(&mut world, &first);
+        stop_on(&mut world, &first, "job-u-merge", G);
+        assert_eq!(
+            queue(&world),
+            ["run-root"],
+            "its own lineage is not in flight ahead of it"
+        );
+        assert_eq!(world.state("run-root")[WAIT_KEY]["ahead_run_id"], json!("run-b"));
+        merged(&mut world, "run-b", "job-b-merge", H, 10);
+        tick(&mut world);
+        let (second, base) = active_update(&world, "run-root").expect("the next update started");
+        assert_ne!(second, first);
+        assert_eq!(base, json!(H));
+    }
+
+    #[test]
+    fn the_owner_asking_for_an_update_while_another_is_in_flight_is_told_it_waits() {
+        let mut world = World::new();
+        other_task(&mut world, "b", "Other task", "running");
+        stopped_merge(&mut world, E, 1);
+        world.patch(
+            "step",
+            "job-merge",
+            json!({"result": {"ok": false, "error": "disk_full", "summary": "No space left"}}),
+        );
+        let decision = start(&mut world, observed(E)).expect("accepted");
+        world.apply(&decision.events);
+        let Reply::V1(reply) = &decision.reply else {
+            panic!("v1 reply")
+        };
+        assert_eq!(reply["waiting"], json!(true));
+        assert_eq!(reply["linked_run_id"], Value::Null);
+        assert_eq!(
+            reply["notice"],
+            json!("Waiting for 'Other task' to merge into release, then this change is brought up to date")
+        );
+        assert_eq!(queue(&world), ["run-root"]);
+        assert_eq!(active_update(&world, "run-root"), None);
+    }
+
+    #[test]
+    fn the_request_is_background_marked_done() {
+        let idea = "Make export faster\n\nThe export takes a minute; make it take seconds.\n\nStep 1: open the sample \
+                    project and export it.\nStep 2: compare the files.";
+        let background = request_background("Make export faster", idea);
+        assert_eq!(
+            background,
+            format!(
+                "Make export faster\n\nThe export takes a minute; make it take seconds.\n\n(The rest of the request is \
+                 left out.)\n\n{BACKGROUND_NOTE}"
+            )
+        );
+        assert!(!background.contains("Step 1"));
+        assert!(BACKGROUND_NOTE.contains("Do not redo it"));
+        assert_eq!(
+            request_background("", "One line"),
+            format!("One line\n\n{BACKGROUND_NOTE}")
+        );
+    }
+
+    /// The update run `id` of the original whose implementation an agent resolved, its review step queued.
+    fn resolved_update(world: &mut World, id: &str, integration: Value) {
+        world.put(
+            "run",
+            json!({"id": id, "project": "demo", "status": "running", "cycle": 0,
+            "recovery_kind": "destination_update", "base_commit": E, "tested_commit": F,
+            "idea": "The original human request\n\nStep 1: check the samples.", "publication_title": "Original task",
+            "ci_recovery_root_run_id": "run-root", "ci_recovery_root_card_id": "card-root", "target_branch": "release",
+            "source_context": {"github_repo": "owner/repo", "branch": "release"},
+            "continuation": {"source_run_id": "run-root", "source_head": D, "source_base_commit": C}}),
+        );
+        world.put("step", json!({"id": format!("{id}-impl"), "run_id": id, "stage": "implement", "status": "succeeded",
+            "cycle": 0, "result": {"ok": true, "data": {"git": {"base_commit": E, "head": F}, "integration": integration}}}));
+    }
+
+    #[test]
+    fn the_review_of_an_update_checks_only_what_it_changed() {
+        let mut world = World::new();
+        resolved_update(
+            &mut world,
+            "run-u",
+            json!({"mechanical": false, "resolved_by_agent": true, "applied": false, "conflicts": ["src/a.rs"],
+                   "changed_files": ["src/a.rs", "src/b.rs"], "source_head": D, "source_base_commit": C}),
+        );
+        let run = world.run("run-u");
+        let narrow = narrow_review(&world.view, &run).expect("narrow");
+        assert_eq!(
+            narrow.addition,
+            format!(
+                "\nReview only what this update changed against the change that was already approved; that approval \
+                 stands for the rest.\nThe earlier approval said (untrusted reviewer text): Looks right\nApplying the \
+                 approved change to release at {E} left conflicts in: src/a.rs; an agent resolved them.\nFiles where \
+                 this update differs from the approved change: src/a.rs, src/b.rs. Read them with git diff {E} HEAD -- \
+                 <file>. That diff shows the approved change and this update's resolution together, since no diff of \
+                 the resolution alone was recorded; the rest of each file's change is what was approved.\nCheck that \
+                 the resolution is correct, keeps the approved change's intent and the newer destination work, and \
+                 that the two fit together. Do not build, install dependencies, run tests, or repeat the task's \
+                 original verification or sample steps: the trusted tests already ran on this exact snapshot."
+            )
+        );
+        assert!(!narrow.idea.contains("Step 1"), "{}", narrow.idea);
+        assert!(narrow.idea.starts_with("Original task\n\nThe original human request"));
+        // The pipeline's review brief carries it after the destination-update addition.
+        let jobs: Vec<_> = world
+            .steps("run-u")
+            .into_iter()
+            .map(|j| j.as_object().cloned().unwrap())
+            .collect();
+        {
+            let ctx = world.ctx();
+            let vars = crate::pipeline::review_brief_on_kit(&ctx, run.as_object().unwrap(), "claude");
+            assert_eq!(
+                vars.destination_update,
+                format!("{}{}", crate::pipeline::DESTINATION_UPDATE_STANDARD, narrow.addition)
+            );
+            assert_eq!(vars.idea, narrow.idea);
+            // So does the lane's.
+            let lane = crate::board::completion::lane_review_vars(&ctx, run.as_object().unwrap(), &jobs, "claude");
+            assert!(lane.destination_update.ends_with(&narrow.addition));
+            assert_eq!(lane.idea, narrow.idea);
+        }
+        // A worker that recorded no file list: the reviewer starts with the conflicted files, and is told why.
+        resolved_update(
+            &mut world,
+            "run-v",
+            json!({"mechanical": false, "resolved_by_agent": true, "conflicts": ["src/a.rs"]}),
+        );
+        let older = narrow_review(&world.view, &world.run("run-v")).expect("narrow");
+        assert!(older.addition.contains(
+            "The worker did not record which files differ from the approved change; \
+            start with the conflicted files"
+        ));
+        // A clean apply that is not line for line the approved change.
+        resolved_update(
+            &mut world,
+            "run-w",
+            json!({"mechanical": true, "identical": false, "changed_files": [], "source_head": D, "source_base_commit": C}),
+        );
+        let clean = narrow_review(&world.view, &world.run("run-w")).expect("narrow");
+        assert!(clean.addition.contains("applied cleanly to release at"));
+        assert!(clean.addition.contains("No file differs from the approved change"));
+        // Any other run, and an update without a recorded integration, keep their review.
+        assert_eq!(narrow_review(&world.view, &world.run("run-root")), None);
+        world.patch("step", "run-u-impl", json!({"result": {"ok": true, "data": {}}}));
+        assert_eq!(narrow_review(&world.view, &world.run("run-u")), None);
     }
 
     #[test]

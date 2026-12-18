@@ -171,7 +171,20 @@ Do not modify files or merge. Return ONLY JSON {\"approved\":boolean,\"summary\"
 /// and its steps `jobs`, with the blocking standard and the destination-update addition read from the card's kit
 /// when it runs on layers above L0 ([`crate::prompts::step_data`]); a variant text that is empty, only whitespace or
 /// missing keeps v1's, so a kit can reword the standard, never drop it. Without a layer nothing is read.
+///
+/// DEST-UPDATE-01: the review of a destination update the worker recorded checks only what the update changed, with
+/// the request as background ([`crate::destination::narrow_review`], after the kit's addition).
 pub fn lane_review_vars(ctx: &Ctx<'_>, run: &Doc, jobs: &[Doc], executor: &str) -> crate::prompts::LaneReviewVars {
+    let mut vars = lane_review_kit_texts(ctx, run, jobs, executor);
+    if let Some(narrow) = crate::destination::narrow_review(ctx.view, &Value::Object(run.clone())) {
+        vars.destination_update.push_str(&narrow.addition);
+        vars.idea = narrow.idea;
+    }
+    vars
+}
+
+/// [`lane_review_vars`]' texts from the kit.
+fn lane_review_kit_texts(ctx: &Ctx<'_>, run: &Doc, jobs: &[Doc], executor: &str) -> crate::prompts::LaneReviewVars {
     let brief = review_brief_vars(run, jobs);
     let mut vars = crate::prompts::LaneReviewVars {
         standard: brief.standard,

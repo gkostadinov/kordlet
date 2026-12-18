@@ -69,6 +69,10 @@ export function cardState(card) {
   // A linked task carrying this one forward outranks the stop that started it.
   const ci = card.ci_recovery;
   const updating = String(ci?.reason_code || '').startsWith('destination_update');
+  // DEST-UPDATE-01: another change merges into the same branch first; this one is brought up to date after it.
+  if (ci && card.status !== 'completed' && ci.status === 'waiting' && ci.reason_code === 'destination_update_waiting') {
+    return { tone: 'queued', label: 'Waiting for another merge' };
+  }
   if (ci && card.status !== 'completed' && ['queued', 'running', 'waiting'].includes(ci.status)) {
     return { tone: 'running', label: updating ? 'Bringing up to date' : 'Repairing CI' };
   }
@@ -619,6 +623,11 @@ export function movedOnLine(event, run = {}) {
   if (event?.kind === 'destination_update.queued') {
     return { tone: 'running', text: 'Update task started: an agent merges the newer ' + (branch || 'target branch')
       + ' in and fixes any conflicts; fresh tests and review run before it merges' };
+  }
+  if (event?.kind === 'destination_update.waiting') {
+    const into = data.target_branch || branch || 'the target branch';
+    const ahead = data.waiting_for_title ? "'" + data.waiting_for_title + "'" : 'another change';
+    return { tone: 'queued', text: 'Waiting for ' + ahead + ' to merge into ' + into + ' first; then this change is brought up to date' };
   }
   if (event?.kind !== 'job.failed' || !data.job_id) return null;
   const job = (run.jobs || []).find((item) => item.id === data.job_id) || {};

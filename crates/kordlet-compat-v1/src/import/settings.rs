@@ -69,6 +69,8 @@ pub const V2_KEYS: &[&str] = &[
     kordlet_domain::exec_settings::PASEO_DEFAULTS_KEY,
     // RETRY-DISPLAY-01: the routes that just failed their sign-in or the context-only safety check.
     kordlet_domain::sched::route::CAUTION_SETTING,
+    // DEST-UPDATE-01: the updates waiting their turn per destination; lost, their cards would wait for nothing.
+    kordlet_domain::destination::QUEUE_KEY,
 ];
 
 /// Whether a setting key is in a namespace v1 writes, or is one of the Rust controller's own ([`V2_KEYS`]).
@@ -238,6 +240,8 @@ mod tests {
         assert!(is_known("operator-retry:abc"));
         assert!(!is_known("custom:thing"));
         assert!(!is_known("pause"));
+        // DEST-UPDATE-01: the waiting updates come back typed after a handback.
+        assert!(is_known("destination_update_queue"));
         let Some(Op::Doc { kind, id, doc }) = typed_op(&setting("paused", json!(true))) else {
             panic!("typed")
         };

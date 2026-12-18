@@ -507,6 +507,12 @@ fn v1_samples() -> Vec<(&'static str, Option<&'static str>, Value)> {
             json!({"source_run_id": "run-0", "run_id": "run-1", "target_head": "c".repeat(40), "update": 1, "limit": 3}),
         ),
         (
+            "destination_update.waiting",
+            run,
+            json!({"source_run_id": "run-0", "job_id": "job-1", "target_branch": "main", "target_head": "c".repeat(40),
+                   "waiting_for_run_id": "run-2", "waiting_for_card_id": "card-2", "waiting_for_title": "Other task"}),
+        ),
+        (
             "review.carried",
             run,
             json!({"job_id": "job-2", "approved_job_id": "job-1"}),

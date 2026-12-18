@@ -70,7 +70,9 @@ export async function runAction(action, ctx = {}) {
     if (record?.id && String(record.id).startsWith('card-')) putCard(record);
     const draft = result?.draft || (result?.type === 'brainstorm' ? result : null);
     if (draft?.id) putDraft(draft);
-    toast(action.success || action.label + ' — done.', 'success');
+    // DEST-UPDATE-01: an answer that says what happens instead (an update waiting its turn) is shown as it is.
+    const notice = typeof result?.notice === 'string' && result.notice ? result.notice : '';
+    toast(notice || action.success || action.label + ' — done.', 'success');
     return true;
   } catch (error) {
     toast(error.message + (error.status === 409 ? '' : ' Retrying sends the same request.'), 'error');

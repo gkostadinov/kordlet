@@ -47,6 +47,7 @@ use kordlet_targets::worktree::checkout::{
     AppProjectRoot, Checkout, DEPENDENCY_EXCLUDES, Git, JobSpec, PinGuard, ProjectSpec, Workspace,
 };
 use kordlet_targets::worktree::deps::{Channel, CommandExec, CommandOutcome, CommandRequest, ExecError};
+use kordlet_targets::worktree::integrate::IntegrationOutcome;
 use kordlet_targets::worktree::retention::{AdminState, admin_state};
 use kordlet_targets::worktree::sync::SourceSyncSpec;
 use kordlet_types::failure::{FailureClass, FailureCode};
@@ -110,6 +111,18 @@ pub const SESSION_CWD: &str = "Your shell starts in this job's worktree: run com
 pub const IMPLEMENT_STATUS: &str = "End your final response with one plain line, without formatting: Status: done when \
      everything the task asks for is done, or Blocked: <what stopped you> when any part of it could not be done (a \
      missing tool, access, data or prerequisite). Write Blocked only for what you could not do.\n";
+/// DEST-UPDATE-01: the scope of a session that brings an already approved change up to date with a newer
+/// destination (an integration the controller marked mechanical that did not apply cleanly). Given the whole request
+/// as its task, such a session redid the task, its verification and its sample steps after resolving the conflicts,
+/// for most of an hour.
+pub const DESTINATION_UPDATE_SCOPE: &str = "This job only brings a change that is already implemented, tested and \
+     approved up to date with a newer destination branch; the request below is background, not work to do again. \
+     Resolve what the worker's apply left (the conflicts, or the parts of the patch that did not apply), keeping the \
+     newer destination work and the approved change's intent. Adapt the change only where the newer code requires it. \
+     Then make the code you touched compile with the narrowest fast check: a type check or build of only the packages \
+     or files you touched. Do not run full test suites, the task's original verification or sample steps, and do not \
+     redo or extend finished work: the trusted tests run next, then a review. If no conflict or compile error is \
+     left, end at once.\n";
 /// The longest a stage may run (v1 `min(14400, ...)`).
 pub const MAX_TIMEOUT_S: f64 = 14_400.0;
 
@@ -1940,6 +1953,9 @@ impl WorkerHost {
                     .upload_bundle(&self.patient(ctx))
                     .map_err(|e| self.failure(&e))?;
                 data(&mut result).insert("git".into(), json!(uploaded));
+                if let Some(i) = integration.as_ref().filter(|i| i.mechanical) {
+                    record_update(&checkout, &base, i, &mut result);
+                }
                 if session_screenshots.is_some()
                     && let Some(resulting_head) = recorded_head(&result).map(str::to_string)
                 {
@@ -3571,6 +3587,9 @@ impl WorkerHost {
                  file and resolve the requested change; do not merge the prior branch's history. Resolve all Git \
                  conflicts before finishing.\n"
             ));
+            if destination_update(i) {
+                preamble.push_str(DESTINATION_UPDATE_SCOPE);
+            }
         }
         if let Some(resolution) = checkout.merge_resolution() {
             let follow = if resolution.remaining.is_empty() {
@@ -6894,6 +6913,28 @@ pub(crate) fn stage_timeout(job: &Value, default: f64) -> Duration {
         .unwrap_or(default)
         .clamp(1.0, MAX_TIMEOUT_S);
     Duration::from_secs_f64(s)
+}
+
+/// DEST-UPDATE-01: whether an integration is a destination update's (the controller marks only those mechanical)
+/// that did not apply cleanly, so an agent resolves it under [`DESTINATION_UPDATE_SCOPE`].
+pub fn destination_update(integration: &Value) -> bool {
+    integration.get("mechanical") == Some(&json!(true))
+}
+
+/// DEST-UPDATE-01: what a destination update changed against the approved change, for its review: an agent's
+/// resolution is recorded as one (`resolved_by_agent`, with the conflicts it was given), and both it and a clean
+/// apply name the files where the result differs from the approved change (`changed_files`). Names only, never lines
+/// of the change. Optional evidence: a file list that cannot be read is left out, and the review says so.
+fn record_update(checkout: &Checkout, base: &str, integration: &IntegrationOutcome, result: &mut JobResult) {
+    let changed = checkout.changed_files(base, integration).ok();
+    let record = data(result).entry("integration").or_insert_with(|| {
+        json!({"mechanical": false, "resolved_by_agent": true, "applied": integration.applied,
+                   "conflicts": integration.conflicts, "source_base_commit": integration.source_base_commit,
+                   "source_head": integration.source_head})
+    });
+    if let (Some(map), Some(files)) = (record.as_object_mut(), changed) {
+        map.insert("changed_files".into(), json!(files));
+    }
 }
 
 /// The trusted source receipt already recorded by checkout finalization, never the agent's text.
@@ -13010,6 +13051,90 @@ exit $fail
             .find(IMPLEMENT_STATUS)
             .expect("the preamble asks for a status line");
         assert!(at > prompt.find("\nStage: implement\n").unwrap(), "{prompt}");
+    }
+
+    /// Serves back the first bundle stored: a destination update's verified source is an earlier step's upload.
+    #[derive(Default)]
+    struct Served(Mutex<Vec<(String, Vec<u8>)>>);
+
+    impl ArtifactSource for Served {
+        fn fetch(&self, id: &str) -> Result<Artifact, FailureCode> {
+            let stored = self.0.lock().unwrap();
+            let data = stored
+                .first()
+                .map(|(_, data)| data.clone())
+                .ok_or_else(|| FailureCode::new(FailureClass::Integrity, "artifact_missing").unwrap())?;
+            Ok(Artifact {
+                id: id.to_string(),
+                run_id: "run-1".into(),
+                project: "demo".into(),
+                sha256: hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&data)),
+                suffix: ".bundle".into(),
+                data,
+            })
+        }
+        fn upload(&self, job: &JobSpec, name: &str, data: &[u8]) -> Result<UploadedArtifact, FailureCode> {
+            Store::default().upload(job, name, data).inspect(|_| {
+                self.0.lock().unwrap().push((name.to_string(), data.to_vec()));
+            })
+        }
+    }
+
+    // DEST-UPDATE-01: a destination update whose apply conflicted is resolved by a session told only to resolve and
+    // type-check, with the request as background; the worker records the conflicts the session was given and the
+    // files where the result differs from the approved change. An implementation that is not an update is not told.
+    #[test]
+    fn a_conflicted_destination_update_gets_a_lean_session_and_names_what_it_changed() {
+        let served = Arc::new(Served::default());
+        let mut rig = rig(
+            Script {
+                write: vec![("shared.txt".into(), "newer\napproved\n".into())],
+                text: "Resolved.\n\nStatus: done".into(),
+                session_id: Some(session_id()),
+                ..Script::default()
+            },
+            {
+                let served = served.clone();
+                move |host| host.artifacts = served
+            },
+        );
+        let old_base = rig.repo.head().to_string();
+        let parent = rig.run(rig.job("implement", json!({"id": "job-0"})));
+        assert_eq!(parent["ok"], true, "{parent}");
+        // The destination added the same file meanwhile.
+        let moved = rig
+            .repo
+            .advance_destination(
+                None,
+                &BTreeMap::from([("shared.txt".to_string(), "newer\n".to_string())]),
+                "move",
+            )
+            .unwrap();
+        let fetched = std::process::Command::new("git")
+            .args(["fetch", "-q", "origin"])
+            .current_dir(rig.repo.path())
+            .status()
+            .unwrap();
+        assert!(fetched.success());
+        let git = &parent["data"]["git"];
+        let update = rig.job(
+            "implement",
+            json!({"workspace": {"base_commit": moved, "integration": {"base_commit": old_base, "head": git["head"],
+                   "bundle": git["bundle"], "mechanical": true}}}),
+        );
+        let out = rig.run(update);
+        assert_eq!(out["ok"], true, "{out}");
+        let seen = rig.drivers.seen.lock().unwrap();
+        assert!(!seen[0].prompt.contains(DESTINATION_UPDATE_SCOPE));
+        let prompt = &seen[1].prompt;
+        assert!(prompt.contains(DESTINATION_UPDATE_SCOPE), "{prompt}");
+        assert!(prompt.find(DESTINATION_UPDATE_SCOPE) < prompt.find(IMPLEMENT_STATUS));
+        let integration = &out["data"]["integration"];
+        assert_eq!(integration["resolved_by_agent"], true, "{out}");
+        assert_eq!(integration["mechanical"], false);
+        assert_eq!(integration["conflicts"], json!(["shared.txt"]));
+        assert_eq!(integration["changed_files"], json!(["shared.txt"]));
+        assert_eq!(integration["source_head"], git["head"]);
     }
 
     // BLOCKED-REPORT-01: a verification that changed nothing and reports at length that it could not verify, ending

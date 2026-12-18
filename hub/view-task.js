@@ -54,6 +54,7 @@ function eventLine(event, run, retries = new Map()) {
     case 'recovery.repair': return { tone: 'running', text: 'Automatic repair' + (data.target ? ' → ' + harnessLabel(data.target.harness) + ' on ' + (data.target.worker_id || '') : '') };
     case 'recovery.retry': return { tone: 'running', text: 'Retrying automatically' };
     case 'destination_update.queued': return movedOnLine(event, run);
+    case 'destination_update.waiting': return movedOnLine(event, run);
     case 'route.selected': return passedOverLine(data, workerMachine);
     case 'job.harness_fallback':
       // RETRY-DISPLAY-01: a step that had not run yet moved off an agent whose routes just failed.

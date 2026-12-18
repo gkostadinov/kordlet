@@ -954,7 +954,8 @@ pub fn stopped_by_moved_destination(run: &Run, job: &Step) -> bool {
     let status = status_of(job);
     let run_status = blocked_if_parked(run.doc_status().unwrap_or_default());
     let linked = run.ci_recovery.get().cloned().unwrap_or(Value::Null);
-    let linked_active = matches!(text(&linked, "status"), "queued" | "running");
+    // DEST-UPDATE-01: an update waiting its turn carries the merge forward too.
+    let linked_active = matches!(text(&linked, "status"), "queued" | "running" | "waiting");
     job.stage() == "merge"
         && matches!(status.as_str(), "failed" | "blocked")
         && cycle_of(job) == run.cycle.value_or(0)
@@ -995,6 +996,54 @@ fn open_linked(view: &dyn View, linked: &Value, updating: bool) -> Option<Map<St
     let mut open = client(action("open-linked", label), "open-linked-task");
     open.insert("card_id".into(), json!(card_id));
     Some(open)
+}
+
+/// DEST-UPDATE-01: a card whose merge found its branch moved while another update or merge into that branch was in
+/// flight. It waits its turn, so the two updates do not go stale on each other; nothing waits on the owner. The
+/// first action opens the task it waits for.
+fn waiting_for_merge(view: &dyn View, card: &Value, run: &Run, linked: &Value) -> Value {
+    let target = [
+        text(linked, "target_branch"),
+        text(card, "target_branch"),
+        text(&run.to_v1(), "target_branch"),
+    ]
+    .into_iter()
+    .find(|t| !t.is_empty())
+    .unwrap_or("The target branch")
+    .to_string();
+    let ahead = linked.get("waiting_for").cloned().unwrap_or(Value::Null);
+    let title = first(text(&ahead, "title"), 120);
+    let others = linked.get("waiting_before").and_then(Value::as_u64).unwrap_or(0);
+    let named = if title.is_empty() {
+        "another change".to_string()
+    } else {
+        format!("'{title}'")
+    };
+    let lead = if ahead.get("in_flight") == Some(&json!(true)) {
+        format!("{named} is merging into {target} first")
+    } else {
+        format!("{named} is brought up to date with {target} first")
+    };
+    let more = match others {
+        0 => String::new(),
+        1 => ", and 1 other waiting change goes before this one".to_string(),
+        n => format!(", and {n} other waiting changes go before this one"),
+    };
+    let explanation = format!(
+        "{target} moved on after this change passed its tests and review. {lead}{more}. Then an agent brings this \
+         change up to date with {target} as it is then, in a linked task, and fresh tests and review run there before \
+         it merges. One change is brought up to date at a time per branch, so the updates do not go stale on each \
+         other."
+    );
+    let mut actions = Vec::new();
+    let card_id = text(&ahead, "card_id");
+    if !card_id.is_empty() && view.card(card_id).is_some() {
+        let mut open = client(action("open-linked", "Open the task ahead"), "open-linked-task");
+        open.insert("card_id".into(), json!(card_id));
+        actions.push(open);
+    }
+    actions.push(client(action("open-agents", "See what the agent did"), "open-agents"));
+    json!({"level": "info", "title": "Waiting for another merge", "explanation": explanation, "actions": actions})
 }
 
 fn client(mut map: Map<String, Value>, name: &str) -> Map<String, Value> {
@@ -1045,6 +1094,13 @@ pub fn for_card(
     }
     let linked = run.and_then(|r| r.ci_recovery.get().cloned()).unwrap_or(Value::Null);
     let run_status = blocked_if_parked(run.and_then(|r| r.doc_status()).unwrap_or_default());
+    if let Some(run) = run
+        && run_status == "blocked"
+        && text(&linked, "status") == "waiting"
+        && text(&linked, "reason_code") == crate::destination::WAITING_REASON
+    {
+        return Some(waiting_for_merge(view, card, run, &linked));
+    }
     if let Some(run) = run
         && run_status == "blocked"
         && matches!(text(&linked, "status"), "queued" | "running")
@@ -2174,6 +2230,55 @@ mod tests {
         // Nothing for a card in Trash or a read-only one.
         let trashed = json!({"id": "card-1", "deleted_at": "2026-01-01T00:00:00Z"});
         assert!(for_card(&view, &Config::default(), &trashed, Some(&run), TsUs(0), &advice).is_none());
+    }
+
+    // DEST-UPDATE-01: a card whose merge found its branch moved while another change merged into it waits its turn.
+    // The notice names the change ahead and the branch, says what happens then, and opens the task ahead; nothing is
+    // primary, nothing waits on the owner, and the stopped merge offers no "Bring up to date and merge" meanwhile.
+    #[test]
+    fn a_card_waiting_for_another_merge_names_it_and_opens_it() {
+        let mut view = MemView::new();
+        view.put(&crate::entities::card::Card::from_v1(&json!({"id": "card-b", "title": "Other task"})).expect("card"));
+        view.put(
+            &Run::from_v1(&json!({"id": "run-1", "status": "blocked", "summary": "S", "target_branch": "release",
+                "ci_recovery": {"status": "waiting", "reason_code": "destination_update_waiting",
+                    "target_branch": "releases/v1.8.0", "waiting_before": 1,
+                    "waiting_for": {"run_id": "run-b", "card_id": "card-b", "title": "Other task", "in_flight": true}}}))
+            .expect("run"),
+        );
+        let run = view.run("run-1").expect("run");
+        let card = json!({"id": "card-1"});
+        let a = for_card(&view, &Config::default(), &card, Some(&run), TsUs(0), &advice).expect("attention");
+        assert_eq!(
+            (a["level"].as_str(), a["title"].as_str()),
+            (Some("info"), Some("Waiting for another merge"))
+        );
+        assert_eq!(
+            a["explanation"],
+            "releases/v1.8.0 moved on after this change passed its tests and review. 'Other task' is merging into \
+             releases/v1.8.0 first, and 1 other waiting change goes before this one. Then an agent brings this change \
+             up to date with releases/v1.8.0 as it is then, in a linked task, and fresh tests and review run there \
+             before it merges. One change is brought up to date at a time per branch, so the updates do not go stale \
+             on each other."
+        );
+        assert_eq!(
+            a["actions"][0],
+            json!({"id": "open-linked", "label": "Open the task ahead", "client": "open-linked-task", "card_id": "card-b"})
+        );
+        assert_eq!(a["actions"][1]["id"], "open-agents");
+        assert!(
+            a["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|x| x.get("primary").is_none())
+        );
+        let job = Step::from_v1(
+            &json!({"id": "job-merge", "run_id": "run-1", "stage": "merge", "status": "failed",
+            "cycle": 0, "result": {"ok": false, "error": "destination_changed"}}),
+        )
+        .expect("step");
+        assert!(!stopped_by_moved_destination(&run, &job));
     }
 
     #[test]

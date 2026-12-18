@@ -1596,8 +1596,23 @@ pub(crate) struct Public<'p> {
 /// v1 `_public` (`ci_recovery.py:185-201`): the progress the root, the linked child and the stopped task it carries
 /// forward all show.
 pub(crate) fn public(work: &mut Work<'_, '_>, root: &Value, state: &Value, p: Public<'_>) -> Value {
+    public_with(work, root, state, p, None)
+}
+
+/// [`public`] with more keys in the progress: DEST-UPDATE-01's waiting update names the task it waits for
+/// (`waiting_for`, `target_branch`).
+pub(crate) fn public_with(
+    work: &mut Work<'_, '_>,
+    root: &Value,
+    state: &Value,
+    p: Public<'_>,
+    extra: Option<&Value>,
+) -> Value {
     let mut value = json!({"status": p.status, "summary": clip(p.summary, 500), "attempt": get_or(state, "attempts", &json!(0)),
         "limit": LIMIT, "reason_code": p.reason, "requires_owner": p.requires_owner, "updated_at": work.now_text()});
+    if let Some(extra) = extra.filter(|e| e.is_object()) {
+        update(&mut value, extra.clone());
+    }
     let child = p.child.filter(|c| truthy(c));
     if let Some(child) = child {
         update(&mut value, json!({"run_id": g(child, "id")}));
@@ -2322,6 +2337,11 @@ fn tick_root(work: &mut Work<'_, '_>, seams: &Seams, root: &Value) -> Result<(),
     if !truthy(g(&state, "active_run_id")) || truthy(g(&state, "completed_run_id")) {
         return Ok(());
     }
+    // DEST-UPDATE-01: a lineage whose next update waits its turn shows that wait; `destination::start_waiting` starts
+    // it. A wait its destination's queue no longer holds is not honoured: the lineage shows where it stands.
+    if truthy(g(&state, crate::destination::WAIT_KEY)) && crate::destination::waits(&work.view(), &root_id) {
+        return Ok(());
+    }
     let finished = entry_run_ids(&state)
         .iter()
         .rev()
@@ -2538,6 +2558,8 @@ pub fn tick_with(ctx: &mut Ctx<'_>, seams: &Seams) -> Vec<NewEvent> {
             known = None;
         }
     }
+    // DEST-UPDATE-01: the updates waiting for their destination start once nothing is in flight into it.
+    crate::destination::start_waiting(&mut work, seams);
     work.events
 }
 

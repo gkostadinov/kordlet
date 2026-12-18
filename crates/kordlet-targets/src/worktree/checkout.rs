@@ -3402,6 +3402,45 @@ mod tests {
     }
 
     #[test]
+    fn an_update_names_only_the_files_where_it_differs_from_the_approved_change() {
+        // DEST-UPDATE-01: the approved change touches two files; the destination moved one of them under it.
+        let mut rig = rig(false);
+        let parent = rig
+            .ws
+            .prepare(&job("p1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        std::fs::write(parent.path().join("feature.txt"), "feature\n").unwrap();
+        commit(&parent, "shared.txt", "approved\n");
+        let evidence = parent.upload_bundle(&rig.art).unwrap();
+        drop(parent);
+        let old_base = rig.repo.head().to_string();
+        let moved = rig
+            .repo
+            .advance_destination(
+                None,
+                &BTreeMap::from([("shared.txt".to_string(), "newer\n".to_string())]),
+                "move",
+            )
+            .unwrap();
+        rig.ws.git().git(rig.repo.path(), &["fetch", "-q", "origin"]).unwrap();
+        let mut integrate = job("i1", "implement", 1);
+        integrate.workspace.base_commit = Some(moved.clone());
+        integrate.workspace.integration = Some(IntegrationSpec {
+            base_commit: old_base,
+            head: evidence.head.clone(),
+            bundle: Some(reference(&evidence)),
+            mechanical: true,
+        });
+        let step = rig.ws.prepare(&integrate, &project(&rig), &rig.art).unwrap();
+        let outcome = step.apply_integration(&rig.art).unwrap().unwrap();
+        assert!(outcome.mechanical);
+        assert_eq!(outcome.conflicts, ["shared.txt"]);
+        // The agent keeps both sides; the worker records the snapshot. feature.txt landed line for line as approved.
+        commit(&step, "shared.txt", "newer\napproved\n");
+        assert_eq!(step.changed_files(&moved, &outcome).unwrap(), ["shared.txt"]);
+    }
+
+    #[test]
     fn finished_checkouts_are_removed_by_retention_dirty_ones_are_kept_and_listed_and_nothing_else_is_touched() {
         let rig = rig(false);
         let canary = rig.dir.path().join("protected").join("canary.txt");

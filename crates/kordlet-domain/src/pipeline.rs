@@ -2087,7 +2087,20 @@ pub const STANDARDS_PATH: &str = "review/standards.toml";
 /// ([`crate::prompts::step_data`]). A layer that does not resolve reads the builtin files, which hold v1's texts. A
 /// variant's text that is empty or only whitespace, or missing, keeps v1's: a kit can reword the blocking standard,
 /// never drop it. Without a layer above L0 nothing is read and the brief is exactly [`review_brief`]'s.
+///
+/// DEST-UPDATE-01: the review of a destination update the worker recorded checks only what the update changed, with
+/// the request as background ([`crate::destination::narrow_review`], after the kit's addition).
 pub fn review_brief_on_kit(ctx: &Ctx<'_>, run: &Map<String, Value>, executor: &str) -> ReviewBriefVars {
+    let mut vars = review_brief_kit_texts(ctx, run, executor);
+    if let Some(narrow) = crate::destination::narrow_review(ctx.view, &Value::Object(run.clone())) {
+        vars.destination_update.push_str(&narrow.addition);
+        vars.idea = narrow.idea;
+    }
+    vars
+}
+
+/// [`review_brief_on_kit`]'s texts from the kit.
+fn review_brief_kit_texts(ctx: &Ctx<'_>, run: &Map<String, Value>, executor: &str) -> ReviewBriefVars {
     let mut vars = review_brief(ctx.view, run);
     if crate::command::kit::step_layers(ctx.view, run, executor, ctx.now).is_empty() {
         return vars;

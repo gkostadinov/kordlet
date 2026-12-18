@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { movedOnLine } from "../../../hub/model.js";
+import { cardState, movedOnLine } from "../../../hub/model.js";
 
 const SUMMARY = "releases/v1.8.0 moved on after this change was tested, so nothing was published.";
 const run = {
@@ -33,4 +33,23 @@ test("other failures keep their own lines", () => {
   const other = { ...run, jobs: [{ id: "job-merge", stage: "merge", result: { ok: false, error: "merge_failed" } }] };
   assert.equal(movedOnLine({ kind: "job.failed", data: { job_id: "job-merge", stage: "merge", summary: "Push refused" } }, other), null);
   assert.equal(movedOnLine({ kind: "job.succeeded", data: { job_id: "job-merge" } }, run), null);
+});
+
+// DEST-UPDATE-01: a merge that found its branch moved while another change merged into it waits its turn; the card and
+// the timeline say what it waits for instead of showing an update running.
+test("a card whose update waits for another merge says so", () => {
+  const card = { status: "blocked", ci_recovery: { status: "waiting", reason_code: "destination_update_waiting",
+    summary: "Waiting for 'Other task' to merge into releases/v1.8.0, then this change is brought up to date" } };
+  assert.deepEqual(cardState(card), { tone: "queued", label: "Waiting for another merge" });
+  const updating = { status: "blocked", ci_recovery: { status: "queued", reason_code: "destination_update" } };
+  assert.deepEqual(cardState(updating), { tone: "running", label: "Bringing up to date" });
+});
+
+test("the wait reads as waiting for the named task, then the update", () => {
+  const line = movedOnLine({ kind: "destination_update.waiting", data: { target_branch: "releases/v1.8.0",
+    waiting_for_title: "Other task", waiting_for_card_id: "card-2" } }, run);
+  assert.equal(line.tone, "queued");
+  assert.equal(line.text, "Waiting for 'Other task' to merge into releases/v1.8.0 first; then this change is brought up to date");
+  const unnamed = movedOnLine({ kind: "destination_update.waiting", data: {} }, run);
+  assert.equal(unnamed.text, "Waiting for another change to merge into releases/v1.8.0 first; then this change is brought up to date");
 });
