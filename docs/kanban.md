@@ -50,8 +50,8 @@ or bypass the required test, review and publication gates. When a repair is elig
 linked repair run. An absent repair object is not evidence that repair started.
 A card whose merge found its branch moved while another change merges into that branch shows **Waiting for another
 merge**: its `ci_recovery` is `waiting` with reason `destination_update_waiting`, and names the task it waits for
-(`waiting_for`) and how many other waiting changes go first (`waiting_before`); see
-[Recovery](recovery.md).
+(`waiting_for`) and how many other waiting changes go first (`waiting_before`). Its **Bring up to date and merge**
+skips the queue; see [Recovery](recovery.md).
 
 ## API
 

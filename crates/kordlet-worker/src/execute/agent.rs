@@ -1743,6 +1743,12 @@ impl WorkerHost {
         let integration = checkout
             .apply_integration(self.artifacts.as_ref())
             .map_err(|e| self.failure(&e))?;
+        // DEST-UPDATE-01: a destination update whose apply left work for an agent is snapshotted now, so its review
+        // learns which files the agent changed. Optional evidence: without it the review is the whole one.
+        let update_snapshot = integration
+            .as_ref()
+            .filter(|i| stage == "implement" && i.mechanical && !(i.applied && i.conflicts.is_empty()))
+            .and_then(|_| checkout.snapshot_tree().ok());
         let ci_starting_tree = if stage == "implement" && spec.get("ci_source_repair_required") == Some(&json!(true)) {
             git.try_git(&cwd, &["write-tree"])
                 .ok()
@@ -1958,8 +1964,11 @@ impl WorkerHost {
                     .upload_bundle(&self.patient(ctx))
                     .map_err(|e| self.failure(&e))?;
                 data(&mut result).insert("git".into(), json!(uploaded));
-                if let Some(i) = integration.as_ref().filter(|i| i.mechanical) {
-                    record_update(&checkout, &base, i, &mut result);
+                if let Some(i) = integration
+                    .as_ref()
+                    .filter(|i| i.mechanical && !(i.applied && i.conflicts.is_empty()))
+                {
+                    record_update(&checkout, update_snapshot.as_deref(), i, &mut result);
                 }
                 if session_screenshots.is_some()
                     && let Some(resulting_head) = recorded_head(&result).map(str::to_string)
@@ -6997,19 +7006,27 @@ pub fn destination_update(integration: &Value) -> bool {
     integration.get("mechanical") == Some(&json!(true))
 }
 
-/// DEST-UPDATE-01: what a destination update changed against the approved change, for its review: an agent's
-/// resolution is recorded as one (`resolved_by_agent`, with the conflicts it was given), and both it and a clean
-/// apply name the files where the result differs from the approved change (`changed_files`). Names only, never lines
-/// of the change. Optional evidence: a file list that cannot be read is left out, and the review says so.
-fn record_update(checkout: &Checkout, base: &str, integration: &IntegrationOutcome, result: &mut JobResult) {
-    let changed = checkout.changed_files(base, integration).ok();
+/// DEST-UPDATE-01: what an agent's resolution of a destination update did, for its review: the resolution is recorded
+/// as one (`resolved_by_agent`, with the conflicts it was given), and the files the agent changed after the apply
+/// (`changed_files`, against the snapshot taken right after it, with `changed_files_total` and
+/// `changed_files_truncated`). Names only, never lines of the change. Optional evidence: without a snapshot or a
+/// readable list, none is recorded and the review is the whole one.
+fn record_update(
+    checkout: &Checkout,
+    snapshot: Option<&str>,
+    integration: &IntegrationOutcome,
+    result: &mut JobResult,
+) {
+    let touched = snapshot.and_then(|tree| checkout.touched_since(tree).ok());
     let record = data(result).entry("integration").or_insert_with(|| {
         json!({"mechanical": false, "resolved_by_agent": true, "applied": integration.applied,
                    "conflicts": integration.conflicts, "source_base_commit": integration.source_base_commit,
                    "source_head": integration.source_head})
     });
-    if let (Some(map), Some(files)) = (record.as_object_mut(), changed) {
-        map.insert("changed_files".into(), json!(files));
+    if let (Some(map), Some(touched)) = (record.as_object_mut(), touched) {
+        map.insert("changed_files".into(), json!(touched.files));
+        map.insert("changed_files_total".into(), json!(touched.total));
+        map.insert("changed_files_truncated".into(), json!(touched.truncated));
     }
 }
 
@@ -13349,7 +13366,7 @@ exit $fail
 
     // DEST-UPDATE-01: a destination update whose apply conflicted is resolved by a session told only to resolve and
     // type-check, with the request as background; the worker records the conflicts the session was given and the
-    // files where the result differs from the approved change. An implementation that is not an update is not told.
+    // files the session changed after the apply. An implementation that is not an update is not told.
     #[test]
     fn a_conflicted_destination_update_gets_a_lean_session_and_names_what_it_changed() {
         let served = Arc::new(Served::default());
@@ -13400,7 +13417,10 @@ exit $fail
         assert_eq!(integration["resolved_by_agent"], true, "{out}");
         assert_eq!(integration["mechanical"], false);
         assert_eq!(integration["conflicts"], json!(["shared.txt"]));
+        // The files the session changed after the apply, against the worker's snapshot of it.
         assert_eq!(integration["changed_files"], json!(["shared.txt"]));
+        assert_eq!(integration["changed_files_total"], json!(1));
+        assert_eq!(integration["changed_files_truncated"], json!(false));
         assert_eq!(integration["source_head"], git["head"]);
     }
 

@@ -689,6 +689,34 @@ impl Git {
         self.run_kept(root, args, timeout, Some(keep))
     }
 
+    /// DEST-UPDATE-01: [`Git::run`] with Git's index at `index` instead of the worktree's (`GIT_INDEX_FILE`), so a
+    /// snapshot of the working tree never touches the real index and its conflict state.
+    pub(crate) fn run_on_index(
+        &self,
+        root: &Path,
+        index: &Path,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<GitOut, FailureCode> {
+        let extra = [("GIT_INDEX_FILE".to_string(), path_arg(index))];
+        let command = self.command_with(root, args, timeout, &extra);
+        let mut sink = CollectSink::default();
+        let ran = self.runner.run(&command, &mut sink, &self.cancel);
+        let out = ran_out(ran, sink.stdout, sink.stderr)?;
+        if out.ok() {
+            return Ok(out);
+        }
+        let message = if out.stderr.trim().is_empty() {
+            out.stdout.trim()
+        } else {
+            out.stderr.trim()
+        };
+        Err(checkout_failed(&format!(
+            "Git operation failed: {}",
+            tail(&(self.redact)(message), 1200)
+        )))
+    }
+
     fn run_kept(
         &self,
         root: &Path,
@@ -762,6 +790,17 @@ impl Git {
 
     /// The command [`Git::run_unchecked`] runs: Git with the worker's settings, in `root`.
     fn command(&self, root: &Path, args: &[&str], timeout: Duration) -> BoundedCommand {
+        self.command_with(root, args, timeout, &[])
+    }
+
+    /// [`Git::command`] with more variables on the worker's stripped environment.
+    fn command_with(
+        &self,
+        root: &Path,
+        args: &[&str],
+        timeout: Duration,
+        extra: &[(String, String)],
+    ) -> BoundedCommand {
         let mut argv: Vec<OsString> = [
             "git",
             "-c",
@@ -815,6 +854,7 @@ impl Git {
             vars.push(("GIT_COMMON_DIR".into(), path_arg(&pin.common_dir)));
             vars.push(("GIT_WORK_TREE".into(), work_tree));
         }
+        vars.extend(extra.iter().cloned());
         if !vars.is_empty() {
             command.env = kordlet_proc::EnvSpec::InheritStripped.with_job(kordlet_proc::env::JobVars {
                 metadata: vars,
@@ -3402,7 +3442,7 @@ mod tests {
     }
 
     #[test]
-    fn an_update_names_only_the_files_where_it_differs_from_the_approved_change() {
+    fn an_update_names_the_files_its_agent_touched_after_the_apply() {
         // DEST-UPDATE-01: the approved change touches two files; the destination moved one of them under it.
         let mut rig = rig(false);
         let parent = rig
@@ -3435,9 +3475,42 @@ mod tests {
         let outcome = step.apply_integration(&rig.art).unwrap().unwrap();
         assert!(outcome.mechanical);
         assert_eq!(outcome.conflicts, ["shared.txt"]);
-        // The agent keeps both sides; the worker records the snapshot. feature.txt landed line for line as approved.
-        commit(&step, "shared.txt", "newer\napproved\n");
-        assert_eq!(step.changed_files(&moved, &outcome).unwrap(), ["shared.txt"]);
+        // The worker snapshots the worktree right after the apply; the index keeps its conflict for the agent.
+        let snapshot = step.snapshot_tree().unwrap();
+        let unmerged = step
+            .git
+            .git(step.path(), &["diff", "--name-only", "--diff-filter=U"])
+            .unwrap();
+        assert_eq!(unmerged.text().trim(), "shared.txt");
+        assert!(!step.git_dir().join("kordlet-update-snapshot.index").exists());
+        // The agent keeps both sides of the conflict and moves the approved feature line, which a comparison of the
+        // added and removed lines alone would miss.
+        std::fs::write(step.path().join("shared.txt"), "newer\napproved\n").unwrap();
+        std::fs::write(step.path().join("feature.txt"), "\nfeature\n").unwrap();
+        step.git.git(step.path(), &["add", "-A"]).unwrap();
+        step.git.git(step.path(), &["commit", "-q", "-m", "resolve"]).unwrap();
+        let touched = step.touched_since(&snapshot).unwrap();
+        assert_eq!(touched.files, ["feature.txt", "shared.txt"]);
+        assert_eq!((touched.total, touched.truncated), (2, false));
+        assert!(step.touched_since("not a revision").is_err());
+    }
+
+    #[test]
+    fn the_files_touched_since_a_snapshot_are_counted_past_the_listed_hundred() {
+        let rig = rig(false);
+        let step = rig
+            .ws
+            .prepare(&job("t1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let snapshot = step.snapshot_tree().unwrap();
+        for n in 0..105 {
+            std::fs::write(step.path().join(format!("f{n:03}.txt")), "x\n").unwrap();
+        }
+        commit(&step, "f000.txt", "y\n");
+        let touched = step.touched_since(&snapshot).unwrap();
+        assert_eq!(touched.files.len(), super::super::integrate::TOUCHED_LIMIT);
+        assert_eq!(touched.files[0], "f000.txt");
+        assert_eq!((touched.total, touched.truncated), (105, true));
     }
 
     #[test]

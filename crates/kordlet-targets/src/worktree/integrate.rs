@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::bundle::{MAX_BUNDLE, is_sha256, sha256_hex, stash, verify_bundle};
-use super::checkout::{Checkout, checkout_failed, path_arg, revision, v1_fail};
+use super::checkout::{Checkout, DEPENDENCY_EXCLUDES, checkout_failed, path_arg, revision, v1_fail};
 
 /// What applying a verified parent's change did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,12 +186,6 @@ impl Checkout {
     /// The lines a change adds and removes in each file, wherever in the file they land. Equal ids mean the
     /// destination moved without touching the change itself, so the review of the earlier copy still describes it.
     fn change_id(&self, revisions: &[&str]) -> Result<String, FailureCode> {
-        let diff = self.change_lines(revisions)?;
-        Ok(sha256_hex(diff.join("\n").as_bytes()))
-    }
-
-    /// The normalized lines of a change ([`Checkout::change_id`]'s input): no `index` line, every hunk header `@@`.
-    fn change_lines(&self, revisions: &[&str]) -> Result<Vec<String>, FailureCode> {
         let mut args = vec![
             "diff",
             "-U0",
@@ -203,33 +197,13 @@ impl Checkout {
         ];
         args.extend(revisions);
         let diff = self.git.run(&self.path, &args, Duration::from_secs(120))?;
-        Ok(diff
+        let lines: Vec<&str> = diff
             .stdout
             .lines()
             .filter(|line| !line.starts_with("index "))
             .map(|line| if line.starts_with("@@") { "@@" } else { line })
-            .map(str::to_string)
-            .collect())
-    }
-
-    /// DEST-UPDATE-01: the files in which the change from `base` to `HEAD` differs from the verified change, by the
-    /// lines each adds and removes wherever they land: the files the update itself changed (resolved, adapted or
-    /// applied differently), which its review checks. Sorted, at most 100. Names only: no line of the change leaves
-    /// the worktree.
-    pub fn changed_files(&self, base: &str, integration: &IntegrationOutcome) -> Result<Vec<String>, FailureCode> {
-        let base = revision(base)?;
-        let applied = per_file(&self.change_lines(&[&base, "HEAD"])?);
-        let source = per_file(&self.change_lines(&[&integration.source_base_commit, &integration.source_head])?);
-        let mut names: Vec<String> = applied
-            .keys()
-            .chain(source.keys())
-            .filter(|name| applied.get(*name) != source.get(*name))
-            .cloned()
             .collect();
-        names.sort();
-        names.dedup();
-        names.truncate(100);
-        Ok(names)
+        Ok(sha256_hex(lines.join("\n").as_bytes()))
     }
 
     /// Before the snapshot: no conflict marker remains in the files the merge touched. After it (`committed`):
@@ -291,74 +265,65 @@ impl Checkout {
     }
 }
 
-/// A normalized change ([`Checkout::change_lines`]) by file: each file's section, from its `diff --git` header.
-fn per_file(lines: &[String]) -> std::collections::BTreeMap<String, Vec<String>> {
-    let mut files: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
-    let mut current: Option<String> = None;
-    for line in lines {
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            let name = file_name(rest);
-            files.entry(name.clone()).or_default();
-            current = Some(name);
-            continue;
-        }
-        if let Some(name) = &current {
-            files.entry(name.clone()).or_default().push(line.clone());
-        }
-    }
-    files
+/// DEST-UPDATE-01: the most file names [`Checkout::touched_since`] lists.
+pub const TOUCHED_LIMIT: usize = 100;
+
+/// The files changed since a snapshot of the worktree ([`Checkout::touched_since`]): names only, sorted, at most
+/// [`TOUCHED_LIMIT`], with how many there are in all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Touched {
+    pub files: Vec<String>,
+    pub total: usize,
+    pub truncated: bool,
 }
 
-/// The path of a `diff --git a/<path> b/<path>` header (`--no-renames`: both sides name the same file). A quoted
-/// header keeps its first name as Git quoted it.
-fn file_name(rest: &str) -> String {
-    if let Some(quoted) = rest.strip_prefix('"') {
-        let end = quoted.find("\" ").unwrap_or(quoted.len());
-        let name = &quoted[..end];
-        return name.strip_prefix("a/").unwrap_or(name).to_string();
+impl Checkout {
+    /// DEST-UPDATE-01: a tree of the worktree as it is now (every file but the ignored ones and the dependency
+    /// links, as the step's own commit takes them), written through a temporary index, so the worktree's index keeps
+    /// its conflict state for the agent. Taken right after an apply that left work for an agent, so
+    /// [`Checkout::touched_since`] names the files the agent changed.
+    pub fn snapshot_tree(&self) -> Result<String, FailureCode> {
+        let index = self.git_dir().join("kordlet-update-snapshot.index");
+        let _ = std::fs::remove_file(&index);
+        let timeout = Duration::from_secs(120);
+        let tree = (|| {
+            self.git
+                .run_on_index(&self.path, &index, &["read-tree", "HEAD"], timeout)?;
+            let mut add = vec!["add", "--all", "--", "."];
+            if self.dependency_enabled {
+                add.extend(DEPENDENCY_EXCLUDES);
+            }
+            self.git.run_on_index(&self.path, &index, &add, timeout)?;
+            let out = self.git.run_on_index(&self.path, &index, &["write-tree"], timeout)?;
+            Ok(out.text().trim().to_string())
+        })();
+        let _ = std::fs::remove_file(&index);
+        tree
     }
-    // "a/<path> b/<path>": the path is half of what is left after the two prefixes and the space.
-    let len = rest.len();
-    if len >= 5 && (len - 5).is_multiple_of(2) {
-        let half = (len - 5) / 2;
-        if let Some(name) = rest.get(2..2 + half)
-            && rest.starts_with("a/")
-            && rest.get(2 + half..) == Some(&format!(" b/{name}"))
-        {
-            return name.to_string();
-        }
-    }
-    rest.strip_prefix("a/").unwrap_or(rest).to_string()
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_change_is_split_by_file_whatever_its_paths_hold() {
-        let lines: Vec<String> = [
-            "diff --git a/src/a b.rs b/src/a b.rs",
-            "--- a/src/a b.rs",
-            "+++ b/src/a b.rs",
-            "@@",
-            "+one",
-            "diff --git \"a/sp\\303\\244t.rs\" \"b/sp\\303\\244t.rs\"",
-            "@@",
-            "-two",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        let files = per_file(&lines);
-        assert_eq!(
-            files.keys().cloned().collect::<Vec<_>>(),
-            vec!["sp\\303\\244t.rs".to_string(), "src/a b.rs".to_string()]
-        );
-        assert_eq!(
-            files["src/a b.rs"],
-            vec!["--- a/src/a b.rs", "+++ b/src/a b.rs", "@@", "+one"]
-        );
-        assert_eq!(file_name("a/x b/x"), "x");
+    /// DEST-UPDATE-01: the files whose content differs between a [`Checkout::snapshot_tree`] and `HEAD`: what was
+    /// changed after the snapshot, wherever in each file. Names only: no line of the change leaves the worktree.
+    pub fn touched_since(&self, tree: &str) -> Result<Touched, FailureCode> {
+        let tree = revision(tree)?;
+        let out = self.git.run(
+            &self.path,
+            &["diff", "--name-only", "--no-renames", "-z", &tree, "HEAD"],
+            Duration::from_secs(120),
+        )?;
+        let mut files: Vec<String> = out
+            .stdout
+            .split('\0')
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect();
+        files.sort();
+        files.dedup();
+        let total = files.len();
+        files.truncate(TOUCHED_LIMIT);
+        Ok(Touched {
+            truncated: total > files.len(),
+            files,
+            total,
+        })
     }
 }

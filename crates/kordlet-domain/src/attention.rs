@@ -1033,7 +1033,7 @@ fn waiting_for_merge(view: &dyn View, card: &Value, run: &Run, linked: &Value) -
         "{target} moved on after this change passed its tests and review. {lead}{more}. Then an agent brings this \
          change up to date with {target} as it is then, in a linked task, and fresh tests and review run there before \
          it merges. One change is brought up to date at a time per branch, so the updates do not go stale on each \
-         other."
+         other; you can bring it up to date now instead."
     );
     let mut actions = Vec::new();
     let card_id = text(&ahead, "card_id");
@@ -1041,6 +1041,16 @@ fn waiting_for_merge(view: &dyn View, card: &Value, run: &Run, linked: &Value) -
         let mut open = client(action("open-linked", "Open the task ahead"), "open-linked-task");
         open.insert("card_id".into(), json!(card_id));
         actions.push(open);
+    }
+    // The owner may bring it up to date now instead: that skips the queue.
+    let merge_run = text(linked, "merge_run_id");
+    let merge_job = text(linked, "merge_job_id");
+    if !merge_run.is_empty() && !merge_job.is_empty() {
+        actions.push(call(
+            action("update-destination", "Bring up to date and merge"),
+            &format!("/api/v1/runs/{merge_run}/update-destination"),
+            json!({"job_id": merge_job}),
+        ));
     }
     actions.push(client(action("open-agents", "See what the agent did"), "open-agents"));
     json!({"level": "info", "title": "Waiting for another merge", "explanation": explanation, "actions": actions})
@@ -2243,6 +2253,7 @@ mod tests {
             &Run::from_v1(&json!({"id": "run-1", "status": "blocked", "summary": "S", "target_branch": "release",
                 "ci_recovery": {"status": "waiting", "reason_code": "destination_update_waiting",
                     "target_branch": "releases/v1.8.0", "waiting_before": 1,
+                    "merge_run_id": "run-1", "merge_job_id": "job-merge",
                     "waiting_for": {"run_id": "run-b", "card_id": "card-b", "title": "Other task", "in_flight": true}}}))
             .expect("run"),
         );
@@ -2259,13 +2270,19 @@ mod tests {
              releases/v1.8.0 first, and 1 other waiting change goes before this one. Then an agent brings this change \
              up to date with releases/v1.8.0 as it is then, in a linked task, and fresh tests and review run there \
              before it merges. One change is brought up to date at a time per branch, so the updates do not go stale \
-             on each other."
+             on each other; you can bring it up to date now instead."
         );
         assert_eq!(
             a["actions"][0],
             json!({"id": "open-linked", "label": "Open the task ahead", "client": "open-linked-task", "card_id": "card-b"})
         );
-        assert_eq!(a["actions"][1]["id"], "open-agents");
+        // The owner can skip the queue.
+        assert_eq!(
+            a["actions"][1],
+            json!({"id": "update-destination", "label": "Bring up to date and merge", "method": "POST",
+                   "path": "/api/v1/runs/run-1/update-destination", "body": {"job_id": "job-merge"}})
+        );
+        assert_eq!(a["actions"][2]["id"], "open-agents");
         assert!(
             a["actions"]
                 .as_array()
