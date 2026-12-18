@@ -1,0 +1,5 @@
+# A plan that names its card keeps its tasks.
+package = "PLAN-TITLE-01"
+
+[added]
+kordlet-worker = 1

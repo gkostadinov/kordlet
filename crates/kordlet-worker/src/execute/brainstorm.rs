@@ -181,13 +181,17 @@ pub fn structured(out: &mut JobResult, data: &mut Map<String, Value>, stage: &st
     let summary = value.get("summary").and_then(Value::as_str);
     let only_known = value
         .as_object()
-        .is_some_and(|o| o.keys().all(|k| k == "summary" || k == "tasks"));
+        .is_some_and(|o| o.keys().all(|k| ["summary", "tasks", "title"].contains(&k.as_str())));
     match (tasks, summary) {
         (Some(tasks), Some(summary))
             if only_known && (1..=12).contains(&tasks.len()) && summary.chars().count() <= 2000 =>
         {
             data.insert("summary".into(), json!(summary));
             data.insert("tasks".into(), json!(tasks));
+            // The optional name the schema offers for a card without a title (`board::card::plan_title` reads it).
+            if let Some(title) = value.get("title").and_then(Value::as_str) {
+                data.insert("title".into(), json!(title));
+            }
             out.summary = if summary.is_empty() {
                 "Structured implementation plan".into()
             } else {
@@ -241,6 +245,28 @@ mod tests {
         );
         assert!(!out.summary.contains("secret-x"));
         assert!(data["tasks"][0].get("requirements").is_none(), "nulls are dropped");
+    }
+
+    // PLAN-TITLE-01: the schema offers a title, so a plan that gives one is kept whole; an unknown key is still refused.
+    #[test]
+    fn a_plan_with_a_title_keeps_its_tasks_and_its_title() {
+        let task = r#"{"id": "a", "title": "t", "prompt": "p", "harness": "codex", "depends_on": []}"#;
+        let plan = |extra: &str| {
+            let (mut out, mut data) = (result(), Map::new());
+            let text = format!(r#"{{"summary": "s", {extra} "tasks": [{task}]}}"#);
+            structured(&mut out, &mut data, "plan", &text, &[]);
+            (out.summary, data)
+        };
+        let (summary, data) = plan(r#""title": "Short name","#);
+        assert_eq!((summary.as_str(), &data["title"]), ("s", &json!("Short name")));
+        assert_eq!(data["tasks"][0]["id"], "a");
+        assert!(!plan(r#""title": null,"#).1.contains_key("title"), "a null is left out");
+        assert!(plan(r#""other": 1,"#).1.is_empty());
+        // Every key the schema allows is one this accepts.
+        let schema: Value = serde_json::from_str(kordlet_exec::claude::argv::PLAN_SCHEMA).unwrap();
+        for key in schema["properties"].as_object().unwrap().keys() {
+            assert!(["summary", "tasks", "title"].contains(&key.as_str()), "{key}");
+        }
     }
 
     // tests/test_brainstorm_worker.py: the brainstorm stage is read-only and its answer is structured.
