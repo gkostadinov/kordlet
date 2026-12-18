@@ -1000,15 +1000,30 @@ pub fn download_review_inputs(
             }
             let raw =
                 base64_decode(response.get("data").and_then(Value::as_str).unwrap_or_default()).ok_or_else(invalid)?;
-            let within_cap = if session {
-                session_total = session_total.saturating_add(raw.len());
-                raw.len() <= MAX_SESSION_IMAGE_BYTES && session_total <= MAX_SESSION_SCREENSHOT_BYTES
+            if raw.is_empty() || hex::encode(Sha256::digest(&raw)) != digest {
+                return Err(unverified("Review evidence checksum differs"));
+            }
+            // EVIDENCE-SIZE-01: a file past the review's byte limits is left out and named, never a failed review: an
+            // agent's twelve full-screen captures (53 MB) stopped a review three times, on every worker, and then
+            // the card.
+            let fits = if session {
+                raw.len() <= MAX_SESSION_IMAGE_BYTES
+                    && session_total.saturating_add(raw.len()) <= MAX_SESSION_SCREENSHOT_BYTES
             } else {
-                total = total.saturating_add(raw.len());
-                total <= MAX_BYTES
+                total.saturating_add(raw.len()) <= MAX_BYTES
             };
-            if raw.is_empty() || !within_cap || hex::encode(Sha256::digest(&raw)) != digest {
-                return Err(unverified("Review evidence checksum or byte limit differs"));
+            if !fits {
+                return Ok(
+                    json!({"name": r(&s(Some(response.get("name").unwrap_or(&json!(artifact)))), 160),
+                    "sha256": digest, "source_job_id": response.get("job_id"), "bytes": raw.len(),
+                    "omitted": format!("not included: past the review's limit of {} MB of evidence",
+                        if session { MAX_SESSION_SCREENSHOT_BYTES } else { MAX_BYTES } / (1024 * 1024))}),
+                );
+            }
+            if session {
+                session_total += raw.len();
+            } else {
+                total += raw.len();
             }
             if suffix == ".png" && !raw.starts_with(b"\x89PNG\r\n\x1a\n") {
                 return Err(unverified("Review image signature differs"));
@@ -1808,6 +1823,55 @@ mod tests {
         assert_eq!(err.reason, "transport_unavailable");
         let err = download_review_inputs(&job, "h1", &dir.path().join("o5"), &mut |_| {
             Err(FetchError::Status(404))
+        })
+        .unwrap_err();
+        assert_eq!(err.reason, "evidence_unverified");
+    }
+
+    // EVIDENCE-SIZE-01: evidence past the review's byte limit is left out and named in the manifest, in order; the
+    // files that fit are still read, and a changed checksum still fails the review.
+    #[test]
+    fn evidence_past_the_byte_limit_is_left_out_and_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = |fill: u8| {
+            let mut raw = png();
+            raw.resize(11 * 1024 * 1024, fill);
+            raw
+        };
+        let (first, second) = (big(1), big(2));
+        let (d1, d2) = (
+            hex::encode(Sha256::digest(&first)),
+            hex::encode(Sha256::digest(&second)),
+        );
+        let job = json!({"run_id": "run-1", "project": "demo", "context": [
+            {"status": "succeeded", "stage": "test", "git": {"head": "h1"}, "artifacts": [
+                {"id": "art-1", "name": "01-import", "suffix": ".png", "sha256": d1, "job_id": "job-t"},
+                {"id": "art-2", "name": "02-timeline", "suffix": ".png", "sha256": d2, "job_id": "job-t"}]}]});
+        let answer = |id: &str, name: &str, digest: &str, raw: &[u8]| {
+            json!({"id": id, "sha256": digest, "run_id": "run-1", "project": "demo", "job_id": "job-t",
+                   "suffix": ".png", "name": name, "data": base64_encode(raw)})
+        };
+        let (a1, a2) = (
+            answer("art-1", "01-import", &d1, &first),
+            answer("art-2", "02-timeline", &d2, &second),
+        );
+        let fetch =
+            |p: &str| -> Result<Value, FetchError> { Ok(if p.ends_with("art-1") { a1.clone() } else { a2.clone() }) };
+        let manifest = download_review_inputs(&job, "h1", &dir.path().join("out"), &mut |p| fetch(p)).unwrap();
+        assert_eq!(manifest.len(), 2, "{manifest:?}");
+        assert!(manifest[0]["path"].as_str().unwrap().ends_with("art-1.png"));
+        assert!(manifest[1].get("path").is_none(), "{manifest:?}");
+        assert_eq!(manifest[1]["name"], "02-timeline");
+        assert!(manifest[1]["omitted"].as_str().unwrap().contains("20 MB"));
+        assert!(!dir.path().join("out/art-2.png").exists());
+        let mut tampered = a2.clone();
+        tampered["data"] = json!(base64_encode(&first));
+        let err = download_review_inputs(&job, "h1", &dir.path().join("o2"), &mut |p| {
+            Ok(if p.ends_with("art-1") {
+                a1.clone()
+            } else {
+                tampered.clone()
+            })
         })
         .unwrap_err();
         assert_eq!(err.reason, "evidence_unverified");

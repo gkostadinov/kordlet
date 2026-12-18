@@ -245,6 +245,14 @@ running its trusted commands, exposes that directory as
 A missing or changed file fails the job with an evidence failure. The run history
 shows which files each step received.
 
+A review reads the evidence of the source head it reviews (the files an agent wrote
+to `KORDLET_EVIDENCE_DIR`, and a granted session's own screenshots) in name order,
+up to 20 MB of evidence files and 96 MB of session screenshots, 8 MB each. A file
+past those limits is left out and named in the review's file list as not included;
+it never fails the review. A file whose bytes no longer match their recorded
+checksum still does. An implementation that writes evidence is told the limit, and
+to capture the relevant window or region rather than the whole screen.
+
 ## Real branch metadata, local credentials
 
 The controller accepts trusted `github_repo = "owner/repo"` and optional

@@ -3637,11 +3637,14 @@ impl WorkerHost {
             if truthy(local.get("evidence_globs")) {
                 preamble.push_str(&format!(
                     "Write requested verification PNGs and concise JSON receipts to the private KORDLET_EVIDENCE_DIR \
-                     environment path, at most {max} files; the worker keeps only the first {max} by name. Label \
+                     environment path, at most {max} files; the worker keeps only the first {max} by name. The \
+                     reviewer reads at most {mb} MB of them in all, in name order, so keep each image small: capture \
+                     the relevant window or region rather than the whole screen. Label \
                      fixtures versus actual app renders accurately. Keep credentials, config and transcripts out of \
                      artifacts. The worker binds these files to this job's resulting source checkpoint; screenshots \
                      alone do not prove tests passed.\n",
-                    max = evidence::MAX_EVIDENCE_ARTIFACTS
+                    max = evidence::MAX_EVIDENCE_ARTIFACTS,
+                    mb = evidence::MAX_BYTES / (1024 * 1024)
                 ));
             }
         }
