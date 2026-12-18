@@ -188,6 +188,12 @@ pub fn set(ctx: &mut Ctx<'_>, node_id: &str, body: &Map<String, Value>, actor: &
         }
         return set_max_jobs(ctx, node_id, body.get("max_jobs").unwrap_or(&Value::Null));
     }
+    if let Some(agents) = body.get(DESKTOP_AGENTS_KEY) {
+        if body.len() != 1 {
+            return Err(invalid("Set desktop_agents in a request of its own"));
+        }
+        return set_desktop_agents(ctx, node_id, agents);
+    }
     let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
         return Err(invalid("enabled must be boolean"));
     };
@@ -585,6 +591,70 @@ pub fn list(view: &dyn View, config: &Config, now: TsUs, enrolled: &[Node]) -> R
     Ok(json!({"nodes": nodes}))
 }
 
+/// DESKTOP-AGENTS-01: the key of a node's agents with computer use on its desktop, as the owner names them.
+pub const DESKTOP_AGENTS_KEY: &str = "desktop_agents";
+
+/// DESKTOP-AGENTS-01: the agents that can see and drive `worker`'s desktop: those its own check reports at the desktop
+/// level now, and those the owner named for the machine ([`DESKTOP_AGENTS_KEY`]; an older worker reports none). Only
+/// agents the worker offers count.
+pub fn desktop_agents(view: &dyn View, worker: &Value, now: TsUs) -> Vec<String> {
+    let id = worker.get("id").and_then(Value::as_str).unwrap_or_default();
+    let named = view
+        .node(id)
+        .map(|n| strings(n.to_v1().get(DESKTOP_AGENTS_KEY).unwrap_or(&Value::Null)))
+        .unwrap_or_default();
+    let checked = crate::worker_reg::computer_use_view(worker, now.0.div_euclid(1_000_000));
+    strings(worker.get("harnesses").unwrap_or(&Value::Null))
+        .into_iter()
+        .filter(|h| named.contains(h) || checked.get(h).and_then(|e| e.get("level")) == Some(&json!("desktop")))
+        .collect()
+}
+
+/// DESKTOP-AGENTS-01: `POST /api/v1/nodes/<id>` with `{"desktop_agents": ["codex"] | null}`. It only steers which agent
+/// a task that needs the desktop goes to; it gives no agent a permission.
+fn set_desktop_agents(ctx: &mut Ctx<'_>, node_id: &str, value: &Value) -> Result<Decision, Rejection> {
+    let agents = match value {
+        Value::Null => Vec::new(),
+        Value::Array(items)
+            if items.len() <= 2 && items.iter().all(|a| matches!(a.as_str(), Some("codex" | "claude"))) =>
+        {
+            strings(value)
+        }
+        _ => return Err(invalid("desktop_agents must be a list of codex and claude, or null")),
+    };
+    let mut d = Draft::new(ctx, Init::File);
+    let stamp = v1_timestamp(ctx.now);
+    let Some(mut node) = node_or_token(
+        &d,
+        node_id,
+        json!({"id": node_id, "created_at": stamp, "revoked": false}),
+    ) else {
+        return Err(Rejection::NotFound);
+    };
+    if node.get("revoked").is_some_and(truthy) {
+        return Err(invalid("Revoked nodes require a fresh enrollment id"));
+    }
+    if agents.is_empty() {
+        node.remove(DESKTOP_AGENTS_KEY);
+    } else {
+        node.insert(DESKTOP_AGENTS_KEY.to_string(), json!(agents));
+    }
+    d.put_node(node);
+    Ok(done(d, json!({"ok": true, "desktop_agents": agents})))
+}
+
+/// DESKTOP-AGENTS-01: [`project_machines`] with each machine's agents that can drive its desktop now
+/// ([`desktop_agents`]), for the planner's brief and for giving a plan's tasks their agents.
+pub fn planning_machines(view: &dyn View, config: &Config, project: &str, now: TsUs) -> Vec<crate::plan::Machine> {
+    let mut machines = project_machines(view, config, project);
+    for machine in &mut machines {
+        if let Some(worker) = view.worker(&machine.worker_id) {
+            machine.desktop = desktop_agents(view, &worker.to_v1(), now);
+        }
+    }
+    machines
+}
+
 /// PLAN-MACHINES-01: the machines that can take `project`'s work, by machine name then worker id: every registered
 /// worker that lists the project and whose node is enabled, not revoked and enrolled for it
 /// (`sched::eligible::node_allows`), online or not (an offline machine takes the work once it is back). Its system is
@@ -612,6 +682,7 @@ pub fn project_machines(view: &dyn View, config: &Config, project: &str) -> Vec<
                 worker_id: id.to_string(),
                 os,
                 harnesses: strings(doc.get("harnesses").unwrap_or(&Value::Null)),
+                desktop: Vec::new(),
             })
         })
         .collect();
@@ -1064,6 +1135,34 @@ mod tests {
         report["bare"]["repo"] = Value::Null;
         let events = run(&report).expect("a null repository equals no repository");
         assert_eq!(events.len(), 1);
+    }
+
+    // DESKTOP-AGENTS-01
+    #[test]
+    fn the_owner_names_the_agents_with_computer_use_on_a_machine() {
+        let mut world = world();
+        let set = |world: &mut World, body: Value| {
+            world.run(Command::Node(Cmd::Set {
+                node_id: "static".into(),
+                body: obj(body),
+                actor: "operator".into(),
+            }))
+        };
+        let agents = |world: &World| {
+            planning_machines(&world.view, &world.config, "alpha", world.now)
+                .iter()
+                .flat_map(|m| m.desktop.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(agents(&world).is_empty());
+        set(&mut world, json!({"desktop_agents": ["codex", "claude"]})).expect("set");
+        assert_eq!(agents(&world), ["codex"], "only an agent the worker offers");
+        for wrong in [json!("codex"), json!(["paseo"]), json!([1])] {
+            assert!(set(&mut world, json!({"desktop_agents": wrong})).is_err());
+        }
+        assert!(set(&mut world, json!({"desktop_agents": ["codex"], "enabled": true})).is_err());
+        set(&mut world, json!({"desktop_agents": null})).expect("cleared");
+        assert!(agents(&world).is_empty());
     }
 
     #[test]

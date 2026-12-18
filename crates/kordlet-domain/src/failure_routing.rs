@@ -1234,14 +1234,26 @@ fn repair(
         .cloned()
         .or_else(lead)
         .unwrap_or_else(|| run.cur.get("brain_harness").cloned().unwrap_or(json!("codex")));
+    // DESKTOP-AGENTS-01: the repair stays where the implementation was pinned, with an agent that has computer use.
+    let meant = harness.as_str().unwrap_or_default().to_string();
+    let pin = on_top(ctx, out, |c| {
+        crate::sched::fallback::implementation_pin(c.view, run.id(), &meant)
+    });
     let opts = StepOptions {
         title: Some(format!("Repair {stage} findings")),
-        harness: harness.as_str().map(str::to_string),
+        harness: pin
+            .as_ref()
+            .and_then(|p| p.harness.clone())
+            .or_else(|| harness.as_str().map(str::to_string)),
+        requirements: pin.as_ref().map(|p| p.requirements.clone()).unwrap_or_default(),
         ..StepOptions::default()
     };
     let mut repair = on_top_mut(ctx, out, |ctx, out| {
         pipeline::job(ctx, out, run, "implement", &prompt, opts)
     })?;
+    if let Some(agents) = pin.and_then(|p| p.desktop) {
+        repair.set(crate::sched::fallback::STEP_DESKTOP_AGENTS, agents);
+    }
     let jobs: Vec<Step> = on_top(ctx, out, |ctx| ctx.view.steps_of_run(run.id()));
     let docs: Vec<serde_json::Map<String, Value>> =
         jobs.iter().filter_map(|s| s.to_v1().as_object().cloned()).collect();

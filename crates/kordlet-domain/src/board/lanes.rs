@@ -300,6 +300,8 @@ fn implement(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Do
             (task_id, new_id("job", work.ctx.now, &mut *work.ctx.entropy))
         })
         .collect();
+    let project_id = text(&run, "project").unwrap_or_default().to_string();
+    let machines = work.seam(|c| crate::nodes::planning_machines(c.view, c.config, &project_id, c.now));
     let mapped = |task_id: &str| ids.iter().find(|(id, _)| id == task_id).map(|(_, job)| job.clone());
     for (task, (_, job_id)) in tasks.iter().zip(&ids) {
         let harness = if truthy_at(card, "assignment_explicit") {
@@ -316,23 +318,32 @@ fn implement(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Do
             .map(|deps| deps.iter().filter_map(|d| d.as_str().and_then(mapped)).collect())
             .unwrap_or_default();
         let run = work.run(run_id).ok_or(Rejection::NotFound)?;
+        let mut requirements = crate::plan::without_computer_use(
+            task.get("requirements")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default(),
+        );
+        // DESKTOP-AGENTS-01: a task that drives a desktop app goes to an agent that can, on a machine that has one,
+        // unless the owner chose the card's agent.
+        let desktop = if truthy_at(card, "assignment_explicit") {
+            None
+        } else {
+            crate::plan::desktop_choice(task, &machines, &allowed)
+        };
+        let agents = desktop.as_ref().map(crate::plan::desktop_agents_of);
+        let mut harness = harness;
+        if let (Some(choice), Some(agents)) = (&desktop, &agents) {
+            requirements.insert("machines".to_string(), json!(choice.keys().collect::<Vec<_>>()));
+            if !harness.as_ref().is_some_and(|h| agents.contains(h)) {
+                harness = agents.first().cloned();
+            }
+        }
+        let choice = agents.as_ref().unwrap_or(&allowed);
         // `RoleRouting`: an Auto card's implementation takes the lead's route instead of the planner's pick.
-        let requirements = task
-            .get("requirements")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
         let task_id = text(task, "id");
         let routed = work.seam(|c| {
-            routing_policy::route_step(
-                c,
-                &run,
-                "implement",
-                harness.as_deref(),
-                &allowed,
-                &requirements,
-                task_id,
-            )
+            routing_policy::route_step(c, &run, "implement", harness.as_deref(), choice, &requirements, task_id)
         });
         let (harness, role_route) = match routed {
             Some(routed) => {
@@ -357,6 +368,9 @@ fn implement(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Do
                 ..StepOptions::default()
             },
         )?;
+        if let Some(agents) = desktop {
+            job.insert(crate::sched::fallback::STEP_DESKTOP_AGENTS.to_string(), json!(agents));
+        }
         assign(work, &mut job, card, false);
     }
     state(

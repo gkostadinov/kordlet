@@ -8,6 +8,8 @@
 //! unless the project wants parallel steps or the tasks need different machines. `resolve_machines` holds the
 //! machines a plan names to the machines that can take the project's work (PLAN-MACHINES-01).
 
+use std::collections::BTreeMap;
+
 use serde_json::{Map, Value};
 
 use crate::engine::Rejection;
@@ -257,6 +259,69 @@ pub struct Machine {
     pub os: Option<String>,
     /// The harnesses the worker offers.
     pub harnesses: Vec<String>,
+    /// DESKTOP-AGENTS-01: those of `harnesses` that can see and drive the machine's desktop
+    /// (`nodes::desktop_agents`); filled by `nodes::planning_machines` only.
+    pub desktop: Vec<String>,
+}
+
+/// DESKTOP-AGENTS-01: the capability a plan task requires (`requirements.capabilities`) when it must see and drive a
+/// desktop app. No worker registers it: the controller turns it into the agents that can ([`desktop_choice`]) and takes
+/// it off the step ([`without_computer_use`]).
+pub const COMPUTER_USE_CAPABILITY: &str = "computer_use";
+
+/// DESKTOP-AGENTS-01: `requirements` without [`COMPUTER_USE_CAPABILITY`], which no worker offers.
+pub fn without_computer_use(mut requirements: Map<String, Value>) -> Map<String, Value> {
+    if let Some(Value::Array(wanted)) = requirements.get_mut("capabilities") {
+        wanted.retain(|c| c.as_str() != Some(COMPUTER_USE_CAPABILITY));
+    }
+    requirements
+}
+
+/// DESKTOP-AGENTS-01: for a task that requires [`COMPUTER_USE_CAPABILITY`], the machines that can take it, each with its
+/// agents of `allowed` that can drive its desktop: those the task names (by machine or `worker_id`), else any of
+/// `machines`. `None` for any other task, and when no such machine has one: the task then goes where any task would.
+pub fn desktop_choice(
+    task: &Map<String, Value>,
+    machines: &[Machine],
+    allowed: &[String],
+) -> Option<BTreeMap<String, Vec<String>>> {
+    let required = task.get("requirements")?;
+    let listed = |key: &str| -> Vec<&str> {
+        required
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|m| m.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default()
+    };
+    if !listed("capabilities").contains(&COMPUTER_USE_CAPABILITY) {
+        return None;
+    }
+    let named = listed("machines");
+    let worker = required
+        .get("worker_id")
+        .and_then(Value::as_str)
+        .filter(|w| !w.is_empty());
+    let mut choice: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for m in machines {
+        if !(named.is_empty() || named.contains(&m.name.as_str())) || worker.is_some_and(|w| w != m.worker_id) {
+            continue;
+        }
+        for agent in m.desktop.iter().filter(|a| allowed.contains(a)) {
+            let agents = choice.entry(m.name.clone()).or_default();
+            if !agents.contains(agent) {
+                agents.push(agent.clone());
+            }
+        }
+    }
+    (!choice.is_empty()).then_some(choice)
+}
+
+/// Every agent of a [`desktop_choice`], once.
+pub fn desktop_agents_of(choice: &BTreeMap<String, Vec<String>>) -> Vec<String> {
+    let mut agents: Vec<String> = choice.values().flatten().cloned().collect();
+    agents.sort();
+    agents.dedup();
+    agents
 }
 
 /// PLAN-MACHINES-01: the system words a plan may use instead of machine names, and the system (a worker's
@@ -854,6 +919,59 @@ mod tests {
         assert_eq!(trailing_object("{\"other\": true}"), None);
     }
 
+    // DESKTOP-AGENTS-01
+    #[test]
+    fn a_task_that_needs_computer_use_goes_to_the_agents_that_have_it() {
+        let machine = |name: &str, desktop: &[&str]| Machine {
+            name: name.into(),
+            worker_id: format!("w-{name}"),
+            os: None,
+            harnesses: vec!["claude".into(), "codex".into()],
+            desktop: desktop.iter().map(|d| d.to_string()).collect(),
+        };
+        let machines = [
+            machine("mac", &["claude"]),
+            machine("win", &["codex"]),
+            machine("box", &[]),
+        ];
+        let task = |requirements: Value| obj(json!({"id": "a", "requirements": requirements}));
+        let allowed = ["claude".to_string(), "codex".to_string()];
+        let choice = |requirements: Value| json!(desktop_choice(&task(requirements), &machines, &allowed));
+        assert_eq!(
+            choice(json!({"machines": ["win"], "capabilities": ["computer_use"]})),
+            json!({"win": ["codex"]})
+        );
+        assert_eq!(
+            choice(json!({"capabilities": ["computer_use"]})),
+            json!({"mac": ["claude"], "win": ["codex"]})
+        );
+        assert_eq!(
+            choice(json!({"capabilities": ["computer_use"], "worker_id": "w-win"})),
+            json!({"win": ["codex"]})
+        );
+        assert_eq!(
+            choice(json!({"machines": ["box"], "capabilities": ["computer_use"]})),
+            Value::Null
+        );
+        assert_eq!(choice(json!({"machines": ["win"]})), Value::Null);
+        let only_codex = desktop_choice(
+            &task(json!({"capabilities": ["computer_use"]})),
+            &machines,
+            &allowed[1..],
+        );
+        assert_eq!(
+            json!(only_codex),
+            json!({"win": ["codex"]}),
+            "a machine without an allowed agent is left out"
+        );
+        assert_eq!(
+            without_computer_use(obj(
+                json!({"machines": ["win"], "capabilities": ["computer_use", "gpu"]})
+            )),
+            obj(json!({"machines": ["win"], "capabilities": ["gpu"]}))
+        );
+    }
+
     // PLAN-NULLS-01: a planner that fills every field writes `null` where a task requires nothing.
     #[test]
     fn a_null_requirement_counts_as_left_out() {
@@ -870,6 +988,7 @@ mod tests {
             worker_id: "w".into(),
             os: None,
             harnesses: vec![],
+            desktop: vec![],
         }];
         assert!(resolve_machines(&plan, &machines).is_ok());
         let wrong = obj(
@@ -1024,6 +1143,7 @@ mod tests {
             worker_id: worker.into(),
             os: os.map(str::to_string),
             harnesses: vec!["codex".into()],
+            desktop: vec![],
         }
     }
 

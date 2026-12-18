@@ -795,6 +795,10 @@ pub fn node_profiles(view: &dyn View, worker_id: &str) -> Result<Map<String, Val
             .cloned()
             .unwrap_or(Value::Null),
     );
+    // DESKTOP-AGENTS-01: named only when the owner set them.
+    if let Some(agents) = node.get(crate::nodes::DESKTOP_AGENTS_KEY) {
+        out.insert(crate::nodes::DESKTOP_AGENTS_KEY.to_string(), agents.clone());
+    }
     let capacity = view
         .worker(worker_id)
         .and_then(|w| crate::lease::dict(&w).get("capacity").cloned())

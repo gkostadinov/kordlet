@@ -958,25 +958,28 @@ fn recover(
                     // An implementation the plan pinned to machines (or to capabilities such as a desktop) is repaired
                     // there too: a repair elsewhere cannot do what the step needs (a Windows desktop validation on a
                     // Mac). A recovery target on another machine is dropped, keeping only its agent.
-                    let pinned = ctx
-                        .view
-                        .steps_of_run(&run_id)
-                        .iter()
-                        .map(|s| s.to_v1())
-                        .filter(|j| j.get("stage").and_then(Value::as_str) == Some("implement"))
-                        .filter_map(|j| j.get("requirements").and_then(Value::as_object).cloned())
-                        .rfind(|r| r.get("machines").is_some_and(|m| truthy(Some(m))));
-                    if let Some(original) = pinned {
+                    // DESKTOP-AGENTS-01: so does its need for an agent with computer use.
+                    let meant = new_job
+                        .get("harness")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    if let Some(pin) = crate::sched::fallback::implementation_pin(ctx.view, &run_id, &meant) {
+                        if let Some(agents) = pin.desktop {
+                            set(&mut new_job, crate::sched::fallback::STEP_DESKTOP_AGENTS, agents);
+                        }
+                        if let Some(agent) = pin.harness {
+                            set(&mut new_job, "harness", json!(agent));
+                            if let Some(map) = target.as_object_mut() {
+                                map.insert("harness".to_string(), json!(agent));
+                            }
+                        }
                         let mut requirements = new_job
                             .get("requirements")
                             .and_then(Value::as_object)
                             .cloned()
                             .unwrap_or_default();
-                        for key in ["machines", "capabilities"] {
-                            if let Some(value) = original.get(key).filter(|v| truthy(Some(v))) {
-                                requirements.insert(key.to_string(), value.clone());
-                            }
-                        }
+                        requirements.extend(pin.requirements);
                         let machines = requirements.get("machines").cloned().unwrap_or(Value::Null);
                         set(&mut new_job, "requirements", Value::Object(requirements));
                         let elsewhere = target
@@ -2334,6 +2337,22 @@ mod tests {
             repair["recovery_target"],
             json!({"harness": "codex", "stage": "implement"})
         );
+    }
+
+    // DESKTOP-AGENTS-01: the repair would go to Codex; only Claude can drive the desktop this work needs.
+    #[test]
+    fn a_repair_of_work_that_needs_computer_use_keeps_an_agent_that_has_it() {
+        let mut world = World::new();
+        let mut implement = world.step("job-impl");
+        implement["requirements"] = json!({"machines": ["win-box"]});
+        implement["desktop_agents"] = json!({"win-box": ["claude"]});
+        world.view.put(&Step::from_v1(&implement).unwrap());
+        world.recover("job-review", &FAKES).unwrap();
+        let new_id = world.run()["recovery"]["job_id"].as_str().unwrap().to_string();
+        let repair = world.step(&new_id);
+        assert_eq!(repair["harness"], json!("claude"));
+        assert_eq!(repair["desktop_agents"], json!({"win-box": ["claude"]}));
+        assert_eq!(repair["recovery_target"]["harness"], json!("claude"));
     }
 
     #[test]

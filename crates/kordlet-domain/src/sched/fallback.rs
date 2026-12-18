@@ -77,11 +77,107 @@ fn may_move_onto(job: &Value, harness: &str) -> bool {
     !(crate::exec_settings::UNPROFILED.contains(&harness) && crate::exec_settings::keeps_owner_limits(job))
 }
 
+/// DESKTOP-AGENTS-01: the key, on a step whose plan task needs computer use, of the machines that can take it, each
+/// with its agents that can drive its desktop: `{"<machine>": ["<harness>"]}` ([`crate::plan::desktop_choice`]).
+pub const STEP_DESKTOP_AGENTS: &str = "desktop_agents";
+
+/// DESKTOP-AGENTS-01: whether `harness` may run `job` on some machine: any agent, unless the job lists the ones that can
+/// ([`STEP_DESKTOP_AGENTS`]).
+pub fn drives_desktop(job: &Value, harness: &str) -> bool {
+    field(job, STEP_DESKTOP_AGENTS)
+        .as_object()
+        .is_none_or(|machines| machines.values().any(|agents| has(agents, harness)))
+}
+
+/// [`drives_desktop`] on the machine of `worker`.
+pub fn drives_desktop_on(job: &Value, harness: &str, worker: &Value) -> bool {
+    field(job, STEP_DESKTOP_AGENTS).as_object().is_none_or(|machines| {
+        machines
+            .get(field(worker, "machine").as_str().unwrap_or_default())
+            .is_some_and(|agents| has(agents, harness))
+    })
+}
+
+/// What a repair of a run's implementation takes over from it ([`implementation_pin`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pin {
+    /// The machines, and the capabilities if any, the implementation required.
+    pub requirements: Map<String, Value>,
+    /// Its [`STEP_DESKTOP_AGENTS`].
+    pub desktop: Option<Value>,
+    /// The agent the repair must move to, when the one meant for it has no computer use there.
+    pub harness: Option<String>,
+}
+
+/// REPAIR-PIN-01, DESKTOP-AGENTS-01: where the implementation of `run_id` was pinned: the last one that needed computer
+/// use, else the last one that named machines (superseded ones aside); `None` when none did. `harness` is the agent
+/// meant for the repair. An agent the owner chose for the card stays, and a machine chosen there that is none of the pinned ones replaces them.
+pub fn implementation_pin(view: &dyn View, run_id: &str, harness: &str) -> Option<Pin> {
+    let steps: Vec<Value> = view
+        .steps_of_run(run_id)
+        .iter()
+        .map(V1Entity::to_v1)
+        .filter(|j| {
+            field(j, "stage").as_str() == Some("implement") && field(j, "status").as_str() != Some("superseded")
+        })
+        .filter(|j| {
+            field(field(j, "requirements"), "machines")
+                .as_array()
+                .is_some_and(|m| !m.is_empty())
+        })
+        .collect();
+    let source = steps
+        .iter()
+        .rfind(|j| field(j, STEP_DESKTOP_AGENTS).is_object())
+        .or(steps.last())?;
+    let mut requirements = Map::new();
+    for key in ["machines", "capabilities"] {
+        let value = field(field(source, "requirements"), key);
+        if truthy(value) {
+            requirements.insert(key.to_string(), value.clone());
+        }
+    }
+    let card = view
+        .run(run_id)
+        .and_then(|r| view.card(field(&r.to_v1(), "card_id").as_str().unwrap_or_default()))
+        .map(|c| c.to_v1())
+        .unwrap_or(Value::Null);
+    let chosen = truthy(field(&card, "assignment_explicit"));
+    let assigned = field(field(&card, "assignee"), "worker_id")
+        .as_str()
+        .and_then(|w| view.worker(w))
+        .map(|w| field(&w.to_v1(), "machine").clone());
+    if let Some(machine) = assigned
+        && !field(field(source, "requirements"), "machines")
+            .as_array()
+            .is_some_and(|m| m.contains(&machine))
+    {
+        return None;
+    }
+    let desktop = Some(field(source, STEP_DESKTOP_AGENTS).clone()).filter(|d| d.is_object() && !chosen);
+    let switch = desktop
+        .as_ref()
+        .filter(|_| !drives_desktop(source, harness))
+        .and_then(|d| {
+            d.as_object()?
+                .values()
+                .find_map(|a| a.get(0)?.as_str().map(str::to_string))
+        });
+    Some(Pin {
+        requirements,
+        desktop,
+        harness: switch,
+    })
+}
+
 /// COMPUTER-USE-REQUEST-01: whether `job` may move onto `harness` and still run. A step that asks for computer use moves
 /// only onto an agent (never Paseo) that one of `workers` has checked at the requested level and settles the request
 /// for ([`computer_use_covers`]); a move onto any other would only leave it waiting at the claim. Any other step moves
 /// freely.
 pub fn computer_use_somewhere(view: &dyn View, job: &Value, harness: &str, workers: &[&Value], now: TsUs) -> bool {
+    if !drives_desktop(job, harness) {
+        return false;
+    }
     if kordlet_types::link::ComputerUseRequest::of_step(job).is_none() {
         return true;
     }
@@ -203,6 +299,8 @@ pub fn fallback_unavailable_harness(
         strs(field(worker, key)).into_iter().map(str::to_string).collect()
     };
     let offers = |worker: &Value, harness: &str| available(worker).iter().any(|h| h == harness);
+    // DESKTOP-AGENTS-01: a machine where the step's agent has no computer use does not serve a step that needs it.
+    let serves = |worker: &Value| offers(worker, requested) && drives_desktop_on(&job, requested, worker);
     let healthy = |worker: &Value, harness: &str| {
         crate::sched::route::caution(view, field(worker, "id").as_str().unwrap_or_default(), harness, now).is_none()
     };
@@ -211,12 +309,9 @@ pub fn fallback_unavailable_harness(
     // not. A step a recovery aimed at its target keeps it.
     let cautioned = field(&job, "attempt").as_i64().unwrap_or(0) == 0
         && !truthy(field(&job, "recovery_target"))
-        && matching.iter().any(|w| offers(w, requested))
-        && matching
-            .iter()
-            .filter(|w| offers(w, requested))
-            .all(|w| !healthy(w, requested));
-    if !cautioned && matching.iter().any(|w| offers(w, requested)) {
+        && matching.iter().any(serves)
+        && matching.iter().filter(|w| serves(w)).all(|w| !healthy(w, requested));
+    if !cautioned && matching.iter().any(serves) {
         return None;
     }
     // COMPUTER-USE-REQUEST-01: a step that asks for computer use keeps its request and moves only onto an agent whose
@@ -245,7 +340,7 @@ pub fn fallback_unavailable_harness(
     if cautioned {
         reason["reason"] = json!(CAUTIONED_REASON);
         // The owner's words, naming the first machine whose route was passed over.
-        let held = matching.iter().find(|w| offers(w, requested)).and_then(|w| {
+        let held = matching.iter().find(|w| serves(w)).and_then(|w| {
             let id = field(w, "id").as_str().unwrap_or_default();
             crate::sched::route::caution(view, id, requested, now)
                 .map(|held| crate::sched::route::caution_reason(view, id, requested, &held, now))
@@ -573,6 +668,14 @@ pub fn unserved_step(view: &dyn View, config: &Config, now: TsUs, run_id: &str) 
 pub fn computer_use_covers(view: &dyn View, job: &Value, worker: &Value, now: TsUs) -> Result<(), String> {
     use kordlet_types::link::{COMPUTER_USE_SETTLE_KEY, ComputerUseLevel, ComputerUseRequest};
     let _ = view;
+    if let Some(harness) = field(job, "harness").as_str().filter(|h| !h.is_empty())
+        && !drives_desktop_on(job, harness, worker)
+    {
+        return Err(format!(
+            "the step needs computer use, which {} does not have here",
+            agent_label(harness)
+        ));
+    }
     let Some(request) = ComputerUseRequest::of_step(job) else {
         return Ok(());
     };
@@ -1329,6 +1432,58 @@ mod tests {
 
     fn covers(job: &Value, worker: &Value) -> Result<(), String> {
         computer_use_covers(&MemView::new(), job, worker, fixture::now())
+    }
+
+    // DESKTOP-AGENTS-01
+    #[test]
+    fn a_step_that_needs_computer_use_moves_only_onto_an_agent_that_has_it() {
+        let view = MemView::new();
+        let worker = json!({"id": "w", "machine": "win", "harnesses": ["codex", "claude"]});
+        let step = |harness: &str| json!({"harness": harness, "desktop_agents": {"win": ["codex"], "mac": ["claude"]}});
+        assert!(covers(&step("codex"), &worker).is_ok());
+        assert!(
+            covers(&step("claude"), &worker).is_err(),
+            "Claude can on the other machine, not here"
+        );
+        assert!(covers(&json!({"harness": "claude"}), &worker).is_ok());
+        let alone = json!({"harness": "codex", "desktop_agents": {"win": ["codex"]}});
+        let somewhere = |harness: &str| computer_use_somewhere(&view, &alone, harness, &[&worker], fixture::now());
+        assert!(somewhere("codex") && !somewhere("claude"));
+    }
+
+    // DESKTOP-AGENTS-01: a repair stays where the work was pinned, unless the owner chose another machine or agent.
+    #[test]
+    fn a_repair_is_pinned_like_the_work_unless_the_owner_chose_otherwise() {
+        let mut view = MemView::new();
+        view.put(&Worker::from_v1(&json!({"id": "w-mac", "machine": "mac", "harnesses": ["claude"]})).unwrap());
+        view.put(&Worker::from_v1(&json!({"id": "w-win", "machine": "win", "harnesses": ["codex"]})).unwrap());
+        view.put(&Run::from_v1(&json!({"id": "run-1", "card_id": "card-1", "status": "running"})).unwrap());
+        let step = |id: &str, status: &str, machine: &str, agent: &str| {
+            let mut desktop = json!({});
+            desktop[machine] = json!([agent]);
+            Step::from_v1(
+                &json!({"id": id, "run_id": "run-1", "stage": "implement", "status": status, "harness": agent,
+                "requirements": {"machines": [machine]}, "desktop_agents": desktop}),
+            )
+            .unwrap()
+        };
+        view.put(&step("job-1", "succeeded", "win", "codex"));
+        view.put(&step("job-2", "superseded", "mac", "claude"));
+        let pin = implementation_pin(&view, "run-1", "claude").expect("pinned");
+        assert_eq!(pin.requirements["machines"], json!(["win"]));
+        assert_eq!(pin.harness.as_deref(), Some("codex"));
+        let mut chosen = |assignee: Value| {
+            view.put(
+                &crate::entities::card::Card::from_v1(
+                    &json!({"id": "card-1", "assignment_explicit": true, "assignee": assignee}),
+                )
+                .unwrap(),
+            );
+            implementation_pin(&view, "run-1", "claude")
+        };
+        let agent = chosen(json!({"harness": "claude"})).expect("still on the machine");
+        assert_eq!((agent.desktop, agent.harness), (None, None));
+        assert_eq!(chosen(json!({"harness": "claude", "worker_id": "w-mac"})), None);
     }
 
     // A step goes only to a machine whose checked level for the step's own agent covers the request, read now: a

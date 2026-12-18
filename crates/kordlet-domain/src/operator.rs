@@ -1094,14 +1094,22 @@ pub fn repair(ctx: &mut Ctx<'_>, run_id: &str, body: &Map<String, Value>) -> Res
     run.set("operator_repair_counts", Value::Object(counts));
     run.set("summary", json!(format!("Owner requested repair of {stage} findings")));
     run.set("updated_at", json!(v1_now(ctx.now)));
+    // DESKTOP-AGENTS-01: the repair stays where the implementation was pinned, with an agent that has computer use.
+    let pin = on_top(ctx, &out, |ctx| {
+        crate::sched::fallback::implementation_pin(ctx.view, run_id, &harness)
+    });
     let opts = pipeline::StepOptions {
         title: Some(format!("Repair {stage} findings")),
-        harness: Some(harness),
+        harness: Some(pin.as_ref().and_then(|p| p.harness.clone()).unwrap_or(harness)),
+        requirements: pin.as_ref().map(|p| p.requirements.clone()).unwrap_or_default(),
         ..pipeline::StepOptions::default()
     };
     let mut repair = on_top_mut(ctx, &mut out, |ctx, out| {
         pipeline::job(ctx, out, &mut run, "implement", &prompt, opts)
     })?;
+    if let Some(agents) = pin.and_then(|p| p.desktop) {
+        repair.set(crate::sched::fallback::STEP_DESKTOP_AGENTS, agents);
+    }
     repair.set("operator_repair", Value::Bool(true));
     repair.set("operator_repair_origin_job_id", origin.clone());
     repair.set("repair_from_job_id", json!(failed.id()));

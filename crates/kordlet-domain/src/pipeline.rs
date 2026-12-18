@@ -1049,15 +1049,26 @@ pub fn plan_machines_note(machines: &[plan::Machine]) -> String {
             if !m.harnesses.is_empty() {
                 facts.push(m.harnesses.join("/"));
             }
+            if !m.desktop.is_empty() {
+                facts.push(format!("computer use: {}", m.desktop.join("/")));
+            }
             format!("{} ({})", m.name, facts.join(", "))
         })
         .collect();
-    format!(
+    let mut note = format!(
         "Machines that can take this project's work: {}. A task that must run on a particular machine sets \
          requirements.machines to machine names from this list, exactly as written (never a system name such as \
          windows); leave requirements out otherwise. ",
         listed.join("; ")
-    )
+    );
+    // DESKTOP-AGENTS-01: only where a machine has such an agent, so any other brief stays as it was.
+    if machines.iter().any(|m| !m.desktop.is_empty()) {
+        note.push_str(
+            "A task that must see or drive a desktop app with computer use also lists computer_use in \
+             requirements.capabilities; it then runs on an agent that has computer use. ",
+        );
+    }
+    note
 }
 
 /// AUTO-TITLE-01: the planner brief's request for a name of the card's work, given when the card has no title of the
@@ -1290,8 +1301,8 @@ pub fn submit(
         ));
         // PLAN-MACHINES-01: the planner names machines only from those that can take the project's work.
         vars.task_shape
-            .push_str(&plan_machines_note(&crate::nodes::project_machines(
-                ctx.view, ctx.config, &project,
+            .push_str(&plan_machines_note(&crate::nodes::planning_machines(
+                ctx.view, ctx.config, &project, ctx.now,
             )));
         // AUTO-TITLE-01: a card without a title of the owner's is named by its plan.
         if named_by_plan {
@@ -1671,10 +1682,23 @@ pub fn try_advance(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<NewE
                     .unwrap_or_default()
             };
             for task in &tasks {
+                // DESKTOP-AGENTS-01: as `board::lanes::implement`.
+                let mut harness = text(g(task, "harness")).to_string();
+                let mut requirements =
+                    plan::without_computer_use(g(task, "requirements").as_object().cloned().unwrap_or_default());
+                let machines = crate::nodes::planning_machines(ctx.view, ctx.config, run_row.str("project"), ctx.now);
+                let desktop = plan::desktop_choice(task, &machines, &plan::allowed_harnesses(&p));
+                if let Some(choice) = &desktop {
+                    requirements.insert("machines".into(), json!(choice.keys().collect::<Vec<_>>()));
+                    let agents = plan::desktop_agents_of(choice);
+                    if !agents.contains(&harness) {
+                        harness = agents[0].clone();
+                    }
+                }
                 let (rendered, kit_executor) = crate::prompts::render_step_marked(
                     ctx,
                     &run_row.cur,
-                    text(g(task, "harness")),
+                    &harness,
                     &PromptVars::ImplementTask(ImplementTaskVars {
                         task: implement_task_in(ctx.view, text(g(task, "prompt")), &run_row.cur, &p),
                     }),
@@ -1683,15 +1707,19 @@ pub fn try_advance(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<NewE
                 let opts = StepOptions {
                     kit_executor,
                     title: Some(text(g(task, "title")).to_string()),
-                    harness: Some(text(g(task, "harness")).to_string()),
+                    harness: Some(harness),
                     job_id: Some(lookup(text(g(task, "id")))),
                     depends_on: plan::depends_on(task).iter().map(|d| lookup(d)).collect(),
-                    requirements: g(task, "requirements").as_object().cloned().unwrap_or_default(),
+                    requirements,
                     ..StepOptions::default()
                 };
-                on_top_mut(ctx, &mut out, |ctx, out| {
+                let mut queued = on_top_mut(ctx, &mut out, |ctx, out| {
                     job(ctx, out, &mut run_row, "implement", &prompt, opts)
                 })?;
+                if let Some(choice) = desktop {
+                    queued.set(crate::sched::fallback::STEP_DESKTOP_AGENTS, json!(choice));
+                    queued.put(&mut out);
+                }
             }
             event(
                 &mut out,

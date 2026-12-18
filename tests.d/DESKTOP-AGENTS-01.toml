@@ -1,0 +1,5 @@
+# Tasks that need computer use go to agents that have it.
+package = "DESKTOP-AGENTS-01"
+
+[added]
+kordlet-domain = 6

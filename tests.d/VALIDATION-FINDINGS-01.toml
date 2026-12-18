@@ -1,0 +1,5 @@
+# A validation that found defects leaves one unstarted card for them.
+package = "VALIDATION-FINDINGS-01"
+
+[added]
+kordlet-domain = 3

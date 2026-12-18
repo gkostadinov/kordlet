@@ -54,6 +54,20 @@ type. Supporting such a request requires a documented protocol registration; Kor
 invent a CLI flag. This handler does not make an agent with no documented preapproval setting eligible for listed
 apps or sites.
 
+A plan can say that a task needs computer use (DESKTOP-AGENTS-01): it lists `computer_use` in the task's
+`requirements.capabilities`, and the task then goes only to an agent that has computer use on the machine, also after a
+failover or a repair. An agent has it when its worker's check says so, or when you name it for a worker that reports no
+check, such as the Python worker: `POST /api/v1/nodes/<id>` with only `{"desktop_agents": ["codex"]}` (`null` clears
+it). This grants nothing; it only says which agent to pick. An agent you choose on the card itself is kept, and while no
+machine has such an agent the task goes where any task would.
+
+## What a validation finds
+
+A task that changed no source, such as a test round, and whose approved review lists defects labelled [P0] to [P2],
+leaves one new task in To do with those findings (VALIDATION-FINDINGS-01); its own summary says so. The new task has
+Auto off and does not start by itself: findings are an agent's words, so you decide. Tasks of an idea, repairs and tasks
+that came from findings create none.
+
 ## Drivers
 
 | Driver | Transport | Used for |

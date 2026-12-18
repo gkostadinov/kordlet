@@ -204,6 +204,13 @@ pub fn recovery_candidates(
             harnesses.iter().map(|h| h.as_str().map(str::to_string)).collect()
         };
         for harness in options {
+            // DESKTOP-AGENTS-01: a step that needs computer use is taken over only by an agent that has it there.
+            if let Some(name) = &harness
+                && stage == job_stage
+                && !crate::sched::fallback::drives_desktop_on(job, name, &worker)
+            {
+                continue;
+            }
             if let Some(card) = &card
                 && explicit
                 && !["review", "answer", "test"].contains(&stage)
@@ -347,6 +354,16 @@ mod tests {
         assert_eq!(all.len(), 3);
         assert!(all[0].busy && all[1].busy && !all[2].busy);
         assert_eq!(all[0].to_v1()["stages"], json!(["review"]));
+        // DESKTOP-AGENTS-01: only an agent with computer use on that machine takes the step over, else nobody does and
+        // the run waits or asks, instead of queueing a step no worker may claim.
+        let desktop = json!({"id": "job-1", "run_id": "run-1", "stage": "implement", "harness": "codex",
+            "desktop_agents": {"host-a": ["codex"]}});
+        let some = recovery_candidates(&run, &desktop, &infra, &jobs, None, &json!({}), &fleet).unwrap();
+        assert_eq!(some.len(), 1);
+        assert_eq!(
+            (some[0].worker_id.as_str(), some[0].harness.as_deref()),
+            ("worker-1", Some("codex"))
+        );
         let code = Classified {
             category: "code".into(),
             ..infra.clone()
