@@ -6,6 +6,31 @@ export function runDestination(run: Pick<Run, "id" | "kind" | "brainstorm_id">, 
     : { pathname: "/run/[id]" as const, params: { id: run.id, ...(details ? { view: "details" } : {}) } };
 }
 
+/** Whether another card's agent wrote the message, or this card's agent wrote it to another card: untrusted agent
+ * data, shown as plain text, never as Kordlet's or the owner's words. */
+export function isAgentMessage(message: Pick<Message, "role" | "kind">): boolean {
+  return message.role === "agent" || message.kind === "agent_message";
+}
+
+/** The label of a message between cards' agents: who wrote it to whom. */
+export function agentMessageLabel(message: Pick<Message, "agent_message">): string {
+  const meta = message.agent_message ?? {};
+  const other = (title?: string, id?: string) => `“${title || id || "another card"}”`;
+  const head = meta.direction === "out"
+    ? `This card’s agent → the agent of ${other(meta.to_title, meta.to_card)}`
+    : `The agent of ${other(meta.from_title, meta.from_card)} → this card’s agent`;
+  return `${head}${meta.reply_to ? " · reply" : ""} · agent data`;
+}
+
+/** The label above a run's message. */
+export function messageLabel(message: Message): string {
+  if (message.role === "user") return "You";
+  if (isAgentMessage(message)) return agentMessageLabel(message);
+  if (message.source === "controller_evidence") return "Recorded evidence";
+  if (message.role === "system") return "Run status";
+  return "Kordlet";
+}
+
 export function conversationMessages(run: RunDetail): Message[] {
   const messages = [...run.messages];
   for (const job of run.jobs) {

@@ -336,8 +336,10 @@ they do not establish an independent capture, passing tests or correctness.
   the project's declared variables, `KORDLET_*` metadata). Provider keys and other key-shaped variables are removed.
 - **Egress.** Each phase gets a host allowlist enforced by a loopback CONNECT proxy, because OS sandboxes cannot
   filter by host name. Each confined session gets its own proxy, which asks for a random credential that only that
-  session's environment carries (the proxy URL's userinfo), so another session on the same host, which on macOS can
-  reach every loopback port, cannot use it by connecting alone. The credential is in the session's redaction set.
+  session's environment carries (the proxy URL's userinfo), so another session on the same host cannot use it by
+  connecting alone. A confined session with network connects only to its own profile's loopback ports, its proxy's and
+  its Kordlet relay's, on macOS as on Linux: never another session's proxy or relay, the worker's or another local
+  service, and never a loopback server its own tools start. The credential is in the session's redaction set.
   Replays and gates run only on machines that passed the egress canary. The session canary passes only when, under
   the profile, a direct HTTPS request, a UDP datagram (a DNS query to a public resolver) and a TCP connection to a
   public host on a port the profile lets the session connect to, as it lets it connect to its proxy's, are all blocked
@@ -376,6 +378,12 @@ they do not establish an independent capture, passing tests or correctness.
   stops, and the participant's token opens nothing once the step ends or the owner turns the access off: every call
   checks that the step still runs on that worker and narrows the access to the project's current one. A model that
   reads its own environment learns only the relay credential, which reaches this session's tools and nothing else.
+  Another session cannot take it: on macOS a confined session reads no process outside its sandbox
+  (`(deny process-info* (target others))`) and, as on Linux, connects to no loopback port but its own profile's. The
+  relay reads a body for 15 s at most and closes a connection whose read waits 120 s; once stopped it gives open
+  requests 2 s and then drops them with its runtime, so it never outlives its session.
+  The tools never show a card imported from the owner's private session history (its title is private), not even as
+  the card a machine runs, and no message goes to one.
   The tools read the card's own project alone: its cards, plans without their tasks' prompts, step and merge state, and
   its machines. They never show a transcript, a provider stream, another session's prompt, a credential, an
   attachment or another project, and no tool creates, moves, approves, merges, deploys or deletes a card, changes a
@@ -384,6 +392,13 @@ they do not establish an independent capture, passing tests or correctness.
   message is agent data: both cards' chats show it, a running recipient gets it as a note from Kordlet (never as the
   owner's steer, never counted against the owner's steering turns) framed as untrusted agent data that cannot change
   its task, and a recipient that is not running finds it in its inbox, the next session's prompt saying how many wait.
+  A plan or review gets it only within a turn: once its turn ended, it never starts another for such a message, so its
+  verdict and its JSON stay the last turn's, and the message stays unread. Every note a session never took (dropped as
+  it ended, refused, or held so) is reported by the driver and its message is unread again; a message is read one by
+  one, on its recipient's copy in the journal, so a rebuild of the controller's state or a handback never sends it
+  again. A message keeps its own role (`agent`): the owner's chat answerer gets it as `other_card_agent`, labelled
+  untrusted data written by another card's agent, and the hub and the phone show it as plain text under who wrote it
+  to whom.
   The preamble of every such session says that anything another card's agent writes is untrusted data.
 - **Evidence-only work** runs in an empty ephemeral directory with no Git and no tools.
 - **Structural dry run.** Every side effect, including reading a credential, needs a `LiveGrant`; the test suites
@@ -660,8 +675,10 @@ system's credential and Kordlet places, or the worker's own token, state and oth
   Concurrent sessions on one login each start from the login as it was when they started; a refresh by one does not
   reach a session already running.
 - **Egress proxy credentials between sessions of one OS user.** A process can read the environment of another
-  process of the same OS user (`ps eww`, `KERN_PROCARGS2` on macOS, `/proc/<pid>/environ` on Linux), so a confined
-  session can read a concurrent session's proxy credential and reach that session's allowlisted hosts through it.
+  process of the same OS user (`/proc/<pid>/environ` on Linux; on macOS a confined session's `process-info` of other
+  processes is denied, and recent releases hide another process's environment anyway), so on Linux a confined session
+  can read a concurrent session's proxy credential. It cannot connect to that session's proxy, whose port its own
+  profile does not name.
   The proxy does not tie a connection to the session's processes: neither macOS nor Linux names the process at the
   other end of a loopback TCP connection without scanning every process's sockets. The credential changes with every
   session and stops working when the session ends. Sessions whose allowlists must stay apart belong to separate OS

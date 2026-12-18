@@ -81,6 +81,12 @@ pub enum Offer {
 /// and an owner's id never collides with a note's.
 pub const NOTE_ID_PREFIX: &str = "kordlet-";
 
+/// The prefix of the ids of the notes that carry another card's agent message (AGENT-KORDLET-01).
+pub const AGENT_NOTE_PREFIX: &str = "kordlet-agent-msg-";
+
+/// Why a plan or review takes no turn for another card's agent message once its turn ended.
+pub const HELD_NOTE_REASON: &str = "a plan or review starts no turn for another card's agent message";
+
 /// Whether `id` may name an owner steer: a valid id outside the prefix reserved for Kordlet's notes.
 fn owner_steer_id(id: &str) -> bool {
     valid_steer_id(id) && !id.starts_with(NOTE_ID_PREFIX)
@@ -220,6 +226,8 @@ pub struct Steering {
     notes: BTreeSet<String>,
     /// The turns that delivered at least one owner steer: the cap counts these alone.
     owner_turns: u32,
+    /// Kordlet's notes that were never delivered (dropped or rejected), until [`Steering::take_dropped`].
+    dropped: Vec<String>,
 }
 
 impl Steering {
@@ -234,6 +242,7 @@ impl Steering {
             turns: 0,
             notes: BTreeSet::new(),
             owner_turns: 0,
+            dropped: Vec::new(),
         }
     }
 
@@ -364,17 +373,61 @@ impl Steering {
     }
 
     /// Drops the Kordlet notes still queued (a session that will not run another turn for them): they are not the
-    /// owner's, so nothing is shown.
+    /// owner's, so nothing is shown; their ids wait in [`Steering::take_dropped`].
     pub fn drop_notes(&mut self) {
+        self.drop_queued(|_| true, "the session ended");
+    }
+
+    /// Whether a note waits for its own turn rather than starting one: another card's agent message to a plan or
+    /// review, whose final answer is its JSON verdict. Such a note reaches the session only within a turn.
+    fn held(&self, id: &str) -> bool {
+        matches!(self.stage.as_str(), "plan" | "review") && id.starts_with(AGENT_NOTE_PREFIX) && self.notes.contains(id)
+    }
+
+    /// A turn ended and another may start only for what is queued: a plan or review never starts one for another
+    /// card's agent message ([`HELD_NOTE_REASON`]), so its verdict stays the last turn's. Such notes are dropped, their
+    /// ids in [`Steering::take_dropped`], so the message stays unread for the inbox.
+    pub fn turn_ended(&mut self) {
+        let held: Vec<String> = self
+            .queue
+            .iter()
+            .filter(|s| self.held(&s.id))
+            .map(|s| s.id.clone())
+            .collect();
+        self.drop_queued(|id| held.iter().any(|h| h == id), HELD_NOTE_REASON);
+    }
+
+    /// [`Steering::turn_ended`] for a batch already taken: the held notes leave it, rejected, and the rest is
+    /// returned.
+    pub fn without_held(&mut self, batch: Vec<Steer>) -> Vec<Steer> {
+        let (held, rest): (Vec<Steer>, Vec<Steer>) = batch.into_iter().partition(|s| self.held(&s.id));
+        for steer in held {
+            self.in_flight.retain(|f| f.id != steer.id);
+            self.states
+                .insert(steer.id.clone(), SteerState::Rejected(HELD_NOTE_REASON.into()));
+            self.dropped.push(steer.id);
+        }
+        rest
+    }
+
+    fn drop_queued(&mut self, which: impl Fn(&str) -> bool, reason: &str) {
         let notes = &self.notes;
         let states = &mut self.states;
+        let dropped = &mut self.dropped;
         self.queue.retain(|s| {
-            let note = notes.contains(&s.id);
+            let note = notes.contains(&s.id) && which(&s.id);
             if note {
-                states.insert(s.id.clone(), SteerState::Rejected("the session ended".into()));
+                states.insert(s.id.clone(), SteerState::Rejected(reason.into()));
+                dropped.push(s.id.clone());
             }
             !note
         });
+    }
+
+    /// The ids of Kordlet's notes that were never delivered since the last call: dropped, rejected or closed. The
+    /// driver reports them ([`crate::events::ExecEvent::NotesDropped`]) so what they carried is not lost.
+    pub fn take_dropped(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.dropped)
     }
 
     /// Whether a queued steer asks to interrupt the current turn.
@@ -435,6 +488,8 @@ impl Steering {
                     .insert(steer.id.clone(), SteerState::Rejected(reason.to_string()));
                 if !self.notes.contains(&steer.id) {
                     entries.push(steer_entry(steer, self.turns, ts, secrets, Some(reason)));
+                } else {
+                    self.dropped.push(steer.id.clone());
                 }
             }
         }
@@ -450,6 +505,8 @@ impl Steering {
                 .insert(steer.id.clone(), SteerState::Rejected(reason.to_string()));
             if !self.notes.contains(&steer.id) {
                 entries.push(steer_entry(&steer, self.turns, ts, secrets, Some(reason)));
+            } else {
+                self.dropped.push(steer.id);
             }
         }
         entries
@@ -662,6 +719,49 @@ mod tests {
         assert!(st.reject(&batch, "no turn", 4.0, &[]).is_empty());
         let mut test = Steering::new("test", 10);
         assert!(matches!(test.offer_note(note("n1")), Offer::Rejected(_)));
+    }
+
+    // AGENT-KORDLET-01: a plan or review never starts a turn for another card's agent message once its turn ended,
+    // and every note that was never delivered is reported, so its message is not lost.
+    #[test]
+    fn a_plan_or_review_starts_no_turn_for_an_agent_message_and_undelivered_notes_are_reported() {
+        let agent = format!("{AGENT_NOTE_PREFIX}amsg-1");
+        for stage in ["plan", "review"] {
+            let mut st = Steering::new(stage, 10);
+            assert_eq!(st.offer_note(note(&agent)), Offer::Queued);
+            assert_eq!(st.offer_note(note("kordlet-stall-continue-1")), Offer::Queued);
+            assert_eq!(st.offer(&raw("o1", "queue")), Offer::Queued);
+            st.turn_ended();
+            let ids: Vec<&str> = st.queued().iter().map(|s| s.id.as_str()).collect();
+            assert_eq!(ids, ["kordlet-stall-continue-1", "o1"], "{stage}");
+            assert_eq!(st.take_dropped(), std::slice::from_ref(&agent));
+            assert!(matches!(st.state(&agent), Some(SteerState::Rejected(r)) if r == HELD_NOTE_REASON));
+            assert!(st.take_dropped().is_empty());
+            // Taken already (a turn that ended before it was sent): it leaves the batch.
+            assert_eq!(
+                st.offer_note(note(&format!("{AGENT_NOTE_PREFIX}amsg-2"))),
+                Offer::Queued
+            );
+            let _ = st.take();
+            let batch = vec![note(&format!("{AGENT_NOTE_PREFIX}amsg-2")), note("o2")];
+            assert_eq!(st.without_held(batch).len(), 1);
+            assert_eq!(st.take_dropped(), [format!("{AGENT_NOTE_PREFIX}amsg-2")]);
+        }
+        // Within a turn, and on an implementation, the note is delivered as any other.
+        let mut st = Steering::new("implement", 10);
+        assert_eq!(st.offer_note(note(&agent)), Offer::Queued);
+        st.turn_ended();
+        assert_eq!(st.queued().len(), 1);
+        assert!(st.take_dropped().is_empty());
+        // Dropped at the session's end, rejected, or closed: each is reported once.
+        st.drop_notes();
+        assert_eq!(st.take_dropped(), std::slice::from_ref(&agent));
+        st.offer_note(note("kordlet-agent-msg-r"));
+        let batch = st.take();
+        assert!(st.reject(&batch, "no turn", 1.0, &[]).is_empty());
+        st.offer_note(note("kordlet-agent-msg-c"));
+        assert!(st.close("ended", 2.0, &[]).is_empty());
+        assert_eq!(st.take_dropped(), ["kordlet-agent-msg-r", "kordlet-agent-msg-c"]);
     }
 
     #[derive(Debug, Clone)]

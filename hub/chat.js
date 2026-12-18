@@ -106,7 +106,7 @@ export function messageView(message, run, cleanups) {
   }
   // AGENT-KORDLET-01: a message between two cards' agents shows who wrote it to whom; its text is the agent's own,
   // untrusted, so it is shown as plain text.
-  if (message.kind === 'agent_message') {
+  if (message.kind === 'agent_message' || message.role === 'agent') {
     return h('div', { class: 'msg notice agent-message', data: { id: message.id } }, icon('spark'),
       h('div', { class: 'msg-notice-body' },
         h('div', { class: 'msg-meta' }, h('span', { class: 'msg-who', text: agentMessageLabel(message) }), h('span', { class: 'chip xs', text: 'Agent data' })),

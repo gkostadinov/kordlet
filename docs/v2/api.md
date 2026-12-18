@@ -352,19 +352,24 @@ is `Unknown tool`:
 |---|---|---|
 | `board_cards {lane?, limit?}` | `read` | The project's cards: id, title, lane, run status, a short summary, target branch, dependencies, whether a step runs, and `merge: {state, target_branch, tested_head}` (`none`, `queued`, `running`, `done` or `failed`). |
 | `board_card {card_id}` | `read` | One card of the project: the same, its description, its plan's tasks (titles and dependencies, never their prompts), its latest run's steps with their short summaries, and its merge and publication state. |
-| `board_machines {}` | `read` | The machines that serve the project: name, system, online, and which of its cards each runs now; work of other projects is only counted. |
+| `board_machines {}` | `read` | The machines that serve the project: name, system, online, and which of its cards each runs now; work of other projects and of the owner's imported session history is only counted. |
 | `message_send {card_id?, text, reply_to?}` | `read_message` | A message to the agent of another started card of the project, or an answer to one (`reply_to`; the recipient is the other card of that message). At most 2,000 characters, 30 per session and 40 per card an hour. |
-| `messages_inbox {limit?, include_sent?}` | `read_message` | The card's messages, newest first: those sent to it and the answers to those it sent, each with its id, sender card and title, `reply_to` and whether it was unread. Reading marks them read. |
+| `messages_inbox {limit?, include_sent?}` | `read_message` | The card's messages, newest first: those sent to it and the answers to those it sent, each with its id, sender card and title, `reply_to` and whether it was unread. Reading marks read exactly the unread messages it listed. |
 | `messages_wait {timeout_s?}` | `read_message` | Waits up to 60 s (30 by default) for a new message to the card and answers the unread ones. |
 
 No tool shows a transcript, a provider stream, another session's prompt, a credential, an attachment or another
-project, and none creates, moves, approves, merges, deploys or deletes a card, changes a machine or steers a card.
-A message is kept on both cards' runs as `role: system`, `kind: agent_message`, `source: agent` with
-`agent_message: {id, direction, from_card, from_title, to_card, to_title, reply_to, created_us}`, so both cards'
-chats show it. A card that never started has no run to hold a message, and is refused (`409`).
+project, or a card imported from the owner's private session history (`origin.source: session_history`, status
+`imported_history`), and none creates, moves, approves, merges, deploys or deletes a card, changes a machine or steers
+a card. A message is kept on both cards' runs as `role: agent`, `kind: agent_message`, `source: agent` with
+`agent_message: {id, direction, from_card, from_title, to_card, to_title, reply_to, created_us, read_us?}`, so both
+cards' chats show it; the recipient's copy carries `read_us` once its agents read it (journaled, one message at a
+time). A card that never started has no run to hold a message, and is refused (`409`), as is a card of the session
+history.
 
 `POST /api/v2/agent-messages/deliveries {job_id, wait_s?, undelivered?}` (the worker running the step) takes the
 messages to the step's card its agents have not read and that are at least 2 s old (a session waiting in
 `messages_wait` gets them first), each with the note its session gets (`framed`), and marks them read; it waits up to
-30 s for one. `undelivered` makes those unread again. The answer's `access` is `off` once the step may no longer take
-messages.
+30 s for one. `undelivered` makes exactly those unread again; the step's own worker may give back after the step ended
+(the notes its session never took come back as it ends), nothing else is taken then. The answer's `access` is `off`
+once the step may no longer take messages. A plan or review never starts a turn for a message after its turn ended:
+the driver reports such a note, as every note its session never took, and the worker gives it back.

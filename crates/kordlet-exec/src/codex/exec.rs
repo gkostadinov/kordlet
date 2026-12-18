@@ -192,7 +192,12 @@ impl CodexCore {
     }
 
     fn take_events(&mut self) -> Vec<ExecEvent> {
-        std::mem::take(&mut self.out)
+        let mut out = std::mem::take(&mut self.out);
+        let dropped = self.steering.take_dropped();
+        if !dropped.is_empty() {
+            out.push(ExecEvent::NotesDropped(dropped));
+        }
+        out
     }
 
     pub(crate) fn system_entry(&mut self, id: &str, status: EntryStatus, text: &str) {

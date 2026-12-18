@@ -10,7 +10,9 @@
 //!
 //! The relay serves `POST` and `DELETE` on `/mcp` alone (`GET`: 405, as the controller answers: there is no
 //! server-initiated stream), at most [`MAX_IN_FLIGHT`] requests at once, and stops when its [`RelayHandle`] is
-//! dropped, which the worker does when the session ends. The participant itself dies with the step: the controller
+//! dropped, which the worker does when the session ends: what it still serves gets [`SHUTDOWN_GRACE`], then its thread
+//! drops its runtime with every connection. A body must arrive within [`BODY_TIMEOUT`], and a connection whose read
+//! waits [`READ_IDLE`] without a byte (one that sends nothing, or stalls in its headers) is closed. The participant itself dies with the step: the controller
 //! accepts its token only while that step runs on that worker.
 
 use std::io;
@@ -40,6 +42,13 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 pub const MAX_IN_FLIGHT: usize = 8;
 /// The path the relay serves.
 pub const PATH: &str = "/mcp";
+/// How long a request's body may take to arrive.
+pub const BODY_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a connection's read may wait: past it the connection is closed (a client that connects and sends nothing,
+/// or stalls within its headers, or an idle kept-alive connection). Longer than any forwarded request.
+pub const READ_IDLE: Duration = Duration::from_secs(120);
+/// How long a stopped relay lets its open requests finish before it drops them with its runtime.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 /// What the relay forwards to: the controller's MCP endpoint, the client that reaches it and the participant's token.
 #[derive(Clone)]
@@ -84,8 +93,8 @@ impl RelayHandle {
         format!("http://{}{PATH}", self.addr)
     }
 
-    /// Stops the relay and waits for its thread: it takes no new connection, and a request it is still forwarding
-    /// ends within [`REQUEST_TIMEOUT`].
+    /// Stops the relay and waits for its thread: it takes no new connection, and what it still serves is dropped
+    /// with its runtime after [`SHUTDOWN_GRACE`].
     pub fn stop_now(&mut self) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -97,7 +106,8 @@ impl RelayHandle {
 }
 
 impl Drop for RelayHandle {
-    /// Stops the relay without waiting: a session that ends never waits for a request the relay still forwards.
+    /// Stops the relay without waiting: a session that ends never waits for a request the relay still forwards. The
+    /// relay's thread ends within [`SHUTDOWN_GRACE`] anyway, dropping its runtime and every connection.
     fn drop(&mut self) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -163,23 +173,119 @@ pub fn serve(listener: Listener, upstream: Upstream, credential: &str) -> io::Re
         .spawn(move || {
             let _log = tracing::dispatcher::set_default(&dispatch);
             runtime.block_on(async move {
-                let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) else {
-                    tracing::warn!(target: "kordlet::mcp_relay", "the relay could not start its listener");
-                    return;
+                let server = match axum_server::from_tcp(std_listener) {
+                    Ok(server) => server,
+                    Err(_) => {
+                        tracing::warn!(target: "kordlet::mcp_relay", "the relay could not start its listener");
+                        return;
+                    }
                 };
-                let shutdown = async move {
-                    let _ = stop_rx.await;
-                };
-                if let Err(e) = axum::serve(listener, app).with_graceful_shutdown(shutdown).await {
-                    tracing::warn!(target: "kordlet::mcp_relay", error = %e, "the relay stopped");
+                let handle = axum_server::Handle::new();
+                let serving = server
+                    .acceptor(IdleAcceptor)
+                    .handle(handle.clone())
+                    .serve(app.into_make_service());
+                tokio::pin!(serving);
+                tokio::select! {
+                    result = &mut serving => {
+                        if let Err(e) = result {
+                            tracing::warn!(target: "kordlet::mcp_relay", error = %e, "the relay stopped");
+                        }
+                        return;
+                    }
+                    _ = stop_rx => {}
                 }
+                // Stopped (or its handle dropped): open requests get a short grace, then the runtime drops them.
+                handle.graceful_shutdown(Some(SHUTDOWN_GRACE));
+                let _ = tokio::time::timeout(SHUTDOWN_GRACE + Duration::from_millis(500), serving).await;
             });
+            // The runtime goes with the thread, and every task and connection with it.
+            drop(runtime);
         })?;
     Ok(RelayHandle {
         addr,
         stop: Some(stop_tx),
         thread: Some(thread),
     })
+}
+
+/// Wraps each accepted connection in [`Idle`].
+#[derive(Clone, Copy)]
+struct IdleAcceptor;
+
+impl<S> axum_server::accept::Accept<tokio::net::TcpStream, S> for IdleAcceptor {
+    type Stream = Idle;
+    type Service = S;
+    type Future = std::future::Ready<io::Result<(Idle, S)>>;
+
+    fn accept(&self, stream: tokio::net::TcpStream, service: S) -> Self::Future {
+        std::future::ready(Ok((
+            Idle {
+                inner: stream,
+                waiting: None,
+            },
+            service,
+        )))
+    }
+}
+
+/// A connection whose read fails once it waited [`READ_IDLE`] without a byte.
+struct Idle {
+    inner: tokio::net::TcpStream,
+    waiting: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl tokio::io::AsyncRead for Idle {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        use std::task::Poll;
+        let this = &mut *self;
+        match std::pin::Pin::new(&mut this.inner).poll_read(cx, buf) {
+            Poll::Ready(result) => {
+                this.waiting = None;
+                Poll::Ready(result)
+            }
+            Poll::Pending => {
+                let waiting = this
+                    .waiting
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(READ_IDLE)));
+                match waiting.as_mut().poll(cx) {
+                    Poll::Ready(()) => Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "the connection sent nothing in time",
+                    ))),
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for Idle {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 async fn no_stream() -> Response {
@@ -209,13 +315,21 @@ fn authorized(headers: &HeaderMap, expected: &str) -> bool {
     diff == 0
 }
 
-async fn forward(State(shared): State<Arc<Shared>>, method: http::Method, headers: HeaderMap, body: Bytes) -> Response {
+async fn forward(
+    State(shared): State<Arc<Shared>>,
+    method: http::Method,
+    headers: HeaderMap,
+    body: axum::body::Body,
+) -> Response {
     if !authorized(&headers, &shared.expected) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if body.len() > MAX_REQUEST {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
-    }
+    // The body is read only for an authorized request, bounded in size and in time.
+    let body: Bytes = match tokio::time::timeout(BODY_TIMEOUT, axum::body::to_bytes(body, MAX_REQUEST)).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+    };
     let Ok(_slot) = shared.slots.try_acquire() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -388,6 +502,41 @@ mod tests {
         let mut handle = handle;
         handle.stop_now();
         assert!(std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_err());
+        let _ = stop.send(());
+        thread.join().unwrap();
+    }
+
+    // Review of AGENT-KORDLET-01: a connection that sends nothing, or stalls within its headers or its body, never
+    // keeps a stopped relay alive: it stops within its grace and its thread ends.
+    #[test]
+    fn a_stalled_connection_never_keeps_a_stopped_relay_alive() {
+        use std::io::Write as _;
+        let (controller, thread, stop) = controller();
+        let credential = "c3".repeat(24);
+        let mut handle = relay(controller, &credential);
+        let addr = handle.addr();
+        let silent = std::net::TcpStream::connect(addr).unwrap();
+        let mut partial = std::net::TcpStream::connect(addr).unwrap();
+        partial.write_all(b"POST /mcp HTTP/1.1\r\nHost: localhost\r\n").unwrap();
+        let mut body = std::net::TcpStream::connect(addr).unwrap();
+        body.write_all(
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {credential}\r\n\
+                 Content-Type: application/json\r\nContent-Length: 100\r\n\r\n{{\"jsonrpc\""
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let begun = std::time::Instant::now();
+        handle.stop_now();
+        assert!(
+            begun.elapsed() < SHUTDOWN_GRACE + Duration::from_secs(2),
+            "stopped in {:?}",
+            begun.elapsed()
+        );
+        assert!(std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_err());
+        drop((silent, partial, body));
         let _ = stop.send(());
         thread.join().unwrap();
     }

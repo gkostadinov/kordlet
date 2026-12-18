@@ -293,14 +293,18 @@ pub fn poll_once(link: &dyn AgentKordletLink, job_id: &str, notes: &AgentNotes, 
 /// Polls until the session stops or the step may no longer take messages, then makes what the session did not take
 /// unread again.
 fn poll(link: Arc<dyn AgentKordletLink>, job_id: String, notes: Arc<AgentNotes>) {
+    // Once the step may take no more messages, the session may still give back the notes it did not take (a driver
+    // reports them as its session ends), so the thread only gives back until the session stops.
+    let mut open = true;
     while !notes.stopped() {
-        if !notes.is_ready() {
+        if !open || !notes.is_ready() {
+            give_back(&*link, &job_id, &notes);
             std::thread::sleep(Duration::from_millis(250));
             continue;
         }
         match poll_once(&*link, &job_id, &notes, DELIVERY_WAIT_S) {
             Ok(true) => {}
-            Ok(false) => break,
+            Ok(false) => open = false,
             Err(why) => {
                 tracing::debug!(target: "kordlet::agent_kordlet", %why, "taking the card's messages failed; trying again");
                 let until = std::time::Instant::now() + RETRY;
@@ -316,6 +320,19 @@ fn poll(link: Arc<dyn AgentKordletLink>, job_id: String, notes: Arc<AgentNotes>)
         && let Err(why) = link.deliveries(&job_id, 0, &back)
     {
         tracing::warn!(target: "kordlet::agent_kordlet", %why, "the card's untaken messages stay marked read");
+    }
+}
+
+/// Gives back what the session did not take; kept for the next try when the controller cannot be reached.
+fn give_back(link: &dyn AgentKordletLink, job_id: &str, notes: &AgentNotes) {
+    let back = notes.take_back();
+    if !back.is_empty()
+        && let Err(why) = link.deliveries(job_id, 0, &back)
+    {
+        tracing::debug!(target: "kordlet::agent_kordlet", %why, "giving back the card's untaken messages failed; trying again");
+        for id in back {
+            notes.undelivered(&id);
+        }
     }
 }
 

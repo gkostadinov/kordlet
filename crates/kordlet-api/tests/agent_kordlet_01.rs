@@ -80,6 +80,47 @@ fn rig() -> Rig {
             );
         }
     }
+    // A card imported from the owner's private session history, with a running answer on alpha.
+    put(
+        &journal,
+        Card::from_v1(
+            &json!({"id": "card-h", "project": "demo", "title": "PRIVATE-HISTORY-TITLE", "lane": "done",
+            "status": "imported_history", "origin": {"source": "session_history"}, "run_id": "run-h",
+            "revision": 1, "run_history": [], "created_at": iso(0), "updated_at": iso(20)}),
+        )
+        .unwrap(),
+        "card-h",
+    );
+    put(
+        &journal,
+        Run::from_v1(
+            &json!({"id": "run-h", "project": "demo", "kind": "session_history", "history_only": true,
+            "idea": "PRIVATE-HISTORY-TITLE", "status": "done", "cycle": 0, "card_id": "card-h",
+            "created_at": iso(0), "updated_at": iso(20)}),
+        )
+        .unwrap(),
+        "run-h",
+    );
+    put(
+        &journal,
+        Step::from_v1(
+            &json!({"id": "job-h", "run_id": "run-h", "project": "demo", "stage": "answer",
+            "status": "running", "worker_id": "alpha", "attempt": 1, "cycle": 0, "created_at": iso(1)}),
+        )
+        .unwrap(),
+        "job-h",
+    );
+    // Card-b's earlier implementation on beta, which ended.
+    put(
+        &journal,
+        Step::from_v1(
+            &json!({"id": "job-done", "run_id": "run-b", "project": "demo", "stage": "implement",
+            "status": "succeeded", "worker_id": "beta", "attempt": 1, "cycle": 0, "kordlet_access": "read_message",
+            "created_at": iso(0)}),
+        )
+        .unwrap(),
+        "job-done",
+    );
     for (job, run, project, worker, access) in [
         ("job-a", "run-a", "demo", "alpha", Some("read_message")),
         ("job-b", "run-b", "demo", "beta", Some("read_message")),
@@ -360,6 +401,10 @@ async fn a_card_agent_reads_its_projects_board_and_nothing_else() {
         ids.contains(&"card-a") && ids.contains(&"card-b") && !ids.contains(&"card-x"),
         "{ids:?}"
     );
+    // Review of AGENT-KORDLET-01: a card imported from the private session history is never listed, read or named.
+    assert!(!ids.contains(&"card-h"), "{ids:?}");
+    assert!(!cards.to_string().contains("PRIVATE-HISTORY-TITLE"));
+    assert!(mcp.tool("board_card", json!({"card_id": "card-h"})).await.is_err());
     let b = cards["items"]
         .as_array()
         .unwrap()
@@ -395,7 +440,9 @@ async fn a_card_agent_reads_its_projects_board_and_nothing_else() {
             .any(|w| w["card_id"] == "card-a")
     );
     assert!(!alpha.to_string().contains("card-x"));
-    assert_eq!(alpha["other_projects_running"], 1);
+    // The other project's step and the private history's answer are only counted.
+    assert!(!machines.to_string().contains("card-h") && !machines.to_string().contains("PRIVATE-HISTORY-TITLE"));
+    assert_eq!(alpha["other_projects_running"], 2);
     for name in [
         "cards_list",
         "card_create",
@@ -478,7 +525,7 @@ async fn two_card_agents_message_each_other_within_their_project() {
         assert_eq!(kept.len(), 2, "{run}");
         assert!(
             kept.iter()
-                .all(|m| m["role"] == "system" && m["kind"] == "agent_message"),
+                .all(|m| m["role"] == "agent" && m["kind"] == "agent_message"),
             "{run}"
         );
     }
@@ -486,6 +533,7 @@ async fn two_card_agents_message_each_other_within_their_project() {
     for (to, why) in [
         ("card-x", "another project"),
         ("card-new", "not started"),
+        ("card-h", "the private session history"),
         ("card-a", "its own card"),
     ] {
         let refused = a.tool("message_send", json!({"card_id": to, "text": "hello"})).await;
@@ -538,4 +586,58 @@ async fn the_recipients_worker_takes_a_new_message_for_its_session_once() {
     assert_eq!(status, StatusCode::FORBIDDEN, "only the worker running the step");
     let (status, _, _) = deliveries(ADMIN, json!({"job_id": "job-b"})).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+// Review of AGENT-KORDLET-01: the inbox marks read only the messages it showed; giving back makes only the listed ones
+// unread again; the step's own worker gives back after the step ended (its session's last notes), another cannot; and
+// the read state is kept on the messages themselves, not in volatile state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn messages_are_read_one_by_one_and_given_back_after_the_step() {
+    let r = rig();
+    let a_token = token(&r.router, ALPHA, "job-a").await;
+    let b_token = token(&r.router, BETA, "job-b").await;
+    let mut a = Mcp::open(&r.router, &a_token).await;
+    let mut b = Mcp::open(&r.router, &b_token).await;
+    let mut ids = Vec::new();
+    for text in ["first", "second", "third"] {
+        let sent = a
+            .tool("message_send", json!({"card_id": "card-b", "text": text}))
+            .await
+            .unwrap();
+        ids.push(sent["message"]["id"].as_str().unwrap().to_string());
+        r.clock.advance_secs(1);
+    }
+    // A limit of one shows the newest, and reads only it.
+    let shown = b.tool("messages_inbox", json!({"limit": 1})).await.unwrap();
+    assert_eq!(shown["messages"][0]["id"], ids[2].as_str());
+    let (_, again) = agent(&r.router, BETA, "job-b").await;
+    assert_eq!(again["unread"], 2, "the two it did not show stay unread");
+    let deliveries = |token: &'static str, body: Value| {
+        let router = r.router.clone();
+        async move { send(&router, "/api/v2/agent-messages/deliveries", token, None, body).await }
+    };
+    r.clock.advance_secs(3);
+    let (_, taken, _) = deliveries(BETA, json!({"job_id": "job-b"})).await;
+    assert_eq!(taken["messages"].as_array().unwrap().len(), 2, "{taken}");
+    // Giving back the first after the step ended (job-done is card-b's ended step on beta) leaves the second read.
+    let (status, _, _) = deliveries(ALPHA, json!({"job_id": "job-done", "undelivered": [ids[0]]})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "only the step's own worker gives back");
+    let (status, body, _) = deliveries(BETA, json!({"job_id": "job-done", "undelivered": [ids[0]]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, again) = agent(&r.router, BETA, "job-b").await;
+    assert_eq!(again["unread"], 1);
+    let (_, taken, _) = deliveries(BETA, json!({"job_id": "job-b"})).await;
+    assert_eq!(taken["messages"][0]["id"], ids[0].as_str());
+    // An ended step takes nothing new.
+    let (status, _, _) = deliveries(BETA, json!({"job_id": "job-done"})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // The read state is on the recipient's copies.
+    let live = r.state.controller.live();
+    let read = live
+        .messages_of_run("run-b")
+        .iter()
+        .map(|m| m.to_v1())
+        .filter(|m| m.pointer("/agent_message/read_us").is_some_and(|v| !v.is_null()))
+        .count();
+    assert_eq!(read, 3);
 }

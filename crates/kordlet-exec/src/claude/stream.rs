@@ -530,7 +530,12 @@ impl Core {
     }
 
     fn take_events(&mut self) -> Vec<ExecEvent> {
-        std::mem::take(&mut self.out)
+        let mut out = std::mem::take(&mut self.out);
+        let dropped = self.steering.take_dropped();
+        if !dropped.is_empty() {
+            out.push(ExecEvent::NotesDropped(dropped));
+        }
+        out
     }
 
     fn push_entry(&mut self, entry: crate::events::TranscriptEntry) {
@@ -762,6 +767,10 @@ impl Core {
             self.close_feed();
             return;
         }
+        if !self.in_turn {
+            // Between turns: a plan or review starts none for another card's agent message (AGENT-KORDLET-01).
+            self.steering.turn_ended();
+        }
         if self.steering.queued().is_empty() || !self.initialized {
             return;
         }
@@ -799,6 +808,8 @@ impl Core {
             };
             self.system_entry(&id, EntryStatus::Ok, text);
         }
+        // AGENT-KORDLET-01: a plan or review starts no turn for another card's agent message.
+        self.steering.turn_ended();
         if !self.steering.queued().is_empty() {
             if error && !interrupted {
                 let batch = self.steering.take();

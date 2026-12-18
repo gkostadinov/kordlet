@@ -254,7 +254,12 @@ impl Core {
     }
 
     fn take_events(&mut self) -> Vec<ExecEvent> {
-        std::mem::take(&mut self.out)
+        let mut out = std::mem::take(&mut self.out);
+        let dropped = self.steering.take_dropped();
+        if !dropped.is_empty() {
+            out.push(ExecEvent::NotesDropped(dropped));
+        }
+        out
     }
 
     fn id(&mut self, prefix: &str) -> String {

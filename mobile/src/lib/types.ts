@@ -206,6 +206,18 @@ export interface Message {
   status?: "answered" | "failed" | "blocked";
   source?: "agent" | "agent_evidence" | "controller_evidence" | "controller";
   harness?: Harness;
+  kind?: string;
+  agent_message?: AgentMessageMeta;
+}
+/** Who wrote a message between two cards' agents, to whom (AGENT-KORDLET-01). */
+export interface AgentMessageMeta {
+  id?: string;
+  direction?: "in" | "out";
+  from_card?: string;
+  from_title?: string;
+  to_card?: string;
+  to_title?: string;
+  reply_to?: string | null;
 }
 export interface RunEvent {
   id: number;

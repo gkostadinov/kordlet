@@ -41,7 +41,7 @@ import { errorMessage } from "../../lib/security";
 import { relativeTime } from "../../lib/format";
 import type { FollowupKind, Job } from "../../lib/types";
 import { StepAttachments } from "../../components/Attachments";
-import { conversationMessages, followupState } from "../../lib/conversation";
+import { conversationMessages, followupState, isAgentMessage, messageLabel } from "../../lib/conversation";
 import { acceptFollowup, actionAvailable, beginFollowup, completionText, editFollowup, failFollowup, followupDraft, subscribeFollowup, hasPublishedTarget, observeRun } from "../../lib/followups";
 
 const stages = [
@@ -223,9 +223,9 @@ export default function RunScreen() {
         </View>
         {!messages.length && data.summary && !history && <View style={{ gap: 8 }}><Text style={s.label}>KORDLET</Text><Markdown text={data.summary} /></View>}
         {messages.slice(-50).map((message, index) => <View key={message.id ?? index} style={{ gap: 8 }}>
-          <View style={s.spread}><Text style={[s.label, { color: message.role === "user" ? colors.accent : colors.green }]}>{message.role === "user" ? "You" : message.source === "controller_evidence" ? "Recorded evidence" : message.role === "system" ? "Run status" : "Kordlet"}</Text><Text style={s.tiny}>{relativeTime(message.created_at)}</Text></View>
+          <View style={s.spread}><Text style={[s.label, { color: message.role === "user" ? colors.accent : isAgentMessage(message) ? colors.ink : colors.green }]}>{messageLabel(message)}</Text><Text style={s.tiny}>{relativeTime(message.created_at)}</Text></View>
           <View style={message.role === "user" ? { backgroundColor: colors.soft, padding: 14, borderRadius: 10 } : undefined}>
-            {message.role === "user" ? <Text selectable style={s.body}>{message.text}</Text> : <Markdown text={message.text} />}
+            {message.role === "user" || isAgentMessage(message) ? <Text selectable style={s.body}>{message.text}</Text> : <Markdown text={message.text} />}
             {message.action && <FollowupReceipt action={message.action} />}
             {message.role !== "user" && message.job_id && <RetryAction recovery={data.recovery} runId={data.id} retry={answers.find(job => job.id === message.job_id)?.retry ?? (data.retry?.job_id === message.job_id ? data.retry : undefined)} refresh={refresh} />}
           </View>

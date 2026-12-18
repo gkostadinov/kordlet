@@ -151,13 +151,19 @@ pub fn policy(profile: &SandboxProfile) -> String {
         // No signal to a process outside the sandbox (the worker, another session, the owner's programs); the
         // session's own processes still signal each other.
         p.push_str("(deny signal)\n(allow signal (target same-sandbox))\n");
+        // No look at a process outside the sandbox either (its environment, open files, task port): another session's
+        // environment carries its own relay credential. The session's own processes still see each other.
+        p.push_str("(deny process-info* (target others))\n(allow process-info* (target same-sandbox))\n");
     }
     match profile.net {
         NetPolicy::LoopbackOnly => {
             p.push_str("(deny network*)\n");
             // Not `network* (local ip ...)`: an outbound socket's unbound local end matches it and lets every
-            // connection through.
-            p.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
+            // connection through. Only the profile's own loopback ports (its egress proxy, its Kordlet relay), as on
+            // Linux: never another session's proxy or relay, the worker's or another local service.
+            for port in loopback_ports(profile) {
+                p.push_str(&format!("(allow network-outbound (remote ip \"localhost:{port}\"))\n"));
+            }
             p.push_str("(allow network-bind network-inbound (local ip \"localhost:*\"))\n");
             p.push_str(&unix_socket_rule(profile));
         }
@@ -168,6 +174,14 @@ pub fn policy(profile: &SandboxProfile) -> String {
         _ => {}
     }
     p
+}
+
+/// The loopback ports a loopback-only session may connect to: the profile's, without zero and repeats, sorted.
+fn loopback_ports(profile: &SandboxProfile) -> Vec<u16> {
+    let mut ports: Vec<u16> = profile.loopback_ports.iter().copied().filter(|p| *p != 0).collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
 }
 
 /// The Unix sockets a session with network binds and reaches: only those in its own places and its workspace
@@ -377,6 +391,34 @@ mod tests {
         assert!(!none.contains("kern.proc"));
         // The controlling terminal only, no other terminal device.
         assert!(!none.contains("ttys") && none.contains("(allow file-ioctl (literal \"/dev/tty\"))"));
+    }
+
+    // AGENT-KORDLET-01: a loopback-only session connects only to its own loopback ports and looks at no process
+    // outside its sandbox.
+    #[test]
+    fn a_loopback_only_session_reaches_only_its_own_ports_and_sees_no_other_process() {
+        let bare = policy(&SandboxProfile::workspace_write("/no/such/ws", vec![]));
+        assert!(!bare.contains("network-outbound"), "{bare}");
+        assert!(bare.contains("(deny process-info* (target others))\n(allow process-info* (target same-sandbox))\n"));
+        let ports = policy(
+            &SandboxProfile::workspace_write("/no/such/ws", vec![])
+                .with_loopback_port(4321)
+                .with_loopback_port(0)
+                .with_loopback_port(1234)
+                .with_loopback_port(4321),
+        );
+        let outbound: Vec<&str> = ports.lines().filter(|l| l.contains("network-outbound")).collect();
+        assert_eq!(
+            outbound,
+            [
+                "(allow network-outbound (remote ip \"localhost:1234\"))",
+                "(allow network-outbound (remote ip \"localhost:4321\"))"
+            ]
+        );
+        assert!(!ports.contains("(remote ip \"localhost:*\")"), "{ports}");
+        let deny = ports.find("(deny network*)").unwrap();
+        assert!(ports.find(outbound[0]).unwrap() > deny);
+        assert_eq!(policy(&SandboxProfile::bypass()), "(version 1)\n(allow default)\n");
     }
 
     // SANDBOX-CLI-HOME-01: a session's temporary directory and private CLI home are read and written under either file
@@ -674,8 +716,8 @@ mod tests {
         fn no_network_refuses_every_system_service() {
             let dir = tempfile::tempdir().unwrap();
             let (replay, ws, _) = replay(dir.path());
-            let normal = SandboxProfile::workspace_write(&ws, vec![]);
             let (mut server, port) = http_server(&ws);
+            let normal = SandboxProfile::workspace_write(&ws, vec![]).with_loopback_port(port);
             fs::write(ws.join("page"), "served-page").unwrap();
             let url = format!("http://127.0.0.1:{port}/page");
 
@@ -1281,6 +1323,30 @@ mod tests {
             assert!(sh(&profile, "/usr/bin/true").status.success());
         }
 
+        // AGENT-KORDLET-01: a loopback port the profile names is reached, any other loopback port is not.
+        #[test]
+        fn loopback_only_reaches_only_the_profiles_own_ports() {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut own, own_port) = http_server(dir.path());
+            let (mut other, other_port) = http_server(dir.path());
+            let profile = SandboxProfile::workspace_write(dir.path(), vec![]).with_loopback_port(own_port);
+            let reach = |port: u16| {
+                let script = format!("exec 3<>/dev/tcp/127.0.0.1/{port}");
+                command(&profile, &["/bin/bash".into(), "-c".into(), script.into()])
+                    .current_dir("/")
+                    .output()
+                    .unwrap()
+            };
+            let reached = reach(own_port);
+            let refused = reach(other_port);
+            let _ = own.kill();
+            let _ = other.kill();
+            let _ = own.wait();
+            let _ = other.wait();
+            assert!(reached.status.success(), "{reached:?}");
+            assert!(!refused.status.success(), "{refused:?}");
+        }
+
         #[test]
         fn loopback_only_refuses_a_non_loopback_connection() {
             let dir = tempfile::tempdir().unwrap();
@@ -1316,7 +1382,7 @@ mod tests {
                 .map(|d| std::path::Path::new(d).join("python3"))
                 .find(|p| p.is_file())
                 .unwrap();
-            let loopback = SandboxProfile::workspace_write(&ws, vec![]);
+            let loopback = SandboxProfile::workspace_write(&ws, vec![]).with_loopback_port(port);
             let tcp_try = format!("exec 3<>/dev/tcp/127.0.0.1/{port}");
             assert!(
                 sh(&loopback, &tcp_try).status.success(),
@@ -1416,13 +1482,17 @@ mod tests {
             let mut other = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
             for (profile, places) in [
                 (
-                    SandboxProfile::read_only(&ws).with_temp(&tmp).with_cli_home(&home),
+                    SandboxProfile::read_only(&ws)
+                        .with_temp(&tmp)
+                        .with_cli_home(&home)
+                        .with_loopback_port(port),
                     vec![tmp.clone(), home.clone()],
                 ),
                 (
                     SandboxProfile::workspace_write(&ws, vec![])
                         .with_temp(&tmp)
-                        .with_cli_home(&home),
+                        .with_cli_home(&home)
+                        .with_loopback_port(port),
                     vec![ws.clone(), tmp.clone()],
                 ),
             ] {

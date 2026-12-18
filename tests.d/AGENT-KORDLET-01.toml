@@ -2,10 +2,10 @@
 package = "AGENT-KORDLET-01"
 
 [added]
-kordlet-api = 5
+kordlet-api = 6
 kordlet-compat-v1 = 1
-kordlet-domain = 6
-kordlet-exec = 2
-kordlet-net = 2
-kordlet-proc = 1
-kordlet-worker = 6
+kordlet-domain = 8
+kordlet-exec = 3
+kordlet-net = 3
+kordlet-proc = 2
+kordlet-worker = 7

@@ -1029,7 +1029,10 @@ impl AppServer {
             return;
         };
         self.interrupting = false;
-        let mut batch = std::mem::take(&mut self.deferred);
+        // AGENT-KORDLET-01: a plan or review starts no turn for another card's agent message.
+        core.steering.turn_ended();
+        let deferred = std::mem::take(&mut self.deferred);
+        let mut batch = core.steering.without_held(deferred);
         batch.extend(core.steering.take());
         if !batch.is_empty() {
             if status == "failed" {

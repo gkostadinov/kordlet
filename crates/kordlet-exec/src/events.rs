@@ -309,6 +309,9 @@ pub enum ExecEvent {
     SessionStarted(SessionStart),
     Result(TurnResult),
     Failure(FailureCode),
+    /// AGENT-KORDLET-01: the ids of Kordlet's notes the session never took (dropped at its end, refused, or held by a
+    /// plan or review), so the worker gives back what they carried. Never shown.
+    NotesDropped(Vec<String>),
     /// COMPUTER-USE-EVIDENCE-01: private tool image, consumed by the worker's existing evidence path only.
     /// Never serialize image bytes into the transcript, live feed or diagnostic output.
     #[serde(skip)]

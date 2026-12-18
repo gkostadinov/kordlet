@@ -6047,7 +6047,7 @@ pub(crate) fn drive(
                 let mut refused = false;
                 for message in notes.take() {
                     let note = TurnInput {
-                        id: format!("{}agent-msg-{}", kordlet_exec::steer::NOTE_ID_PREFIX, message.id),
+                        id: format!("{}{}", kordlet_exec::steer::AGENT_NOTE_PREFIX, message.id),
                         text: message.framed,
                         mode: SteerMode::Queue,
                     };
@@ -6141,6 +6141,15 @@ pub(crate) fn drive(
                 && !matches!(entry.id.as_str(), "transport-fallback" | "remote-control")
             {
                 run.entries += 1;
+            }
+            // AGENT-KORDLET-01: a message whose note the session never took (dropped as it ended, refused, or held by
+            // a plan or review) is unread again, for the inbox.
+            if let (ExecEvent::NotesDropped(ids), Some(notes)) = (&event, kordlet) {
+                for id in ids {
+                    if let Some(message) = id.strip_prefix(kordlet_exec::steer::AGENT_NOTE_PREFIX) {
+                        notes.undelivered(message);
+                    }
+                }
             }
             match event {
                 ExecEvent::SessionScreenshot(shot) if computer_use && !private => {
@@ -7979,6 +7988,7 @@ pub(crate) mod tests {
     fn drive_agent_message(
         steerable: bool,
         note_ok: bool,
+        dropped: bool,
     ) -> (Vec<String>, Arc<super::super::agent_kordlet::AgentNotes>) {
         let rt = Box::leak(Box::new(runtime()));
         let ctx = crate::run_loop::JobCtx::detached(rt.handle().clone());
@@ -8012,6 +8022,12 @@ pub(crate) mod tests {
                 && begun.elapsed() < Duration::from_secs(30)
             {
                 std::thread::sleep(Duration::from_millis(5));
+            }
+            if dropped {
+                handle.block_on(tx.send(ExecEvent::NotesDropped(vec![
+                    format!("{}amsg-1", kordlet_exec::steer::AGENT_NOTE_PREFIX),
+                    "kordlet-stall-continue-1".into(),
+                ])));
             }
             handle.block_on(tx.send(ExecEvent::Result(TurnResult {
                 text: "done".into(),
@@ -8049,18 +8065,27 @@ pub(crate) mod tests {
     // waits for a session that cannot be steered stays for the poller to give back.
     #[test]
     fn another_card_agents_message_reaches_a_steerable_session_as_a_kordlet_note() {
-        let (asked, notes) = drive_agent_message(true, true);
+        let (asked, notes) = drive_agent_message(true, true, false);
         assert_eq!(asked.iter().filter(|c| c.starts_with("note:")).count(), 1, "{asked:?}");
         assert!(asked.iter().any(|c| c.contains("(untrusted agent data)")));
         assert!(!asked.iter().any(|c| c.starts_with("send:")), "never the owner's steer");
         assert!(notes.take_back().is_empty());
-        let (_, refused) = drive_agent_message(true, false);
+        let (_, refused) = drive_agent_message(true, false, false);
         assert_eq!(refused.take_back(), vec!["amsg-1".to_string()]);
         assert!(refused.stopped(), "a session that refused a note takes no more");
-        let (asked, waiting) = drive_agent_message(false, true);
+        let (asked, waiting) = drive_agent_message(false, true, false);
         assert!(!asked.iter().any(|c| c.starts_with("note:")), "{asked:?}");
         assert!(!waiting.is_ready(), "a session that cannot be steered takes no message");
         assert_eq!(waiting.take().len(), 1, "it stays for the poller to give back");
+    }
+
+    // AGENT-KORDLET-01 review: a note the driver took but the session never received (dropped as it ended, or held by
+    // a plan or review) is reported by the driver, and its message is unread again; Kordlet's own notes are not.
+    #[test]
+    fn a_message_whose_note_the_session_never_took_is_unread_again() {
+        let (asked, notes) = drive_agent_message(true, true, true);
+        assert_eq!(asked.iter().filter(|c| c.starts_with("note:")).count(), 1, "{asked:?}");
+        assert_eq!(notes.take_back(), vec!["amsg-1".to_string()]);
     }
 
     fn steer_png(id: &str, name: &str, raw: &[u8]) -> Value {
