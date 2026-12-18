@@ -107,6 +107,9 @@ pub fn trailing_object(raw: &str) -> Option<Map<String, Value>> {
 ///
 /// The texts of v1's `identifier` (`ConfigError`) start with `Invalid ` and name the field: `plan task id`,
 /// `required worker`, `machines` or `capabilities`.
+///
+/// Unlike v1, a `null` in `requirements`, one of its fields or `depends_on` counts as left out, and the returned tasks
+/// leave it out (PLAN-NULLS-01): an agent that fills every field writes `null` where it requires nothing.
 pub fn validate_plan(
     plan: &Map<String, Value>,
     allowed_harnesses: &[String],
@@ -121,6 +124,7 @@ pub fn validate_plan(
         let Value::Object(task) = task else {
             return Err(bad("Invalid plan task"));
         };
+        let task = &without_nulls(task);
         let task_id = py::identifier(task.get("id"), "plan task id")?;
         if ids.contains(&task_id) {
             return Err(bad("Duplicate plan task"));
@@ -209,6 +213,16 @@ pub fn validate_plan(
         complete.extend(ready);
     }
     Ok(out)
+}
+
+/// `task` without a `null` `requirements` or `depends_on`, and without the `null` fields of its `requirements`.
+fn without_nulls(task: &Map<String, Value>) -> Map<String, Value> {
+    let mut task = task.clone();
+    task.retain(|key, value| !(value.is_null() && ["requirements", "depends_on"].contains(&key.as_str())));
+    if let Some(Value::Object(requirements)) = task.get_mut("requirements") {
+        requirements.retain(|_, value| !value.is_null());
+    }
+    task
 }
 
 /// A validated task's `depends_on`, or nothing.
@@ -838,6 +852,31 @@ mod tests {
             Some(obj(json!({"approved": true})))
         );
         assert_eq!(trailing_object("{\"other\": true}"), None);
+    }
+
+    // PLAN-NULLS-01: a planner that fills every field writes `null` where a task requires nothing.
+    #[test]
+    fn a_null_requirement_counts_as_left_out() {
+        let plan = obj(json!({"summary": "s", "tasks": [
+            {"id": "a", "title": "t", "prompt": "p", "harness": "codex", "depends_on": null,
+             "requirements": {"capabilities": null, "machines": ["host-a"], "worker_id": null}},
+            {"id": "b", "title": "t", "prompt": "p", "harness": "codex", "depends_on": ["a"], "requirements": null}]}));
+        let tasks = validate_plan(&plan, &["codex".to_string()]).expect("valid");
+        assert_eq!(tasks[0]["requirements"], json!({"machines": ["host-a"]}));
+        assert!(!tasks[0].contains_key("depends_on") && !tasks[1].contains_key("requirements"));
+        assert_eq!(depends_on(&tasks[1]), ["a"]);
+        let machines = [Machine {
+            name: "host-a".into(),
+            worker_id: "w".into(),
+            os: None,
+            harnesses: vec![],
+        }];
+        assert!(resolve_machines(&plan, &machines).is_ok());
+        let wrong = obj(
+            json!({"tasks": [{"id": "a", "title": "t", "prompt": "p", "harness": "codex",
+            "requirements": {"machines": "host-a"}}]}),
+        );
+        assert!(validate_plan(&wrong, &["codex".to_string()]).is_err());
     }
 
     #[test]

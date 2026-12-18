@@ -1,0 +1,5 @@
+# A null requirement of a plan task counts as left out, and a refused plan names its reason.
+package = "PLAN-NULLS-01"
+
+[added]
+kordlet-domain = 1

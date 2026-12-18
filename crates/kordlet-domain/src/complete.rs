@@ -421,7 +421,7 @@ fn validate(
         // PLAN-MACHINES-01: a task may require only machines that can take the project's work (or an OS word for
         // them); any other name would keep its step queued forever. The refusal says which name and lists the
         // machines, and goes back to the planner as every invalid plan does.
-        let machines = match &valid {
+        let reason = match &valid {
             Ok(plan) => work
                 .with(|c| {
                     crate::plan::resolve_machines(
@@ -430,9 +430,14 @@ fn validate(
                     )
                 })
                 .err(),
+            // Why it was refused, in fixed words of `plan::validate_plan`, so the card and the planner asked again
+            // can tell.
+            Err(Rejection::BadRequest(reason) | Rejection::Forbidden(reason) | Rejection::Conflict(reason)) => {
+                Some(reason.clone())
+            }
             Err(_) => None,
         };
-        if valid.is_err() || machines.is_some() {
+        if valid.is_err() || reason.is_some() {
             let mut data = data.clone();
             data.insert(
                 "failure".into(),
@@ -440,7 +445,7 @@ fn validate(
             );
             chain.result.insert("ok".into(), Value::Bool(false));
             chain.result.insert("error".into(), Value::from("invalid_plan"));
-            let summary = match &machines {
+            let summary = match &reason {
                 Some(reason) => format!("Planner returned an invalid bounded task DAG: {reason}"),
                 None => "Planner returned an invalid bounded task DAG".to_string(),
             };
@@ -1369,6 +1374,10 @@ mod tests {
         assert_eq!(
             result["data"]["failure"],
             json!({"category": "plan", "reason": "invalid_plan"})
+        );
+        assert_eq!(
+            result["summary"],
+            "Planner returned an invalid bounded task DAG: Planner must return between 1 and 12 tasks"
         );
         let mut w = world();
         let mut step = w.view.step("job-1").unwrap();
