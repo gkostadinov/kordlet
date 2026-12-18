@@ -7,7 +7,7 @@ import { h, icon, pill, chip, markdown, elapsed, emptyState, loadingState, error
 import { state, on, loadCard, loadRun, watchRun, jobInfo, projectName, workerMachine } from './store.js';
 import { apiBlob } from './api.js';
 import { cardState, transitionLabel, primaryTransition, laneLabel, stageLabel, jobTone, jobStatusLabel, isExternal, isHistory,
-  TERMINAL_RUN, deploymentChips, completionText, cardAttention, canStopRun, timelineRetries, passedOverLine } from './model.js';
+  TERMINAL_RUN, deploymentChips, completionText, cardAttention, canStopRun, timelineRetries, passedOverLine, movedOnLine } from './model.js';
 import { stepper, ideaChip } from './cards.js';
 import { createAgentPanel } from './agent.js';
 import { messageView, pendingView } from './chat.js';
@@ -43,6 +43,7 @@ function eventLine(event, run, retries = new Map()) {
       return { tone: 'success', text: stageLabel(stage) + ' done' + (job?.title ? ' · ' + job.title : ''), detail: who };
     case 'job.failed':
       if (stage === 'review') return { tone: 'attention', text: 'Review requested changes', detail: data.summary };
+      if (stage === 'merge' && movedOnLine(event, run)) return movedOnLine(event, run);
       if (stage === 'test') return { tone: 'failed', text: 'Tests failed', detail: data.summary };
       return { tone: 'failed', text: stageLabel(stage) + ' failed' + (job?.title && stage === 'implement' ? ' · ' + job.title : ''), detail: data.summary };
     case 'job.cancelled': return { tone: 'muted', text: stageLabel(stage) + ' cancelled' };
@@ -52,6 +53,7 @@ function eventLine(event, run, retries = new Map()) {
     case 'run.cancelled': return { tone: 'muted', text: 'Cancelled' };
     case 'recovery.repair': return { tone: 'running', text: 'Automatic repair' + (data.target ? ' → ' + harnessLabel(data.target.harness) + ' on ' + (data.target.worker_id || '') : '') };
     case 'recovery.retry': return { tone: 'running', text: 'Retrying automatically' };
+    case 'destination_update.queued': return movedOnLine(event, run);
     case 'route.selected': return passedOverLine(data, workerMachine);
     case 'job.harness_fallback':
       // RETRY-DISPLAY-01: a step that had not run yet moved off an agent whose routes just failed.

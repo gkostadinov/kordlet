@@ -22,7 +22,7 @@ function itemHref(ctx, todo = '') {
 }
 
 /** Built-in client actions; a view passes ctx.client[name] to handle one in place. */
-async function runClient(name, ctx) {
+async function runClient(name, ctx, action = {}) {
   const local = ctx.client?.[name];
   if (local) return local();
   switch (name) {
@@ -36,6 +36,10 @@ async function runClient(name, ctx) {
       return true;
     }
     case 'open': location.hash = itemHref(ctx); return true;
+    // DEST-UPDATE-VIEW-01: the linked task (a destination update or a CI repair) that carries this card forward.
+    case 'open-linked-task':
+      if (action.card_id) location.hash = '#/task/' + encodeURIComponent(action.card_id); else toast('The linked task is not on the board.', 'warn');
+      return true;
     default:
       // Page-specific actions (open-agents, open-evidence, scroll-questions, edit-plan, focus-composer) run on the item's page.
       location.hash = itemHref(ctx, name);
@@ -46,7 +50,7 @@ async function runClient(name, ctx) {
 /** Run one action. Resolves true when it completed. */
 export async function runAction(action, ctx = {}) {
   if (action.confirm && !(await confirmDialog({ title: action.label + '?', body: action.confirm, confirm: action.label, tone: action.danger ? 'danger' : 'primary' }))) return false;
-  if (action.client) return runClient(action.client, ctx);
+  if (action.client) return runClient(action.client, ctx, action);
   if (!action.path) return false;
   const method = action.method || 'POST';
   // Server actions name full paths ("/api/v1/runs/…"); api() adds that prefix itself.

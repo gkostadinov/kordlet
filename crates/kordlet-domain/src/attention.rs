@@ -979,6 +979,24 @@ fn call(mut map: Map<String, Value>, path: &str, body: Value) -> Map<String, Val
     map
 }
 
+/// DEST-UPDATE-VIEW-01: the action that opens a linked task's own card (`card_id`), never primary; `None` when the
+/// linked run or its card is not in the view.
+fn open_linked(view: &dyn View, linked: &Value, updating: bool) -> Option<Map<String, Value>> {
+    let card_id = view
+        .run(text(linked, "run_id"))
+        .map(|r| r.to_v1())
+        .map(|r| text(&r, "card_id").to_string())
+        .filter(|id| !id.is_empty())?;
+    let label = if updating {
+        "Open the update task"
+    } else {
+        "Open the CI repair task"
+    };
+    let mut open = client(action("open-linked", label), "open-linked-task");
+    open.insert("card_id".into(), json!(card_id));
+    Some(open)
+}
+
 fn client(mut map: Map<String, Value>, name: &str) -> Map<String, Value> {
     map.insert("client".into(), json!(name));
     map
@@ -1040,10 +1058,34 @@ pub fn for_card(
         .into_iter()
         .find(|s| !s.is_empty())
         .unwrap_or_default();
+        // DEST-UPDATE-VIEW-01: say what the linked task does and open it; "See what the agent did" alone led to the
+        // stopped merge, whose record ends "nothing was published".
+        let explanation = if updating {
+            let named = [text(card, "target_branch"), text(&run.to_v1(), "target_branch")]
+                .into_iter()
+                .find(|t| !t.is_empty())
+                .map(str::to_string);
+            let (lead, newer) = match named {
+                Some(branch) => (branch.clone(), branch),
+                None => ("The target branch".to_string(), "target branch".to_string()),
+            };
+            format!(
+                "{lead} moved on after this change passed its tests and review, so an agent is merging the newer \
+                 {newer} in and fixing any conflicts in a linked task. Fresh tests and review run there, then it \
+                 merges."
+            )
+        } else {
+            first(&summary, 320)
+        };
+        let mut actions = Vec::new();
+        if let Some(open) = open_linked(view, &linked, updating) {
+            actions.push(open);
+        }
+        actions.push(client(action("open-agents", "See what the agent did"), "open-agents"));
         return Some(json!({"level": "info",
             "title": if updating { "Bringing the change up to date" } else { "Repairing failed CI" },
-            "explanation": first(&summary, 320),
-            "actions": [client(action("open-agents", "See what the agent did"), "open-agents")]}));
+            "explanation": explanation,
+            "actions": actions}));
     }
     if let Some(run) = run
         && run_status == "blocked"
@@ -1057,11 +1099,16 @@ pub fn for_card(
     {
         // The linked task's own card shows its stop and the action that continues it.
         let updating = text(&linked, "reason_code") == "destination_update_stopped";
+        let mut actions = Vec::new();
+        if let Some(open) = open_linked(view, &linked, updating) {
+            actions.push(open);
+        }
+        actions.push(client(action("open-agents", "See what the agent did"), "open-agents"));
         return Some(json!({"level": "info",
             "title": if updating { "The update task stopped" } else { "The CI repair task stopped" },
             "explanation": format!("A linked task carries this change forward; its own card says why it stopped and how to continue it. {}",
                 first(text(&linked, "summary"), 320)),
-            "actions": [client(action("open-agents", "See what the agent did"), "open-agents")]}));
+            "actions": actions}));
     }
     let Some(run) = run.filter(|_| matches!(run_status.as_str(), "blocked" | "failed")) else {
         if text(card, "status") == "waiting_dependencies" {
@@ -2086,7 +2133,44 @@ mod tests {
             (a["level"].as_str(), a["title"].as_str()),
             (Some("info"), Some("Bringing the change up to date"))
         );
-        assert_eq!(a["explanation"], "Rebasing");
+        assert_eq!(
+            a["explanation"],
+            "The target branch moved on after this change passed its tests and review, so an agent is merging the \
+             newer target branch in and fixing any conflicts in a linked task. Fresh tests and review run there, \
+             then it merges."
+        );
+        // DEST-UPDATE-VIEW-01: the notice names the branch and opens the update task's own card, never as primary.
+        view.put(&Run::from_v1(&json!({"id": "run-3", "status": "running", "card_id": "card-update"})).expect("run"));
+        view.put(
+            &Run::from_v1(
+                &json!({"id": "run-4", "status": "blocked", "summary": "S", "target_branch": "releases/v1.8.0",
+                "ci_recovery": {"status": "running", "reason_code": "destination_update", "run_id": "run-3"}}),
+            )
+            .expect("run"),
+        );
+        let run = view.run("run-4").expect("run");
+        let a = for_card(&view, &Config::default(), &card, Some(&run), TsUs(0), &advice).expect("attention");
+        assert!(
+            a["explanation"]
+                .as_str()
+                .unwrap()
+                .starts_with("releases/v1.8.0 moved on after this change passed its tests and review"),
+            "{a}"
+        );
+        assert_eq!(
+            a["actions"][0],
+            json!({"id": "open-linked", "label": "Open the update task", "client": "open-linked-task",
+                "card_id": "card-update"})
+        );
+        assert_eq!(a["actions"][1]["id"], "open-agents");
+        assert!(
+            a["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|x| x.get("primary").is_none())
+        );
+        let run = view.run("run-2").expect("run");
         // Nothing for a card in Trash or a read-only one.
         let trashed = json!({"id": "card-1", "deleted_at": "2026-01-01T00:00:00Z"});
         assert!(for_card(&view, &Config::default(), &trashed, Some(&run), TsUs(0), &advice).is_none());

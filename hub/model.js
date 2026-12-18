@@ -608,6 +608,26 @@ export function timelineRetries(events = [], run = {}, machineOf = () => '') {
   return out;
 }
 
+/**
+ * DEST-UPDATE-VIEW-01: the timeline lines of a merge whose branch moved on after testing, which a linked update task
+ * carries forward: the stopped merge in the attention tone (not a red failure) and the update task's start; null for
+ * any other event.
+ */
+export function movedOnLine(event, run = {}) {
+  const data = event?.data || {};
+  const branch = run.target_branch || '';
+  if (event?.kind === 'destination_update.queued') {
+    return { tone: 'running', text: 'Update task started: an agent merges the newer ' + (branch || 'target branch')
+      + ' in and fixes any conflicts; fresh tests and review run before it merges' };
+  }
+  if (event?.kind !== 'job.failed' || !data.job_id) return null;
+  const job = (run.jobs || []).find((item) => item.id === data.job_id) || {};
+  if ((data.stage || job.stage) !== 'merge') return null;
+  const moved = job.result?.error === 'destination_changed' || /moved on after this change was tested/.test(String(data.summary || ''));
+  if (!moved) return null;
+  return { tone: 'attention', text: (branch || 'The target branch') + ' moved on after testing — bringing the change up to date', detail: data.summary };
+}
+
 /** The timeline line for a claim that passed over routes which just failed their sign-in or the safety check. */
 export function passedOverLine(data, machineOf = () => '') {
   const passed = (data?.passed_over || []).filter((item) => item?.worker_id);

@@ -107,6 +107,9 @@ updates run per original task, of which at most 4 may need an agent (to resolve
 conflicts or repair failing tests); a clean update costs one Test run. Past
 either limit the update stops and names the busy branch. The owner's
 **Bring up to date and merge** starts a fresh budget.
+While the update runs, the original card's notice names the branch that moved, says that an agent is merging it in
+and fixing any conflicts, and opens the update task's own card (**Open the update task**). The stopped merge shows in
+its timeline as the change being brought up to date, not as a failure, and its step panel says what happens next.
 
 Only a failed artifact read with a normalized temporary transport error can
 retry automatically. Identity, checksum, signature and source mismatches remain

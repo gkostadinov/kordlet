@@ -17,6 +17,11 @@ function headerSignature(job) {
 function fallbackSummary(job) {
   const result = job?.runJob?.result || job?.result;
   const parts = [];
+  // DEST-UPDATE-VIEW-01: a merge whose branch moved on after testing published nothing, and a linked task carries it on.
+  if (job?.stage === 'merge' && result?.error === 'destination_changed') {
+    parts.push(h('div', { class: 'tx-fallback-summary' }, h('p', { class: 'eyebrow', text: 'What happens next' }),
+      h('p', { text: 'Nothing was lost. A linked update task merges the newer branch into this change and fixes any conflicts; fresh tests and review run there, then it merges. The task page links to it.' })));
+  }
   if (result?.summary) parts.push(h('div', { class: 'tx-fallback-summary' }, h('p', { class: 'eyebrow', text: 'Recorded result' }), markdown(result.summary)));
   const commands = result?.data?.commands;
   if (Array.isArray(commands) && commands.length) {
