@@ -458,6 +458,7 @@ textarea.input { resize: vertical; line-height: 1.5; }
 .proposal-effects { margin: 6px 0 0; padding-left: 18px; font-size: 13px; }
 .proposal-effects li.stops { color: var(--attention); list-style: none; margin-left: -18px; display: flex; gap: 6px; align-items: flex-start; }
 .proposal-effects li.stops .icon { width: 13px; height: 13px; margin-top: 3px; flex: none; }
+.proposal-quote { margin: 4px 0 6px; padding: 6px 10px; border-left: 3px solid var(--border); background: var(--surface); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow: auto; }
 .proposal-warning { color: var(--attention); margin: 6px 0 0; }
 .proposal.applied .msg-status .icon { color: var(--success); } .proposal.refused .msg-status { color: var(--attention); }
 .proposal-note { margin: 6px 0 0; }

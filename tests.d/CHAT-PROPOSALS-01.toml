@@ -6,4 +6,4 @@ package = "CHAT-PROPOSALS-01"
 
 [added]
 kordlet-compat-v1 = 1
-kordlet-domain = 13
+kordlet-domain = 15

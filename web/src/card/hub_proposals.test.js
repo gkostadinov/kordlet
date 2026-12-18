@@ -46,6 +46,21 @@ test("a pending proposal lists the controller's lines and calls out running work
   ]);
 });
 
+test("a line that applies text carries that text in full, so the owner sees what Apply applies", () => {
+  const rewrite = proposal({
+    effects: [
+      { text: "Replace the task text and plan again from Plan", stops: false, quote: "Fix the Safari login.\nKeep the session cookie." },
+      { text: "Sends the note to the running Implement on macbook; it reads it at its next turn", stops: false, quote: "Use the new endpoint." },
+      { text: "Cancels the queued Review", stops: false, quote: "" },
+    ],
+  });
+  assert.deepEqual(proposalLines(rewrite), [
+    { text: "Replace the task text and plan again from Plan", stops: false, quote: "Fix the Safari login.\nKeep the session cookie." },
+    { text: "Sends the note to the running Implement on macbook; it reads it at its next turn", stops: false, quote: "Use the new endpoint." },
+    { text: "Cancels the queued Review", stops: false },
+  ]);
+});
+
 test("a decided proposal offers nothing to apply and says what became of it", () => {
   for (const status of ["applied", "refused", "cancelled"]) {
     assert.equal(pendingProposal({ proposal: proposal({ status }) }), null, status);

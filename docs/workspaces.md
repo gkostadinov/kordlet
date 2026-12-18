@@ -99,8 +99,10 @@ levels down) is cloned from the newest finished card worktree of the same
 project that has it. The clone is copy-on-write only (APFS clonefile, a
 reflink); on a filesystem that would copy instead nothing is seeded. A donor is
 used only while its lock is free, and the lock is held for the clone. Every file
-of the receiving crate's directories is then stamped with the time of the seed,
-so Cargo rebuilds that worktree's own crates from its own sources and reuses only
-dependency builds, whose sources live outside the worktree. Gate checkouts (the
-trusted Test) are never seeded. Seeding never fails a checkout; the worker log
+of the receiving worktree (outside `target`, `.git` and `node_modules`) is then
+stamped with the time of the seed, so Cargo rebuilds every crate whose sources
+live in the worktree (its own crates, path dependencies, files a build script
+watches) from that worktree's own sources, and reuses only dependency builds,
+whose sources live outside it. A crate directory reached through a symbolic link
+is never seeded. Gate checkouts (the trusted Test) are never seeded. Seeding never fails a checkout; the worker log
 names what was seeded.

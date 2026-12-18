@@ -689,19 +689,41 @@ fn takes_notes(step: &Doc) -> bool {
 pub struct Effect {
     pub text: String,
     pub stops: bool,
+    /// The exact text the change applies (a new task text, a note), shown to the owner under the line so Apply never
+    /// applies words the owner did not see; it is part of what an apply compares.
+    pub quote: Option<String>,
 }
 
 impl Effect {
     fn plain(text: String) -> Effect {
-        Effect { text, stops: false }
+        Effect {
+            text,
+            stops: false,
+            quote: None,
+        }
     }
 
     fn stopping(text: String) -> Effect {
-        Effect { text, stops: true }
+        Effect {
+            text,
+            stops: true,
+            quote: None,
+        }
+    }
+
+    fn quoting(text: String, quote: &str) -> Effect {
+        Effect {
+            text,
+            stops: false,
+            quote: Some(quote.to_string()),
+        }
     }
 
     fn to_json(&self) -> Value {
-        json!({"text": self.text, "stops": self.stops})
+        match &self.quote {
+            Some(quote) => json!({"text": self.text, "stops": self.stops, "quote": quote}),
+            None => json!({"text": self.text, "stops": self.stops}),
+        }
     }
 }
 
@@ -1027,15 +1049,16 @@ fn plan(scene: &Scene<'_>, changes: &[Change]) -> Result<Planned, String> {
     let find = |id: &str| steps.iter().find(|c| c.id == id);
     for change in changes {
         match change {
-            Change::RewriteTask { title, .. } => {
+            Change::RewriteTask { title, description } => {
                 let card = scene.card.as_ref().cloned().unwrap_or_default();
                 let named = title
                     .as_ref()
                     .map(|t| format!(" under the title “{}”", clip(t, 80)))
                     .unwrap_or_default();
-                effects.push(Effect::plain(format!(
-                    "Replace the task text{named} and plan again from Plan"
-                )));
+                effects.push(Effect::quoting(
+                    format!("Replace the task text{named} and plan again from Plan"),
+                    description,
+                ));
                 effects.push(Effect::plain(match scene.card_run() {
                     Some(_) if !scene.terminal() => "Cancels the current run and plans again with the new task text".into(),
                     Some(_) => "Starts a new run that plans with the new task text; the finished run stays in the task's history".into(),
@@ -1134,28 +1157,32 @@ fn plan(scene: &Scene<'_>, changes: &[Change]) -> Result<Planned, String> {
                 }
             }
             Change::AddNote { .. } => {
-                let Some((_, target)) = &note else { continue };
+                let Some((text, target)) = &note else { continue };
                 match target {
-                    NoteTarget::NewRun => effects.push(Effect::plain(
+                    NoteTarget::NewRun => effects.push(Effect::quoting(
                         "Gives the new run's first step the note when it starts".into(),
+                        text,
                     )),
                     NoteTarget::Running(ids) => {
                         for id in ids {
                             if let Some(step) = scene.step(id) {
-                                effects.push(Effect::plain(format!(
-                                    "Sends the note to the running {} on {}; it reads it at its next turn",
-                                    label(step),
-                                    scene.machine_of(step)
-                                )));
+                                effects.push(Effect::quoting(
+                                    format!(
+                                        "Sends the note to the running {} on {}; it reads it at its next turn",
+                                        label(step),
+                                        scene.machine_of(step)
+                                    ),
+                                    text,
+                                ));
                             }
                         }
                     }
                     NoteTarget::Queued(id) => {
                         if let Some(step) = scene.step(id) {
-                            effects.push(Effect::plain(format!(
-                                "Gives the queued {} the note when it starts",
-                                label(step)
-                            )));
+                            effects.push(Effect::quoting(
+                                format!("Gives the queued {} the note when it starts", label(step)),
+                                text,
+                            ));
                         }
                     }
                 }
@@ -1529,13 +1556,16 @@ pub(crate) fn apply_with(
         }
         Ok(planned)
     })();
-    let outcome = checked.and_then(|planned| {
-        execute(seams, ctx, run_id, &planned).map_err(|rejection| match rejection {
-            Rejection::BadRequest(m) | Rejection::Conflict(m) | Rejection::Forbidden(m) => m,
-            Rejection::NotFound => "A record this proposal needs is gone".into(),
-            Rejection::RateLimited => "Try again in a moment".into(),
-        })
-    });
+    let outcome = match checked {
+        Err(reason) => Err(reason),
+        Ok(planned) => match execute(seams, ctx, run_id, &planned) {
+            Ok(decision) => Ok(decision),
+            // A passing refusal leaves the proposal pending, so the owner can apply it again in a moment.
+            Err(Rejection::RateLimited) => return Err(Rejection::RateLimited),
+            Err(Rejection::BadRequest(m) | Rejection::Conflict(m) | Rejection::Forbidden(m)) => Err(m),
+            Err(Rejection::NotFound) => Err("A record this proposal needs is gone".into()),
+        },
+    };
     match outcome {
         Ok(mut decision) => {
             let events = close(ctx, run_id, &message_id, &mut proposal, "applied", None);
@@ -1585,7 +1615,12 @@ fn execute(seams: &dyn Seams, ctx: &mut Ctx<'_>, run_id: &str, planned: &Planned
         let mut card = work.raw(&card_id)?;
         card.insert("description".into(), json!(description));
         if let Some(title) = title {
+            // A title the owner applied is the owner's: the plan this rewrite starts never renames it (AUTO-TITLE-01).
             card.insert("title".into(), json!(title));
+            card.insert(
+                crate::board::card::TITLE_SOURCE.into(),
+                json!(crate::board::card::TITLE_OWNER),
+            );
         }
         work.put_card(card);
         work.clear_auto_checked(&card_id);
@@ -1688,6 +1723,10 @@ fn reassign(work: &mut Work<'_, '_>, run_id: &str, change: &StepChange) -> Resul
         doc.insert("requirements".into(), Value::Object(requirements));
         // A recovery that targets one worker would hold the step away from the machine the owner chose.
         doc.remove("recovery_target");
+    }
+    if change.harness.is_some() {
+        // The owner chose this step's agent: no fallback, rehoming or caution switches it back.
+        doc.insert(crate::sched::fallback::OWNER_HARNESS.into(), json!(true));
     }
     if !change.running
         && let Some(harness) = &change.harness
@@ -2264,6 +2303,57 @@ mod tests {
         w.tick();
         assert_eq!(w.fake.called("submit"), submits + 1);
         assert_eq!(text_of(&w.card(&card_id), "run_id"), new_run);
+    }
+
+    // The owner sees the exact text a proposal applies, a title applied through one is the owner's (its plan never
+    // renames it), and a step whose agent the owner switched keeps that agent.
+    #[test]
+    fn a_proposal_shows_the_text_it_applies_and_what_the_owner_applies_stays_the_owners() {
+        let mut w = world();
+        let (card_id, run_id, job) = at_implement(&mut w);
+        let message = answer_with(
+            &mut w,
+            &run_id,
+            &block(json!([{"type": "add_note", "text": "Use the existing CSV writer"}])),
+        );
+        let proposal = proposal_of(&message);
+        assert_eq!(proposal["effects"][0]["quote"], "Use the existing CSV writer");
+        assert_eq!(
+            refusal(&apply_as(&mut w, &run_id, text_of(&proposal, "id"), "operator").expect("applied")),
+            None
+        );
+
+        let has = text_of(&step_doc(&w, &job), "harness").to_string();
+        let other = if has == "codex" { "claude" } else { "codex" };
+        let message = answer_with(
+            &mut w,
+            &run_id,
+            &block(json!([{"type": "switch_agent", "job_id": job, "harness": other}])),
+        );
+        let proposal = proposal_of(&message);
+        assert_eq!(
+            refusal(&apply_as(&mut w, &run_id, text_of(&proposal, "id"), "operator").expect("applied")),
+            None
+        );
+        let step = step_doc(&w, &job);
+        assert_eq!(step["harness"], other);
+        assert_eq!(step[crate::sched::fallback::OWNER_HARNESS], true);
+
+        let message = answer_with(
+            &mut w,
+            &run_id,
+            &block(json!([{"type": "rewrite_task", "title": "CSV and JSON export",
+                "description": "Add CSV and JSON export"}])),
+        );
+        let proposal = proposal_of(&message);
+        assert_eq!(proposal["effects"][0]["quote"], "Add CSV and JSON export");
+        assert_eq!(
+            refusal(&apply_as(&mut w, &run_id, text_of(&proposal, "id"), "operator").expect("applied")),
+            None
+        );
+        let card = w.card(&card_id);
+        assert_eq!(card["title"], "CSV and JSON export");
+        assert_eq!(card[crate::board::card::TITLE_SOURCE], crate::board::card::TITLE_OWNER);
     }
 
     #[test]

@@ -939,7 +939,15 @@ pub fn download_review_inputs(
     {
         return Err(unverified("Review evidence exceeds the file limit"));
     }
-    references.sort_by_key(|r| r.pointer("/receipt/at_us").and_then(Value::as_i64).unwrap_or(0));
+    // The agent's own evidence files first, in name order (the order its instructions promise, so the capture it
+    // names first is read first), then a session's screenshots in the order they were taken.
+    references.sort_by_key(|r| {
+        (
+            r.get("source").and_then(Value::as_str) == Some("agent_session"),
+            r.pointer("/receipt/at_us").and_then(Value::as_i64).unwrap_or(0),
+            r.get("name").and_then(Value::as_str).unwrap_or_default().to_string(),
+        )
+    });
     if references.is_empty() {
         return Ok(Vec::new());
     }
@@ -1845,8 +1853,9 @@ mod tests {
         );
         let job = json!({"run_id": "run-1", "project": "demo", "context": [
             {"status": "succeeded", "stage": "test", "git": {"head": "h1"}, "artifacts": [
-                {"id": "art-1", "name": "01-import", "suffix": ".png", "sha256": d1, "job_id": "job-t"},
-                {"id": "art-2", "name": "02-timeline", "suffix": ".png", "sha256": d2, "job_id": "job-t"}]}]});
+                // Listed out of name order: the review reads them in name order all the same.
+                {"id": "art-2", "name": "02-timeline", "suffix": ".png", "sha256": d2, "job_id": "job-t"},
+                {"id": "art-1", "name": "01-import", "suffix": ".png", "sha256": d1, "job_id": "job-t"}]}]});
         let answer = |id: &str, name: &str, digest: &str, raw: &[u8]| {
             json!({"id": id, "sha256": digest, "run_id": "run-1", "project": "demo", "job_id": "job-t",
                    "suffix": ".png", "name": name, "data": base64_encode(raw)})

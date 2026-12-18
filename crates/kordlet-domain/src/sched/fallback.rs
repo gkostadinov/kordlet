@@ -110,6 +110,9 @@ pub fn owner_chose_harness(view: &dyn View, run: &Run, step: &Step) -> bool {
 }
 
 fn owner_chose(view: &dyn View, run: &Value, job: &Value) -> bool {
+    if owner_picked_step_harness(job) {
+        return true;
+    }
     if field(run, "execution_mode").as_str() != Some("lane")
         || !truthy(field(run, "card_id"))
         || matches!(field(job, "stage").as_str(), Some("review" | "answer" | "test"))
@@ -117,6 +120,15 @@ fn owner_chose(view: &dyn View, run: &Value, job: &Value) -> bool {
         return false;
     }
     card_of(view, run).is_some_and(|card| truthy(field(&card, "assignment_explicit")))
+}
+
+/// CHAT-PROPOSALS-01: the step field the owner's switch of this one step's agent sets. A step that carries it keeps
+/// that agent, whatever its stage: no fallback, rehoming or caution moves it to another.
+pub const OWNER_HARNESS: &str = "owner_harness";
+
+/// Whether the owner chose this step's agent itself ([`OWNER_HARNESS`]).
+pub fn owner_picked_step_harness(job: &Value) -> bool {
+    truthy(field(job, OWNER_HARNESS))
 }
 
 /// The project policy v1 reads: `config["projects"].get(id, {})` for evidence steps, `self.project(id)` otherwise
@@ -162,7 +174,7 @@ pub fn fallback_unavailable_harness(
     let requested = field(&job, "harness")
         .as_str()
         .filter(|h| FALLBACK_HARNESSES.contains(h))?;
-    if field(&job, "status").as_str() != Some("queued") {
+    if field(&job, "status").as_str() != Some("queued") || owner_picked_step_harness(&job) {
         return None;
     }
     if field(&run_doc, "execution_mode").as_str() == Some("lane") && !matches!(stage, "review" | "answer") {
@@ -960,6 +972,32 @@ mod tests {
         let view = fixture::view(&s);
         let step = view.step("job-1").unwrap();
         assert!(!owner_chose_harness(&view, &view.run("run-1").unwrap(), &step));
+    }
+
+    // CHAT-PROPOSALS-01: a step whose agent the owner switched keeps it, whatever its stage and whatever the card says.
+    #[test]
+    fn a_step_whose_agent_the_owner_switched_never_falls_back() {
+        for stage in ["implement", "review"] {
+            let mut s = lane(false);
+            let mut step = job("job-1", stage, Some("claude"));
+            step["owner_harness"] = json!(true);
+            s["jobs"] = json!([step]);
+            s["workers"] = json!([worker("codex-node", &["codex"])]);
+            let view = fixture::view(&s);
+            assert!(
+                fallback(&view, &fixture::config(project()), "job-1").is_none(),
+                "{stage}"
+            );
+            assert!(
+                take(&view, &fixture::config(project()), "codex-node").is_none(),
+                "{stage}"
+            );
+            let step = view.step("job-1").unwrap();
+            assert!(
+                owner_chose_harness(&view, &view.run("run-1").unwrap(), &step),
+                "{stage}"
+            );
+        }
     }
 
     fn take(view: &MemView, config: &Config, caller: &str) -> Option<HarnessChange> {

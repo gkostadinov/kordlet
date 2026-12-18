@@ -9,9 +9,11 @@
 //!
 //! A donor is used only while its lock can be taken (no attempt runs in it, nothing of an earlier one is left
 //! running), and the lock is held for the clone. Cargo then rebuilds only what changed: every file of the receiving
-//! crates' directories (outside `target`, `.git` and `node_modules`) is stamped with the time of the seed, newer than
-//! anything the donor built, so the receiving worktree's own crates always rebuild from its own sources, while
-//! dependencies, whose sources are outside the worktree, are reused. Seeding never fails a checkout.
+//! worktree (outside `target`, `.git` and `node_modules`) is stamped with the time of the seed, newer than anything
+//! the donor built, so every crate whose sources live in the worktree (its own crates, path dependencies on other
+//! crates of the worktree, files a build script watches) always rebuilds from the receiving worktree's own sources,
+//! while dependencies, whose sources are outside the worktree, are reused. A crate directory reached through a
+//! symbolic link is never seeded, so a seed never writes outside the worktree. Seeding never fails a checkout.
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -56,6 +58,22 @@ fn is_real_dir(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
 }
 
+/// Whether the crate directory `rel` (relative to `root`) is reached through real directories only, none of them a
+/// symbolic link, and holds a real `Cargo.toml`: a seed then writes only inside `root`.
+fn real_crate_dir(root: &Path, rel: &Path) -> bool {
+    let mut at = root.to_path_buf();
+    for part in rel.components() {
+        let std::path::Component::Normal(part) = part else {
+            return false;
+        };
+        at.push(part);
+        if !is_real_dir(&at) {
+            return false;
+        }
+    }
+    std::fs::symlink_metadata(at.join("Cargo.toml")).is_ok_and(|m| m.is_file())
+}
+
 /// The newest change time of a build directory (its own modification time), for ordering donors.
 fn built_at(path: &Path) -> SystemTime {
     std::fs::metadata(path)
@@ -65,8 +83,8 @@ fn built_at(path: &Path) -> SystemTime {
 
 /// Seeds the Cargo build directories `dir` (a card worktree being taken) lacks from the newest other card worktree
 /// under `cards` (the project's card directory) that has them and whose lock `holder` can take. Answers the build
-/// directories seeded, relative to `dir`. Only a build directory whose crate `dir` has too (its `Cargo.toml`) is seeded,
-/// and every file of a seeded crate's directory is then stamped (see the module).
+/// directories seeded, relative to `dir`. Only a build directory whose crate `dir` has too (its `Cargo.toml`, reached
+/// through real directories) is seeded, and every file of `dir` is then stamped (see the module).
 pub fn seed_builds(cards: &Path, dir: &Path, holder: &Holder) -> Vec<PathBuf> {
     let mut donors: Vec<(SystemTime, PathBuf, Vec<PathBuf>)> = std::fs::read_dir(cards)
         .into_iter()
@@ -87,8 +105,8 @@ pub fn seed_builds(cards: &Path, dir: &Path, holder: &Holder) -> Vec<PathBuf> {
             .iter()
             .filter(|t| !seeded.contains(*t))
             .filter(|t| {
-                let crate_dir = t.parent().map(|p| dir.join(p)).unwrap_or_else(|| dir.to_path_buf());
-                crate_dir.join("Cargo.toml").is_file() && std::fs::symlink_metadata(dir.join(t)).is_err()
+                real_crate_dir(dir, t.parent().unwrap_or(Path::new("")))
+                    && std::fs::symlink_metadata(dir.join(t)).is_err()
             })
             .collect();
         if wanted.is_empty() {
@@ -117,21 +135,14 @@ pub fn seed_builds(cards: &Path, dir: &Path, holder: &Holder) -> Vec<PathBuf> {
 }
 
 fn finish(dir: &Path, seeded: Vec<PathBuf>) -> Vec<PathBuf> {
-    if seeded.is_empty() {
-        return seeded;
-    }
-    let now = SystemTime::now();
-    for target in &seeded {
-        let crate_dir = target
-            .parent()
-            .map(|p| dir.join(p))
-            .unwrap_or_else(|| dir.to_path_buf());
-        stamp(&crate_dir, now);
+    if !seeded.is_empty() {
+        stamp(dir, SystemTime::now());
     }
     seeded
 }
 
 /// Sets the modification time of every regular file under `dir`, outside `.git`, `node_modules` and `target`, to `at`.
+/// Symbolic links are neither followed nor stamped.
 fn stamp(dir: &Path, at: SystemTime) {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(next) = stack.pop() {
@@ -205,10 +216,12 @@ mod tests {
             .unwrap()
             .set_modified(past)
             .unwrap();
-        std::fs::File::open(taker.join("engine/src/lib.rs"))
-            .unwrap()
-            .set_modified(past)
-            .unwrap();
+        for source in ["engine/src/lib.rs", "app/package.json"] {
+            std::fs::File::open(taker.join(source))
+                .unwrap()
+                .set_modified(past)
+                .unwrap();
+        }
         let holder = Holder::current("job-1", 1, 1);
         let clones = super::super::cache::clones_between(&new, &taker);
         let seeded = seed_builds(&cards, &taker, &holder);
@@ -222,14 +235,13 @@ mod tests {
             std::fs::read_to_string(taker.join("engine/target/debug/libdep.rlib")).unwrap(),
             "new"
         );
-        let stamped = std::fs::metadata(taker.join("engine/src/lib.rs"))
-            .unwrap()
-            .modified()
-            .unwrap();
-        assert!(
-            stamped > past + std::time::Duration::from_secs(1800),
-            "the crate's sources are stamped"
-        );
+        for source in ["engine/src/lib.rs", "app/package.json"] {
+            let stamped = std::fs::metadata(taker.join(source)).unwrap().modified().unwrap();
+            assert!(
+                stamped > past + std::time::Duration::from_secs(1800),
+                "every source of the worktree is stamped: {source}"
+            );
+        }
         // The donor's lock was given back, and a worktree that has its build directory is not seeded again.
         assert!(WorktreeLock::acquire(&new, Holder::current("job-2", 1, 1)).is_ok());
         assert!(seed_builds(&cards, &taker, &holder).is_empty());
@@ -248,6 +260,25 @@ mod tests {
         let seeded = seed_builds(&cards, &taker, &Holder::current("job-1", 1, 1));
         assert!(seeded.is_empty());
         assert!(!taker.join("engine/target").exists());
+    }
+
+    // A crate directory reached through a symbolic link is never seeded: the seed would write outside the worktree.
+    #[cfg(unix)]
+    #[test]
+    fn a_crate_reached_through_a_symbolic_link_is_not_seeded() {
+        let dir = tempfile::tempdir().unwrap();
+        let cards = dir.path().join("cards");
+        let (donor, taker) = (cards.join("run-donor"), cards.join("run-taker"));
+        worktree(&donor);
+        write(&donor.join("engine/target/debug/libdep.rlib"), "x");
+        write(&taker.join(".git"), "gitdir: elsewhere\n");
+        let outside = dir.path().join("outside");
+        write(&outside.join("Cargo.toml"), "[package]\n");
+        std::os::unix::fs::symlink(&outside, taker.join("engine")).unwrap();
+        assert!(seed_builds(&cards, &taker, &Holder::current("job-1", 1, 1)).is_empty());
+        assert!(!outside.join("target").exists());
+        assert!(!real_crate_dir(&taker, Path::new("engine")));
+        assert!(real_crate_dir(&donor, Path::new("engine")));
     }
 
     // A build directory whose crate the new worktree does not have is not seeded.

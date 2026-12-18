@@ -353,6 +353,9 @@ pub fn failover_harness(
 /// v1 `_owner_chose_harness` (`controller.py:996-1004`): a lane step of a card whose agent the owner picked keeps
 /// its harness (reviews, answers and tests may still switch).
 pub fn owner_chose_harness(view: &dyn View, run: &Map<String, Value>, job: &Map<String, Value>) -> bool {
+    if py::truthy(g(job, crate::sched::fallback::OWNER_HARNESS)) {
+        return true;
+    }
     if g(run, "execution_mode") != &json!("lane")
         || !py::truthy(g(run, "card_id"))
         || matches!(text(g(job, "stage")), "review" | "answer" | "test")

@@ -16,12 +16,17 @@ export function pendingProposal(message) {
 
 /**
  * What applying does, one plain line each, as the controller computed it. `stops` marks a line that stops running
- * work, which the card calls out.
+ * work, which the card calls out; `quote` is the exact text a line applies (a new task text, a note), shown in full
+ * under it so Apply never applies words the owner did not see.
  */
 export function proposalLines(proposal) {
   return (proposal?.effects || [])
     .filter((effect) => effect && typeof effect.text === 'string' && effect.text)
-    .map((effect) => ({ text: effect.text, stops: !!effect.stops }));
+    .map((effect) => {
+      const line = { text: effect.text, stops: !!effect.stops };
+      if (typeof effect.quote === 'string' && effect.quote) line.quote = effect.quote;
+      return line;
+    });
 }
 
 /** The card's heading: what the proposal does to running work, in one phrase. */

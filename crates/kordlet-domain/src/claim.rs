@@ -658,10 +658,13 @@ fn grant(
         if !passed.is_empty() {
             route.insert("passed_over".into(), Value::Array(passed));
         }
+        // The cache key is the candidate list after the same caution filter the scan applies, so a held caution
+        // does not make every claim route afresh.
+        let considered = work.with(|c| crate::sched::route::prefer_uncautioned(c.view, &step, fresh.clone(), c.now));
         job.insert(
             "routing".into(),
             Value::Object(obj([
-                ("candidates", Value::Array(sorted_ids(&fresh))),
+                ("candidates", Value::Array(sorted_ids(&considered))),
                 ("at", float(now_f)),
                 ("route", Value::Object(route.clone())),
             ])),

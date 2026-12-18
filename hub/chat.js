@@ -61,7 +61,8 @@ function proposalView(message, run) {
   const proposal = message.proposal;
   if (!proposal) return message.proposal_note ? h('p', { class: 'proposal-note muted small', text: message.proposal_note }) : null;
   const pending = pendingProposal(message);
-  const lines = proposalLines(proposal).map((line) => h('li', { class: line.stops ? 'stops' : '' }, line.stops ? icon('alert') : null, h('span', { text: line.text })));
+  const lines = proposalLines(proposal).map((line) => h('li', { class: line.stops ? 'stops' : '' }, line.stops ? icon('alert') : null, h('span', { text: line.text }),
+    line.quote ? h('blockquote', { class: 'proposal-quote small', text: line.quote }) : null));
   const card = run?.card_id && state.cards?.get ? state.cards.get(run.card_id) || null : null;
   const box = h('div', { class: 'proposal ' + (proposal.status || 'pending'), data: { proposal: proposal.id } },
     h('div', { class: 'proposal-head' }, icon(proposal.stops_running ? 'alert' : 'spark'), h('strong', { text: proposalHeading(proposal) })),
