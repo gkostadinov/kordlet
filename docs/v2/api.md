@@ -329,3 +329,42 @@ idles out (two hours) or is dropped as its caller's oldest.
 
 No tool approves, publishes, merges, deploys, deletes or changes a machine. An answer to a session's request carries the
 session in its payload, so it can never authorize one of Kordlet's own effects.
+
+### Card agents (AGENT-KORDLET-01)
+
+A project's `agent_kordlet_access` (`off`, the default; `read`; `read_message`), set with the project create or update
+(`POST /api/v1/projects[/<id>]`, accepted while the project has work) and listed with the project, gives the agent
+sessions of its cards Kordlet's own tools. A card's plan, implementation and review (a lead or repair turn runs as one
+of them) carry the access in their job (`kordlet_access`); a context-only answer, an evidence answer, a brainstorm, a
+model call, a test, a merge and a deploy never do, and a run without a card never does. Existing projects stay `off`;
+the setting lives in the project's definition, so it survives a handback to v1 and the flip back.
+
+For such a step the worker that runs it registers a participant with its own credential,
+`POST /api/v2/participants {label, job_id, ttl_s}`: the controller accepts it only from the worker running that step,
+only for a card's plan, implementation or review queued with the access, and only while the project still gives it.
+The participant holds the card's project alone, is bound to the step and its card (`participant.agent:
+{job_id, card_id, project, access}`), and the answer says how many messages wait for the card (`unread`). Every use
+checks the binding again: once the step ends or the project turns the access off, the token opens nothing, and a
+narrower access applies at once. The participant's MCP session lists and calls these tools alone; any other tool name
+is `Unknown tool`:
+
+| Tool | Access | Does |
+|---|---|---|
+| `board_cards {lane?, limit?}` | `read` | The project's cards: id, title, lane, run status, a short summary, target branch, dependencies, whether a step runs, and `merge: {state, target_branch, tested_head}` (`none`, `queued`, `running`, `done` or `failed`). |
+| `board_card {card_id}` | `read` | One card of the project: the same, its description, its plan's tasks (titles and dependencies, never their prompts), its latest run's steps with their short summaries, and its merge and publication state. |
+| `board_machines {}` | `read` | The machines that serve the project: name, system, online, and which of its cards each runs now; work of other projects is only counted. |
+| `message_send {card_id?, text, reply_to?}` | `read_message` | A message to the agent of another started card of the project, or an answer to one (`reply_to`; the recipient is the other card of that message). At most 2,000 characters, 30 per session and 40 per card an hour. |
+| `messages_inbox {limit?, include_sent?}` | `read_message` | The card's messages, newest first: those sent to it and the answers to those it sent, each with its id, sender card and title, `reply_to` and whether it was unread. Reading marks them read. |
+| `messages_wait {timeout_s?}` | `read_message` | Waits up to 60 s (30 by default) for a new message to the card and answers the unread ones. |
+
+No tool shows a transcript, a provider stream, another session's prompt, a credential, an attachment or another
+project, and none creates, moves, approves, merges, deploys or deletes a card, changes a machine or steers a card.
+A message is kept on both cards' runs as `role: system`, `kind: agent_message`, `source: agent` with
+`agent_message: {id, direction, from_card, from_title, to_card, to_title, reply_to, created_us}`, so both cards'
+chats show it. A card that never started has no run to hold a message, and is refused (`409`).
+
+`POST /api/v2/agent-messages/deliveries {job_id, wait_s?, undelivered?}` (the worker running the step) takes the
+messages to the step's card its agents have not read and that are at least 2 s old (a session waiting in
+`messages_wait` gets them first), each with the note its session gets (`framed`), and marks them read; it waits up to
+30 s for one. `undelivered` makes those unread again. The answer's `access` is `off` once the step may no longer take
+messages.

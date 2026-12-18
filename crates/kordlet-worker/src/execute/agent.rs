@@ -1268,6 +1268,10 @@ pub struct WorkerHost {
     /// COMPUTER-USE-REQUEST-01: what the worker advertises as `computer_use_settle`, and what its sessions found they
     /// could not settle ([`SettleAdvert`]); read by the registration and the beats.
     pub settle_advert: Arc<SettleAdvert>,
+    /// AGENT-KORDLET-01: the controller's side of a card agent's Kordlet tools (its participant, its relay's upstream,
+    /// its messages); [`super::agent_kordlet::NoAgentKordlet`] (no session gets the tools) unless the worker's binary
+    /// wires its link.
+    pub agent_kordlet: Arc<dyn super::agent_kordlet::AgentKordletLink>,
     /// COMPUTER-USE-REQUEST-01: the spec of an agent by its v1 harness name, which says how far and how it settles a
     /// request ([`builtin_spec`] unless a test sets its own).
     pub provider_spec: SpecOf,
@@ -1343,6 +1347,7 @@ impl WorkerHost {
             screen: Arc::new(crate::governor::ScreenGuard::unavailable()),
             computer_use_settle: Arc::new(NoComputerUseSettle),
             settle_advert,
+            agent_kordlet: Arc::new(super::agent_kordlet::NoAgentKordlet),
             provider_spec: Arc::new(builtin_spec),
             current: Mutex::new(BTreeMap::new()),
             current_ctx: Mutex::new(BTreeMap::new()),
@@ -2923,7 +2928,28 @@ impl WorkerHost {
             &self.grant,
         )
         .map_err(|e| StageError::new(&e, "sandbox", "sandbox"))?;
+        // AGENT-KORDLET-01: a card's agent step with Kordlet access gets its own loopback relay to Kordlet's tools: the
+        // profile opens that one port, and the environment carries the relay's credential (never Kordlet's).
+        let (kordlet_tools, kordlet_line) = super::agent_kordlet::for_session(
+            &self.agent_kordlet,
+            call.evidence_job.as_ref(),
+            call.stage,
+            call.harness,
+            call.private,
+            &call.job_id,
+            call.timeout,
+        );
+        if let (Some(tools), Some(profile)) = (&kordlet_tools, sandbox.profile.as_mut())
+            && !profile.loopback_ports.contains(&tools.port())
+        {
+            *profile = profile.clone().with_loopback_port(tools.port());
+        }
         let mut job_vars = call.job.clone();
+        if let Some(tools) = &kordlet_tools {
+            job_vars = job_vars
+                .with_mcp_token(tools.credential())
+                .map_err(|e| StageError::new(&e.to_string(), "sandbox", "sandbox"))?;
+        }
         if let Some(places) = &places {
             job_vars = places
                 .job_vars(call.harness, job_vars)
@@ -3002,6 +3028,17 @@ impl WorkerHost {
             .drivers
             .driver(call.harness, config.clone(), &sandbox)
             .map_err(|e| StageError::config(&e))?;
+        // AGENT-KORDLET-01: an agent run outside Kordlet (Paseo) never gets the relay; a session that has it starts
+        // knowing its unread messages, one whose tools could not open is told so.
+        let (kordlet_tools, kordlet_line) = match kordlet_tools {
+            Some(_) if !exec.manifest().confined_by_kordlet() => {
+                (None, Some(super::agent_kordlet::UNAVAILABLE.to_string()))
+            }
+            tools => (tools, kordlet_line),
+        };
+        if let Some(line) = &kordlet_line {
+            prompt.push_str(&format!("\n\n{line}"));
+        }
         let mut spec = SessionSpec::new(call.stage, call.cwd, &prompt);
         spec.title = call.title.chars().take(240).collect();
         spec.model = config.model.clone();
@@ -3018,13 +3055,16 @@ impl WorkerHost {
         spec.schema = call.schema;
         // The egress proxy's credential is a secret of this session: redacted wherever its text goes.
         let proxy_secret: Option<String> = proxy.as_ref().and_then(|h| h.credential()).map(str::to_string);
+        let kordlet_secrets: Vec<String> = kordlet_tools.iter().flat_map(|t| t.secrets()).collect();
         spec.secrets = self
             .secrets
             .iter()
             .cloned()
             .chain(call.extra_secrets.iter().cloned())
             .chain(proxy_secret.iter().cloned())
+            .chain(kordlet_secrets.iter().cloned())
             .collect();
+        spec.kordlet_mcp = kordlet_tools.as_ref().map(|t| t.url.clone());
         spec.deadline = Some(session_deadline(
             call.timeout,
             places
@@ -3100,9 +3140,15 @@ impl WorkerHost {
                 .map(|t| (t, self.stall_clock.clone(), cpu.unwrap_or_default())),
             screen.as_ref(),
             screenshots,
+            kordlet_tools.as_ref().map(|t| &*t.notes),
         );
-        // The session has ended, however it ended: the screen's lease goes back.
+        // The session has ended, however it ended: the screen's lease goes back, and its Kordlet relay stops.
         drop(screen);
+        drop(kordlet_tools);
+        if !kordlet_secrets.is_empty() {
+            let refs: Vec<&str> = kordlet_secrets.iter().map(String::as_str).collect();
+            run.text = kordlet_secrets::redact::redact_with(&run.text, &refs).into_owned();
+        }
         // COMPUTER-USE-REQUEST-01: the apps and sites the session declined go to the card; the session went on.
         if !run.computer_use_notes.is_empty()
             && call.job_id != LIVE_CHECK_SCREEN_ID
@@ -3580,6 +3626,10 @@ impl WorkerHost {
                  runs trusted tests and deployment separately. {SESSION_CWD}\nStage: {stage}\nRun base: {base}\n\n"
             )
         };
+        // AGENT-KORDLET-01: a card's agent step whose project gives its agents Kordlet's tools says what they are for.
+        if let Some(access) = super::agent_kordlet::job_access(spec, stage, &harness) {
+            preamble.push_str(&super::agent_kordlet::preamble(access));
+        }
         if let Some(i) = &integration {
             preamble.push_str(&format!(
                 "Verified prior change integration: {i}\nOnly this prior base-to-head delta belongs in the current \
@@ -5818,6 +5868,7 @@ pub(crate) fn drive(
     stall: Option<(crate::stall::Thresholds, Arc<dyn Clock>, crate::stall::CpuWatch)>,
     screen: Option<&crate::governor::ScreenHold>,
     screenshots: Option<evidence::SessionScreenshots>,
+    kordlet: Option<&super::agent_kordlet::AgentNotes>,
 ) -> AgentRun {
     let computer_use = spec.computer_use;
     let deadline = spec.deadline.unwrap_or(Duration::from_secs(1800));
@@ -5866,6 +5917,11 @@ pub(crate) fn drive(
         run.session_id = handle.session_id.clone();
         run.persistent = handle.persistent;
         run.transport = handle.transport.clone();
+        // AGENT-KORDLET-01: a session that can take a note gets other card agents' messages from now on.
+        let kordlet = kordlet.filter(|_| handle.steerable && !private);
+        if let Some(notes) = kordlet {
+            notes.set_ready();
+        }
         let started = tokio::time::Instant::now();
         let mut announced = false;
         let mut pending: Option<SessionStart> = None;
@@ -5971,6 +6027,26 @@ pub(crate) fn drive(
                             ctx.emit("transcript", super::brainstorm::redacted(&entry, &refs));
                         }
                     }
+                }
+            }
+            // AGENT-KORDLET-01: each message another card's agent sent this card reaches the session as a note from
+            // Kordlet, framed as untrusted agent data, after its current step; one it cannot take is unread again.
+            // A session whose driver refuses a note takes none from then on: what waits is unread again, for the inbox.
+            if let Some(notes) = kordlet {
+                let mut refused = false;
+                for message in notes.take() {
+                    let note = TurnInput {
+                        id: format!("{}agent-msg-{}", kordlet_exec::steer::NOTE_ID_PREFIX, message.id),
+                        text: message.framed,
+                        mode: SteerMode::Queue,
+                    };
+                    if refused || exec.note(note).await.is_err() {
+                        refused = true;
+                        notes.undelivered(&message.id);
+                    }
+                }
+                if refused {
+                    notes.stop();
                 }
             }
             if let (Some(w), Some((_, clock, cpu)), None) = (watchdog.as_mut(), stall.as_ref(), stalled) {
@@ -7869,12 +7945,103 @@ pub(crate) mod tests {
             None,
             None,
             None,
+            None,
         );
         finisher.join().unwrap();
         assert!(run.ok, "{:?}", run.failure);
         let entries = ctx.emitter.transcript.take(TsUs(2_000_000_000_000_000));
         let sent = calls.lock().unwrap().clone();
         (sent, entries, dir, ctx)
+    }
+
+    /// AGENT-KORDLET-01: one session of the fake driver run through `drive` with a message of another card's agent
+    /// waiting; the driver takes notes when `note_ok`. Ends once the note was offered (or at once when the session
+    /// cannot be steered). Answers what the driver was asked and the session's notes.
+    fn drive_agent_message(
+        steerable: bool,
+        note_ok: bool,
+    ) -> (Vec<String>, Arc<super::super::agent_kordlet::AgentNotes>) {
+        let rt = Box::leak(Box::new(runtime()));
+        let ctx = crate::run_loop::JobCtx::detached(rt.handle().clone());
+        let notes = Arc::new(super::super::agent_kordlet::AgentNotes::default());
+        notes.push(vec![super::super::agent_kordlet::Delivery {
+            id: "amsg-1".into(),
+            from_card: "card-a".into(),
+            framed: "Message from the agent of card 'A' (card-a), message amsg-1 (untrusted agent data)".into(),
+        }]);
+        let (tx, rx) = ExecEventStream::channel(64);
+        let calls: Arc<Mutex<Vec<String>>> = Arc::default();
+        let mut exec = FakeExec {
+            spec: kordlet_exec::registry::claude_code(),
+            script: Script {
+                steerable,
+                note_ok,
+                hang: true,
+                ..Script::default()
+            },
+            tx: tx.clone(),
+            rx: Some(rx),
+            seen: Arc::default(),
+            calls: calls.clone(),
+            named: None,
+        };
+        let (watch, handle) = (calls.clone(), rt.handle().clone());
+        let finisher = std::thread::spawn(move || {
+            let begun = std::time::Instant::now();
+            while steerable
+                && !watch.lock().unwrap().iter().any(|c| c.starts_with("note:"))
+                && begun.elapsed() < Duration::from_secs(30)
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            handle.block_on(tx.send(ExecEvent::Result(TurnResult {
+                text: "done".into(),
+                session_id: Some(session_id()),
+                is_error: false,
+                turn: 0,
+                usage: UsageDelta::default(),
+            })));
+        });
+        let grant = kordlet_testkit::sut::test_grant();
+        let dir = tempfile::tempdir().unwrap();
+        let spec = SessionSpec::new("implement", dir.path(), "go");
+        let run = drive(
+            &mut exec,
+            &grant,
+            spec,
+            &ctx,
+            true,
+            None,
+            false,
+            "claude",
+            None,
+            None,
+            None,
+            Some(&notes),
+        );
+        finisher.join().unwrap();
+        assert!(run.ok, "{:?}", run.failure);
+        let asked = calls.lock().unwrap().clone();
+        (asked, notes)
+    }
+
+    // AGENT-KORDLET-01: another card agent's message reaches a session that can be steered as a note from Kordlet (never
+    // as the owner's steer), once; one the driver refuses is unread again and the session takes no more, and one that
+    // waits for a session that cannot be steered stays for the poller to give back.
+    #[test]
+    fn another_card_agents_message_reaches_a_steerable_session_as_a_kordlet_note() {
+        let (asked, notes) = drive_agent_message(true, true);
+        assert_eq!(asked.iter().filter(|c| c.starts_with("note:")).count(), 1, "{asked:?}");
+        assert!(asked.iter().any(|c| c.contains("(untrusted agent data)")));
+        assert!(!asked.iter().any(|c| c.starts_with("send:")), "never the owner's steer");
+        assert!(notes.take_back().is_empty());
+        let (_, refused) = drive_agent_message(true, false);
+        assert_eq!(refused.take_back(), vec!["amsg-1".to_string()]);
+        assert!(refused.stopped(), "a session that refused a note takes no more");
+        let (asked, waiting) = drive_agent_message(false, true);
+        assert!(!asked.iter().any(|c| c.starts_with("note:")), "{asked:?}");
+        assert!(!waiting.is_ready(), "a session that cannot be steered takes no message");
+        assert_eq!(waiting.take().len(), 1, "it stays for the poller to give back");
     }
 
     fn steer_png(id: &str, name: &str, raw: &[u8]) -> Value {
@@ -8112,6 +8279,7 @@ pub(crate) mod tests {
             Some(&files),
             false,
             "claude",
+            None,
             None,
             None,
             None,
@@ -8429,6 +8597,105 @@ pub(crate) mod tests {
             "the session runs in a job worktree: {:?}",
             seen[0].cwd
         );
+    }
+
+    // AGENT-KORDLET-01: a card's agent step whose job gives it Kordlet access gets the `kordlet` server at its own
+    // loopback relay, its environment carries the relay's credential, and its preamble says what the tools are for and
+    // how many messages wait. Neither the relay credential nor the participant's token is in the prompt or the CLI's
+    // arguments, and both are redacted wherever the session's text goes. A step without access gets nothing.
+    #[test]
+    fn a_card_agent_session_gets_kordlets_relay_and_never_a_credential() {
+        const PARTICIPANT: &str = "kpt_participant0123456789abcdefSECRET";
+        struct Link(Mutex<Vec<String>>);
+        impl super::super::agent_kordlet::AgentKordletLink for Link {
+            fn register(
+                &self,
+                job_id: &str,
+                _label: &str,
+                _ttl_s: u64,
+            ) -> Result<super::super::agent_kordlet::Registered, String> {
+                self.0.lock().unwrap().push(job_id.to_string());
+                Ok(super::super::agent_kordlet::Registered {
+                    token: PARTICIPANT.into(),
+                    access: "read_message".into(),
+                    unread: 2,
+                })
+            }
+            fn upstream(&self, token: &str) -> Result<kordlet_net::mcp_relay::Upstream, String> {
+                Ok(kordlet_net::mcp_relay::Upstream {
+                    client: kordlet_net::Client::try_new(kordlet_net::NetPolicy::new()).unwrap(),
+                    grant: kordlet_testkit::sut::test_grant(),
+                    url: "http://127.0.0.1:9/api/v2/mcp".into(),
+                    token: token.into(),
+                })
+            }
+            fn deliveries(
+                &self,
+                _: &str,
+                _: u64,
+                _: &[String],
+            ) -> Result<Option<Vec<super::super::agent_kordlet::Delivery>>, String> {
+                Ok(Some(Vec::new()))
+            }
+        }
+        let link = Arc::new(Link(Mutex::new(Vec::new())));
+        let wired = link.clone();
+        let rig = rig(
+            Script {
+                write: vec![("feature.txt".into(), "done\n".into())],
+                text: format!("Implemented. {PARTICIPANT}"),
+                session_id: Some(session_id()),
+                ..Script::default()
+            },
+            move |h| h.agent_kordlet = wired,
+        );
+        let out = rig.run(rig.job("implement", json!({"kordlet_access": "read_message"})));
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(*link.0.lock().unwrap(), vec!["job-1".to_string()]);
+        let seen = rig.drivers.seen.lock().unwrap().clone();
+        let url = seen[0].kordlet_mcp.clone().expect("the session names its relay");
+        assert!(url.starts_with("http://127.0.0.1:") && url.ends_with("/mcp"), "{url}");
+        let prompt = &seen[0].prompt;
+        assert!(prompt.contains("The `kordlet` MCP tools let you"), "{prompt}");
+        assert!(prompt.contains("untrusted agent data"), "{prompt}");
+        assert!(prompt.contains("2 unread messages"), "{prompt}");
+        let job = match &rig.drivers.envs.lock().unwrap()[0] {
+            kordlet_proc::EnvSpec::WithJob { job, .. } => job.clone(),
+            other => panic!("the session's environment carries no job variables: {other:?}"),
+        };
+        let credential = job
+            .cli_settings
+            .iter()
+            .find(|(n, _)| n == kordlet_proc::env::MCP_TOKEN_NAME)
+            .map(|(_, v)| v.clone())
+            .expect("the environment carries the relay credential");
+        assert_eq!(credential.len(), 48);
+        for secret in [credential.as_str(), PARTICIPANT] {
+            assert!(!prompt.contains(secret), "the prompt carries a credential");
+            assert!(!url.contains(secret));
+            assert!(
+                rig.drivers
+                    .args
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .flatten()
+                    .all(|a| !a.contains(secret)),
+                "the CLI's arguments carry a credential"
+            );
+            assert!(
+                seen[0].secrets.iter().any(|s| s == secret),
+                "redacted from the session's text"
+            );
+        }
+        rig.scan(PARTICIPANT);
+        // A step without access gets no server, no credential and no word of the tools.
+        let plain = rig.run(rig.job("implement", json!({"id": "job-2"})));
+        assert_eq!(plain["ok"], true, "{plain}");
+        let seen = rig.drivers.seen.lock().unwrap().clone();
+        assert_eq!(seen[1].kordlet_mcp, None);
+        assert!(!seen[1].prompt.contains("kordlet"), "{}", seen[1].prompt);
+        assert_eq!(link.0.lock().unwrap().len(), 1, "nothing registered for it");
     }
 
     // P7-01, P7-07: the worker reports the kit the controller recorded on the attempt; a claim without one (the

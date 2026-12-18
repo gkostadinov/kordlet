@@ -331,6 +331,8 @@ struct Ctx {
     level_args: Vec<String>,
     /// The step may use Claude Code's own subagents (`SessionSpec::subagents_on`).
     subagents: bool,
+    /// AGENT-KORDLET-01: the session's relay URL to Kordlet's tools (`SessionSpec::kordlet_mcp_url`).
+    kordlet_mcp: Option<String>,
     /// Told the leader of each process the session starts (`ExecutorConfig::on_spawn`).
     on_spawn: crate::registry::SpawnObserver,
 }
@@ -1166,7 +1168,7 @@ impl Core {
 
     /// A steer from the owner (`send`), or with `note` a note from Kordlet (`note`): the latter only into a live
     /// stream-json session, where an interrupt does not end the process; on the per-turn transport it is refused and
-    /// nothing is interrupted.
+    /// nothing is interrupted. A note interrupts the turn only when it is sent as an interrupt.
     fn offer(&mut self, input: crate::contract::TurnInput, note: bool) -> Result<DeliveryAck, FailureCode> {
         if note && (self.transport != Transport::StreamJson || self.ended || self.feed_closed) {
             return Err(code(FailureClass::Policy, "scope_denied"));
@@ -1179,11 +1181,9 @@ impl Core {
                 .chars()
                 .take(crate::steer::STEER_INPUT_CHARS)
                 .collect(),
-            mode: if note {
-                crate::steer::SteerMode::Interrupt
-            } else {
-                input.mode
-            },
+            // A note keeps the mode it was sent with: the stall watchdog's interrupts the turn, another card agent's
+            // message (AGENT-KORDLET-01) waits for the next step of the turn.
+            mode: input.mode,
         };
         let ack = |delivery, turn| DeliveryAck {
             id: input.id.clone(),
@@ -1691,6 +1691,7 @@ impl Executor for ClaudeCli {
                     .map(|level| self.spec.computer_use.session_args(level))
                     .unwrap_or_default(),
                 subagents: spec.subagents_on(),
+                kordlet_mcp: spec.kordlet_mcp_url().map(str::to_string),
                 on_spawn: cfg.on_spawn.clone(),
             };
             // A resumed session continues the turn count of its provider session: it starts at turn 1.
@@ -2004,6 +2005,7 @@ fn argv_spec<'a>(ctx: &'a Ctx, session_id: Option<&'a str>, resume: Option<&'a s
         screen_off_flags: &ctx.cli.screen_off_flags,
         level_args: &ctx.level_args,
         subagents: ctx.subagents,
+        kordlet_mcp: ctx.kordlet_mcp.as_deref(),
     }
 }
 
@@ -2294,6 +2296,7 @@ mod kit_args_tests {
             screen_off_flags: &[],
             level_args: &[],
             subagents: true,
+            kordlet_mcp: None,
         })
         .unwrap()
     }

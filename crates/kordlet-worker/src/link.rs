@@ -232,6 +232,17 @@ impl HttpLink {
         }
     }
 
+    /// AGENT-KORDLET-01: what a card agent session's loopback relay forwards to: the controller's MCP endpoint, reached
+    /// with this link's client and grant, with the participant's `token` (never the worker's) as its bearer.
+    pub fn mcp_upstream(&self, token: &str) -> kordlet_net::mcp_relay::Upstream {
+        kordlet_net::mcp_relay::Upstream {
+            client: self.client.clone(),
+            grant: self.grant.clone(),
+            url: format!("{}/api/v2/mcp", self.base),
+            token: token.to_string(),
+        }
+    }
+
     fn send(&self, req: Result<Request, NetError>, timeout: Duration) -> Result<Value, ControllerError> {
         let req = req
             .and_then(|r| r.bearer(&self.token))

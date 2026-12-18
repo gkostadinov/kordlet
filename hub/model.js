@@ -833,6 +833,33 @@ export function ideaChipText(summary) {
   return [count, summary.branch || 'Idea'].filter(Boolean).join(' · ');
 }
 
+
+/** AGENT-KORDLET-01: the Kordlet access a project gives its cards' agents, as the project form offers it. */
+export const AGENT_KORDLET_ACCESS = [
+  ['off', 'Off'],
+  ['read', 'Read the board'],
+  ['read_message', 'Read the board and message other cards’ agents'],
+];
+
+/** AGENT-KORDLET-01: a project's card agents' access as the owner reads it ('Off' when the controller sent none). */
+export function agentAccessLabel(project) {
+  const value = project?.agent_kordlet_access || 'off';
+  return (AGENT_KORDLET_ACCESS.find(([id]) => id === value) || AGENT_KORDLET_ACCESS[0])[1];
+}
+
+/**
+ * AGENT-KORDLET-01: who sent a message between two cards' agents, as a card's chat shows it: the other card by its
+ * title, and whether it answers an earlier message. The text itself is the agent's untrusted data.
+ */
+export function agentMessageLabel(message) {
+  const meta = message?.agent_message || {};
+  const other = (title, id) => '“' + (title || id || 'another card') + '”';
+  const head = meta.direction === 'out'
+    ? 'This card’s agent → the agent of ' + other(meta.to_title, meta.to_card)
+    : 'The agent of ' + other(meta.from_title, meta.from_card) + ' → this card’s agent';
+  return head + (meta.reply_to ? ' · reply' : '');
+}
+
 /** Why a branch prefix is refused, or '' when it is valid (lowercase, digits and `._-/`, 1–32, ends with `/`). */
 export function branchPrefixProblem(value) {
   const prefix = String(value ?? '');

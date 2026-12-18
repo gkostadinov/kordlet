@@ -129,6 +129,12 @@ pub struct SessionSpec {
     /// transcript where its CLI has none for the stage ([`subagents_note`]). A brainstorm and a context-only answer
     /// never get them, whatever this says.
     pub subagents: bool,
+    /// AGENT-KORDLET-01: the URL of the session's own loopback relay to Kordlet's tools (`kordlet_net::mcp_relay`),
+    /// for a card's plan, implementation or review whose project gives its agents Kordlet access. The driver gives the
+    /// CLI one MCP server named [`KORDLET_MCP_SERVER`] at this URL, whose credential the CLI reads from
+    /// [`KORDLET_MCP_TOKEN_ENV`] (never in the argv). `None`, and always for a context-only answer, a brainstorm or a
+    /// follow-up answer: the argv is unchanged.
+    pub kordlet_mcp: Option<String>,
     /// The learning fields of the session (rule R9), filled by the caller with everything it knows and `Unknown`
     /// elsewhere. A driver emits it as `ExecEvent::SessionStarted` after filling what only it knows.
     pub start: SessionStart,
@@ -155,6 +161,7 @@ impl SessionSpec {
             computer_use: false,
             computer_use_request: None,
             subagents: true,
+            kordlet_mcp: None,
             start: unknown_start(),
         }
     }
@@ -182,6 +189,38 @@ impl SessionSpec {
     pub fn subagents_on(&self) -> bool {
         self.subagents && !matches!(self.stage.as_str(), "brainstorm" | "evidence_answer")
     }
+}
+
+/// AGENT-KORDLET-01: the name of the MCP server a card session gets for Kordlet's tools.
+pub const KORDLET_MCP_SERVER: &str = "kordlet";
+/// AGENT-KORDLET-01: the variable the session's CLI reads its relay credential from ([`kordlet_proc::env::MCP_TOKEN_NAME`]).
+pub const KORDLET_MCP_TOKEN_ENV: &str = kordlet_proc::env::MCP_TOKEN_NAME;
+/// AGENT-KORDLET-01: the stages whose session may get Kordlet's tools.
+pub const KORDLET_MCP_STAGES: [&str; 3] = ["plan", "implement", "review"];
+
+impl SessionSpec {
+    /// AGENT-KORDLET-01: the relay URL of a session that gets Kordlet's tools: only a plan, implementation or review
+    /// with [`SessionSpec::kordlet_mcp`] set to a plain loopback HTTP URL.
+    pub fn kordlet_mcp_url(&self) -> Option<&str> {
+        self.kordlet_mcp
+            .as_deref()
+            .filter(|_| KORDLET_MCP_STAGES.contains(&self.stage.as_str()))
+            .filter(|url| loopback_url(url))
+    }
+}
+
+/// Whether `url` is `http://127.0.0.1:<port>/<path>` with a plain path: what a relay URL is, and nothing a CLI would
+/// read another way.
+pub fn loopback_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://127.0.0.1:") else {
+        return false;
+    };
+    let (port, path) = rest.split_once('/').unwrap_or((rest, ""));
+    port.parse::<u16>().is_ok_and(|p| p > 0)
+        && path.len() <= 64
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_'))
 }
 
 /// The transcript note of a session that runs without subagents although its step allows them, because the CLI has
@@ -287,8 +326,9 @@ pub trait Executor: Send {
     fn start<'a>(&'a mut self, g: &'a LiveGrant, spec: SessionSpec) -> BoxFut<'a, Result<SessionHandle, FailureCode>>;
     fn send<'a>(&'a mut self, input: TurnInput) -> BoxFut<'a, Result<DeliveryAck, FailureCode>>;
     fn interrupt<'a>(&'a mut self, mode: InterruptMode) -> BoxFut<'a, Result<(), FailureCode>>;
-    /// A note from Kordlet itself into the running session (the stall watchdog's "continue"). It interrupts the
-    /// running turn and is delivered after it in the same process, as Kordlet's
+    /// A note from Kordlet itself into the running session (the stall watchdog's "continue", or another card agent's
+    /// message, AGENT-KORDLET-01). Sent as an interrupt it interrupts the running turn and is delivered after it in the
+    /// same process; sent to queue it is delivered as a queued steer is. Either way it is Kordlet's
     /// ([`crate::steer::Steering::offer_note`]): never the owner's words, never counted against the owner's steering
     /// turns. Refused, with nothing interrupted, where it cannot reach the live session without ending its process
     /// (a per-turn transport, where an interrupt cancels the process), on a stage that cannot be steered, after the

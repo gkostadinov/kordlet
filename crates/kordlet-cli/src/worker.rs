@@ -1055,6 +1055,9 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
             transport: http.clone(),
             worker_id: cfg.id.clone(),
         });
+        // AGENT-KORDLET-01: a card agent step's Kordlet tools: its participant registered with this worker's own
+        // credential, its relay forwarding over the same link, its messages taken for its session.
+        host.agent_kordlet = Arc::new(kordlet_worker::execute::agent_kordlet::AgentKordletHttp { http: http.clone() });
     }
     if !imported {
         // A native enrollment is confined by Kordlet's own OS profile, so the node first shows it can apply one. The

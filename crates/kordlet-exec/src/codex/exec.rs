@@ -397,7 +397,9 @@ impl CodexCore {
         let steer = Steer {
             id: input.id.clone(),
             text: input.text.trim().chars().take(STEER_INPUT_CHARS).collect(),
-            mode: if note { SteerMode::Interrupt } else { input.mode },
+            // A note keeps the mode it was sent with: the stall watchdog's interrupts the turn, another card agent's
+            // message (AGENT-KORDLET-01) is steered into the running turn.
+            mode: input.mode,
         };
         let ack = |delivery, turn| DeliveryAck {
             id: input.id.clone(),
@@ -538,6 +540,8 @@ struct Ctx {
     subagents: bool,
     /// The multi-agent features the installed CLI lists (`probe::listed_features`).
     subagent_features: Vec<String>,
+    /// AGENT-KORDLET-01: the session's relay URL to Kordlet's tools (`SessionSpec::kordlet_mcp_url`).
+    kordlet_mcp: Option<String>,
     stage: String,
     prompt: String,
     model: Option<String>,
@@ -568,6 +572,7 @@ fn build_exec(ctx: &Ctx, resume: Option<&str>) -> Result<Vec<String>, FailureCod
         level_args: &ctx.level_args,
         subagents: ctx.subagents,
         subagent_features: &ctx.subagent_features,
+        kordlet_mcp: ctx.kordlet_mcp.as_deref(),
     })
     .map_err(|_| code(FailureClass::Env, "preflight_failed"))
 }
@@ -604,13 +609,17 @@ fn supervise(core: &Arc<Mutex<CodexCore>>, ctx: &Ctx, emit: &Emitter, map: &dyn 
         let built = {
             let mut c = lock(core);
             let flags = match transport {
-                Transport::AppServer => Ok(argv::app_server(
-                    &ctx.cli,
-                    ctx.computer_use,
-                    Some(&ctx.screen_features),
-                    &ctx.level_args,
-                    &argv::subagent_flags(ctx.subagents, &ctx.subagent_features, &[]),
-                )),
+                Transport::AppServer => {
+                    let mut flags = argv::app_server(
+                        &ctx.cli,
+                        ctx.computer_use,
+                        Some(&ctx.screen_features),
+                        &ctx.level_args,
+                        &argv::subagent_flags(ctx.subagents, &ctx.subagent_features, &[]),
+                    );
+                    flags.extend(argv::kordlet_mcp_flags(&ctx.stage, ctx.kordlet_mcp.as_deref()));
+                    Ok(flags)
+                }
                 Transport::Exec => build_exec(ctx, resume.as_deref()),
             };
             let made = flags.and_then(|flags| {
@@ -1001,6 +1010,7 @@ impl<K: Kind> Executor for CodexDriver<K> {
                 level_args,
                 subagents,
                 subagent_features,
+                kordlet_mcp: spec.kordlet_mcp_url().map(str::to_string),
                 stage: stage.clone(),
                 prompt: spec.prompt.clone(),
                 model: model.clone(),

@@ -520,11 +520,24 @@ async fn run(
         if m.get("method").is_none() && (m.get("result").is_some() || m.get("error").is_some()) {
             continue;
         }
-        match entry.session.step(m, super::tools_v2::tools()) {
+        // AGENT-KORDLET-01: a card agent's session lists and calls the card agent's tools alone.
+        let agent = match &actor {
+            super::tools_v2::Actor::Participant(p) => p.agent.as_ref().map(|a| (p.clone(), a.access.clone())),
+            super::tools_v2::Actor::Registrar(_) => None,
+        };
+        let tools = match &agent {
+            Some((_, access)) => super::card_agent::tools(access),
+            None => super::tools_v2::tools(),
+        };
+        match entry.session.step(m, tools) {
             Step::Answer(Some(a)) => answers.push(a),
             Step::Answer(None) => {}
             Step::Call { id: rpc_id, name, args } => {
-                let answer = match super::tools_v2::call(&state, &mut actor, &name, &args).await {
+                let outcome = match &agent {
+                    Some((p, _)) => super::card_agent::call(&state, p, &name, &args).await,
+                    None => super::tools_v2::call(&state, &mut actor, &name, &args).await,
+                };
+                let answer = match outcome {
                     Err(text) => error(rpc_id, -32602, &text.chars().take(200).collect::<String>()),
                     Ok(outcome) => Session::finish(rpc_id, outcome, &[]),
                 };

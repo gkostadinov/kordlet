@@ -295,6 +295,7 @@ async fn register(state: &AppState, actor: &mut Actor, args: &Map<String, Value>
             .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()),
         card_id: s(args, "card_id").map(str::to_string),
         ttl_s: None,
+        job_id: None,
     };
     let registrar = registrar.clone();
     // The owner names no machine of its own: a session it registers runs where the owner's client runs.

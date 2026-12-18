@@ -1362,6 +1362,7 @@ cat >/dev/null
                 level_args: &[],
                 screen_off_flags: &screen_off,
                 subagents: true,
+                kordlet_mcp: None,
             };
             let provider = build(&mk(SandboxLayer::ProviderTool)).unwrap();
             let os = build(&mk(SandboxLayer::KordletOs)).unwrap();

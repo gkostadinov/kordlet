@@ -86,6 +86,9 @@ pub enum Cmd {
         job_id: String,
         notes: Vec<(String, String)>,
     },
+    /// AGENT-KORDLET-01: a running card agent's message to another card's agent of the same project (the participant
+    /// route of `kordlet-api`); agent data, never the owner's word.
+    AgentMessage(crate::agent_messages::Send),
 }
 
 /// Replies of the `card` family.
@@ -139,6 +142,7 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
         }
         Cmd::ComputerUseDecided { approval_id } => crate::board::card::computer_use_decided(ctx, &approval_id),
         Cmd::ComputerUseAppDecided { approval_id } => crate::board::card::computer_use_app_decided(ctx, &approval_id),
+        Cmd::AgentMessage(send) => crate::agent_messages::send(ctx, &send),
         Cmd::NoteComputerUse {
             worker_id,
             job_id,

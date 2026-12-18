@@ -7,6 +7,7 @@ pub mod client;
 pub mod grant;
 pub mod ipc;
 pub mod listen;
+pub mod mcp_relay;
 pub mod policy;
 pub mod proxy;
 pub mod sse;

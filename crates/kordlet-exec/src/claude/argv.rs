@@ -205,7 +205,22 @@ pub struct ArgvSpec<'a> {
     /// The step may use Claude Code's own subagents (`SessionSpec::subagents_on`): a plan or a review gets
     /// `Task` in its read-only tools ([`read_only_tools`]); off, every stage that has `Task` loses it.
     pub subagents: bool,
+    /// AGENT-KORDLET-01: the session's relay URL (`SessionSpec::kordlet_mcp_url`): a plan, implementation or review
+    /// gets Kordlet's MCP server alone ([`kordlet_mcp_config`]) and may call its tools; `None` leaves the argv as it was.
+    pub kordlet_mcp: Option<&'a str>,
 }
+
+/// AGENT-KORDLET-01: the `--mcp-config` of a session that gets Kordlet's tools: one HTTP server named `kordlet` at the
+/// session's loopback relay, whose bearer Claude Code reads from the session's environment (`${KORDLET_MCP_TOKEN}`),
+/// so the credential is never in the argv.
+pub fn kordlet_mcp_config(url: &str) -> String {
+    serde_json::json!({"mcpServers": {crate::contract::KORDLET_MCP_SERVER: {"type": "http", "url": url,
+        "headers": {"Authorization": format!("Bearer ${{{}}}", crate::contract::KORDLET_MCP_TOKEN_ENV)}}}})
+    .to_string()
+}
+
+/// AGENT-KORDLET-01: the permission rule that lets a session call every tool of Kordlet's server.
+pub const KORDLET_MCP_TOOLS: &str = "mcp__kordlet";
 
 /// Claude Code's subagent tool (`Task`; 2.1.x also takes `Agent` for it in `--tools`).
 pub const SUBAGENT_TOOL: &str = "Task";
@@ -308,6 +323,11 @@ pub fn build(spec: &ArgvSpec<'_>) -> Result<Vec<String>, ArgvError> {
         argv.extend(["--permission-prompt-tool".into(), "stdio".into()]);
     }
     let isolated = ["--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}"];
+    // AGENT-KORDLET-01: only a plan, implementation or review takes Kordlet's tools, at a loopback relay.
+    let kordlet = spec
+        .kordlet_mcp
+        .filter(|url| crate::contract::KORDLET_MCP_STAGES.contains(&stage) && crate::contract::loopback_url(url));
+    let mut kordlet_allowed = false;
     let hardened = ["--safe-mode", "--restricted", "--no-chrome", "--disable-slash-commands"];
     if stage == "evidence_answer" {
         argv.extend(["--tools".into(), String::new()]);
@@ -318,7 +338,14 @@ pub fn build(spec: &ArgvSpec<'_>) -> Result<Vec<String>, ArgvError> {
         // On a machine in bypass mode a plan, review or answer gets every tool; a brainstorm keeps its isolation.
         if mode != SandboxMode::Bypass || stage == "brainstorm" {
             let tools = read_only_tools(stage, spec.subagents);
-            argv.extend(["--tools".into(), tools.clone(), "--allowedTools".into(), tools]);
+            let allowed = match kordlet {
+                Some(_) => {
+                    kordlet_allowed = true;
+                    format!("{tools},{KORDLET_MCP_TOOLS}")
+                }
+                None => tools.clone(),
+            };
+            argv.extend(["--tools".into(), tools, "--allowedTools".into(), allowed]);
         } else if !spec.subagents {
             argv.extend(["--disallowedTools".into(), SUBAGENT_TOOL.into()]);
         }
@@ -338,6 +365,18 @@ pub fn build(spec: &ArgvSpec<'_>) -> Result<Vec<String>, ArgvError> {
     } else if !spec.subagents {
         // A writing stage has every tool; a step that may not use subagents loses only `Task`.
         argv.extend(["--disallowedTools".into(), SUBAGENT_TOOL.into()]);
+    }
+    if let Some(url) = kordlet {
+        // The session's MCP servers are exactly Kordlet's: a repository's own server list is not read, so no other
+        // server can take the name.
+        argv.extend([
+            "--strict-mcp-config".into(),
+            "--mcp-config".into(),
+            kordlet_mcp_config(url),
+        ]);
+        if !kordlet_allowed {
+            argv.extend(["--allowedTools".into(), KORDLET_MCP_TOOLS.into()]);
+        }
     }
     if !spec.computer_use {
         // A context-only answer's and a brainstorm's hardened flags carry them already: none is passed twice.
@@ -408,6 +447,7 @@ mod tests {
             screen_off_flags: &SCREEN_OFF,
             level_args: &[],
             subagents: true,
+            kordlet_mcp: None,
         }
     }
 
@@ -503,6 +543,86 @@ mod tests {
     // IDEAS-01: a plan and a review get Claude Code's own subagents (`Task`) beside their read-only tools, which bind
     // the subagents too; a writing stage has them already. A step whose `subagents` is off loses `Task` everywhere,
     // and a brainstorm and a context-only answer never get it.
+    // AGENT-KORDLET-01: with a relay a plan, implementation or review gets Kordlet's server alone and may call its
+    // tools, the bearer read from the environment (no credential in the argv); without one every argv is unchanged,
+    // and a context-only answer, a brainstorm or a follow-up answer never gets it.
+    #[test]
+    fn a_card_session_gets_kordlets_server_only_with_a_relay_and_never_in_an_answer() {
+        let url = "http://127.0.0.1:41234/mcp";
+        let with = |stage, sandbox| ArgvSpec {
+            sandbox,
+            kordlet_mcp: Some(url),
+            ..spec(stage)
+        };
+        let config = kordlet_mcp_config(url);
+        let parsed: Value = serde_json::from_str(&config).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({"mcpServers": {"kordlet": {"type": "http", "url": url,
+                "headers": {"Authorization": "Bearer ${KORDLET_MCP_TOKEN}"}}}})
+        );
+        for (stage, sandbox) in [
+            ("plan", SandboxMode::ReadOnly),
+            ("review", SandboxMode::ReadOnly),
+            ("implement", SandboxMode::WorkspaceWrite),
+            ("implement", SandboxMode::Bypass),
+        ] {
+            let argv = build(&with(stage, sandbox)).unwrap();
+            let at = argv.iter().position(|a| a == "--mcp-config").expect(stage);
+            assert_eq!(argv[at - 1], "--strict-mcp-config", "{stage}");
+            assert_eq!(argv[at + 1], config, "{stage}");
+            let allowed: Vec<&String> = argv
+                .windows(2)
+                .filter(|w| w[0] == "--allowedTools")
+                .map(|w| &w[1])
+                .collect();
+            assert_eq!(allowed.len(), 1, "{stage}: {argv:?}");
+            assert!(allowed[0].split(',').any(|t| t == KORDLET_MCP_TOOLS), "{stage}");
+            let off = build(&ArgvSpec { sandbox, ..spec(stage) }).unwrap();
+            assert!(
+                !off.iter().any(|a| a.contains("kordlet") || a == "--mcp-config"),
+                "{stage}"
+            );
+            let mut stripped = argv.clone();
+            stripped.retain(|a| a != "--strict-mcp-config" && *a != config);
+            if let Some(i) = stripped.iter().position(|a| a == "--mcp-config") {
+                stripped.remove(i);
+            }
+            let mut plain = off.clone();
+            plain.retain(|a| a != "--allowedTools" && a != KORDLET_MCP_TOOLS);
+            stripped.retain(|a| a != "--allowedTools" && a != KORDLET_MCP_TOOLS);
+            let tools_on: Vec<String> = stripped
+                .iter()
+                .map(|a| a.replace(&format!(",{KORDLET_MCP_TOOLS}"), ""))
+                .collect();
+            assert_eq!(tools_on, plain, "{stage}: the rest of the argv is unchanged");
+        }
+        // A plan's read-only tools stay its own; Kordlet's are allowed beside them.
+        let plan = build(&with("plan", SandboxMode::ReadOnly)).unwrap();
+        let tools = plan.windows(2).find(|w| w[0] == "--tools").map(|w| w[1].clone());
+        assert_eq!(tools.as_deref(), Some("Read,Grep,Glob,Task"));
+        for stage in ["evidence_answer", "brainstorm", "answer"] {
+            let argv = build(&with(stage, SandboxMode::ReadOnly)).unwrap();
+            assert!(
+                !argv.iter().any(|a| a.contains("kordlet") || a.contains("KORDLET")),
+                "{stage}: {argv:?}"
+            );
+        }
+        // Only a loopback relay URL is taken.
+        for bad in [
+            "https://controller.example/api/v2/mcp",
+            "http://127.0.0.1:0/mcp",
+            "http://localhost:1/mcp",
+        ] {
+            let argv = build(&ArgvSpec {
+                kordlet_mcp: Some(bad),
+                ..spec("implement")
+            })
+            .unwrap();
+            assert!(!argv.iter().any(|a| a == "--mcp-config"), "{bad}");
+        }
+    }
+
     #[test]
     fn subagents_follow_the_step_and_never_reach_an_isolated_stage() {
         let tools = |argv: &[String]| argv.windows(2).find(|w| w[0] == "--tools").map(|w| w[1].clone());
@@ -748,6 +868,7 @@ mod tests {
             screen_off_flags: &SCREEN_OFF,
             level_args: &[],
             subagents: true,
+            kordlet_mcp: None,
         };
         let has = |argv: &[String]| argv.windows(2).any(|w| w == ["--permission-prompt-tool", "stdio"]);
         assert!(has(&build(&spec("implement", Transport::StreamJson)).unwrap()));

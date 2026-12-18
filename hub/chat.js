@@ -6,6 +6,7 @@ import { h, icon, markdown, spinner, elapsed, fmtClock, harnessLabel, toDate } f
 import { state, on, openTranscript, workerMachine } from './store.js';
 import { discardPending, sendMessage, decideApproval, applyProposal, dismissProposal } from './actions.js';
 import { pendingProposal, proposalLines, proposalHeading, proposalStatusText, proposalWarning } from './proposals.js';
+import { agentMessageLabel } from './model.js';
 
 const SOURCE_LABEL = {
   controller_live: 'Live status', controller_evidence: 'From recorded evidence', controller: 'Kordlet', agent_evidence: 'Agent answer',
@@ -102,6 +103,15 @@ export function messageView(message, run, cleanups) {
   if (message.role === 'assistant' && ['queued', 'running', 'preparing', 'responding'].includes(message.status) && message.job_id) {
     const job = run?.jobs?.find((item) => item.id === message.job_id) || null;
     return thinkingBubble(job, cleanups, message.text && message.status !== 'queued' ? message.text : '');
+  }
+  // AGENT-KORDLET-01: a message between two cards' agents shows who wrote it to whom; its text is the agent's own,
+  // untrusted, so it is shown as plain text.
+  if (message.kind === 'agent_message') {
+    return h('div', { class: 'msg notice agent-message', data: { id: message.id } }, icon('spark'),
+      h('div', { class: 'msg-notice-body' },
+        h('div', { class: 'msg-meta' }, h('span', { class: 'msg-who', text: agentMessageLabel(message) }), h('span', { class: 'chip xs', text: 'Agent data' })),
+        h('div', { class: 'msg-text', text: message.text || '' })),
+      time(message.created_at));
   }
   const statusUpdate = message.role === 'assistant' && !message.in_reply_to && !message.source;
   if (statusUpdate || message.role === 'system') {

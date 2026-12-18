@@ -980,6 +980,15 @@ pub fn job(
     if !matches!(stage, "merge" | "deploy") && !subagents_allowed(ctx.view, &run.cur, &p) {
         doc.insert("subagents".into(), Value::Bool(false));
     }
+    // AGENT-KORDLET-01: a plan, implementation or review of a card whose project gives its agents Kordlet's tools says
+    // which access its session gets (the worker serves them only to such a step, and the controller checks the
+    // project's current access on every call). An evidence answer and every other step stay as they were.
+    if AGENT_KORDLET_STAGES.contains(&stage) && !opts.evidence_only && !run.str("card_id").is_empty() {
+        let access = crate::projects::agent_kordlet_access(&p);
+        if access != "off" {
+            doc.insert(AGENT_KORDLET_STEP_KEY.into(), json!(access));
+        }
+    }
     let mut row = Row::new(step::KIND, doc);
     row.put(out);
     event(
@@ -990,6 +999,11 @@ pub fn job(
     );
     Ok(row)
 }
+
+/// AGENT-KORDLET-01: the stages whose agent session may get Kordlet's tools: the card's plan, implementation and review.
+pub const AGENT_KORDLET_STAGES: [&str; 3] = ["plan", "implement", "review"];
+/// AGENT-KORDLET-01: the step field that carries the access its session gets (`read` or `read_message`).
+pub const AGENT_KORDLET_STEP_KEY: &str = "kordlet_access";
 
 /// `body.get(key, default)`.
 fn body_get(body: &Map<String, Value>, key: &str, default: Value) -> Value {
@@ -4774,6 +4788,59 @@ mod tests {
             assert_eq!(prompt.contains(PLAN_TITLE_NOTE), asked, "{source:?}: {prompt}");
             assert!(prompt.contains("Return ONLY JSON with summary and tasks."), "{prompt}");
         }
+    }
+
+    // AGENT-KORDLET-01: a card's plan and implementation carry the project's agent access when it is on; a project with
+    // it off, or a run of no card, leaves its steps without the field.
+    #[test]
+    fn a_cards_agent_steps_carry_the_projects_agent_kordlet_access() {
+        let mut world = World::new();
+        let off = submit_lane(&mut world, kordlet_types::Flags::default(), false);
+        assert!(
+            world
+                .step_of(&off, "plan")
+                .to_v1()
+                .get(AGENT_KORDLET_STEP_KEY)
+                .is_none()
+        );
+        world
+            .project_mut()
+            .insert(crate::projects::AGENT_KORDLET_ACCESS_KEY.into(), json!("read_message"));
+        let lane = json!({"card_id": "card-1", "assignee": {"harness": "codex"}, "autopilot": true});
+        let body = json!({"project": "demo", "idea": "Route me", "idempotency_key": "lane-2",
+            "brain_harness": "codex", "source": "kanban:card-1"});
+        let decision = world
+            .decide(Command::Run(RunCmd::Submit {
+                body: body.as_object().cloned().unwrap(),
+                terminal_permissions: None,
+                lane_context: Some(lane),
+            }))
+            .unwrap();
+        let on = match decision.reply {
+            Reply::V1(run) => run["id"].as_str().unwrap().to_string(),
+            other => panic!("unexpected reply {other:?}"),
+        };
+        assert_eq!(
+            world.step_of(&on, "plan").to_v1()[AGENT_KORDLET_STEP_KEY],
+            json!("read_message")
+        );
+        world.plan(&on, one_task());
+        assert_eq!(
+            world.step_of(&on, "implement").to_v1()[AGENT_KORDLET_STEP_KEY],
+            json!("read_message")
+        );
+        // A run of no card has no card to scope the tools to.
+        let cardless = world.submit(json!({"idempotency_key": "three"})).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            world
+                .step_of(&cardless, "plan")
+                .to_v1()
+                .get(AGENT_KORDLET_STEP_KEY)
+                .is_none()
+        );
     }
 
     // COMPUTER-USE-REQUEST-01: a lane run carries its card's request in force (only its level, apps and sites) and

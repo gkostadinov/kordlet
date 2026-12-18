@@ -1,6 +1,7 @@
 //! Execute modules.
 
 pub mod agent;
+pub mod agent_kordlet;
 pub mod archive;
 pub mod brainstorm;
 pub mod capture;

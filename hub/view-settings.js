@@ -9,7 +9,7 @@ import { confirmDeleteProject } from './dialogs.js';
 import { devicesPanel } from './auth.js';
 import { needsSetup } from './composer.js';
 import { notificationsControl } from './notifications.js';
-import { branchPrefixProblem } from './model.js';
+import { branchPrefixProblem, AGENT_KORDLET_ACCESS, agentAccessLabel } from './model.js';
 
 const PUBLICATION = {
   idea_branch: ['One branch and one pull request per plan', 'Cards of one plan merge into a shared branch; when all are done the whole branch is tested and reviewed and one pull request goes into the target. A task made on its own is a plan of one.'],
@@ -91,6 +91,8 @@ export function projectPayload(existing, form, initialAllowed, publication) {
   if (!existing || form.auto_install_dependencies !== (existing.auto_install_dependencies !== false)) payload.auto_install_dependencies = form.auto_install_dependencies;
   if (!existing || !sameSet(form.worker_ids, existing.selected_workers || [])) payload.worker_ids = form.worker_ids;
   if (!sameSet(form.allowed_harnesses, initialAllowed)) payload.allowed_harnesses = form.allowed_harnesses;
+  // AGENT-KORDLET-01: sent only when the owner changed it (a new project starts off unless the owner chose otherwise).
+  if (form.agent_kordlet_access && form.agent_kordlet_access !== (existing?.agent_kordlet_access || 'off')) payload.agent_kordlet_access = form.agent_kordlet_access;
   // The step time limits are set on an existing project only, each when the owner changed it.
   if (existing) {
     for (const key of ['implement_timeout_s', 'timeout_s']) {
@@ -231,6 +233,7 @@ export function mount(root, route, { setTitle }) {
               ...mergeRows(project),
               project.test_command ? [h('dt', { text: 'Checks' }), h('dd', null, h('pre', { class: 'tx-pre compact', text: project.test_command }))] : null,
               limitsText(project) ? [h('dt', { text: 'Time limits' }), h('dd', { text: limitsText(project) })] : null,
+              project.agent_kordlet_access && project.agent_kordlet_access !== 'off' ? [h('dt', { text: 'Card agents' }), h('dd', { text: agentAccessLabel(project) })] : null,
               project.selected_workers?.length ? [h('dt', { text: 'Machines' }), h('dd', null, project.selected_workers.map((id) => chip(state.nodes.list.find((n) => n.id === id)?.machine || id, 'chip-machine')))] : null));
           return panel;
         })) : emptyState('No projects yet', 'Add a GitHub repository to start giving the swarm work.'));
@@ -305,6 +308,10 @@ export function mount(root, route, { setTitle }) {
     const autoFixField = h('label', { class: 'check' }, autoFix, h('span', { text: 'Auto-fix failing checks of pull requests' }));
     const subagents = h('input', { type: 'checkbox', checked: initialSettings.subagents });
     const subagentsField = h('label', { class: 'check' }, subagents, h('span', { text: 'Let each step use its agent’s own subagents' }));
+    // AGENT-KORDLET-01: what a card's agent may do with Kordlet's own tools while its step runs.
+    const agentAccess = h('select', { class: 'select' }, AGENT_KORDLET_ACCESS.map(([id, label]) => h('option', { value: id, text: label })));
+    agentAccess.value = existing?.agent_kordlet_access || 'off';
+    const agentAccessField = h('label', { class: 'field' }, h('span', { class: 'field-label', text: 'Card agents’ Kordlet access' }), agentAccess, h('p', { class: 'muted small', text: 'Lets the agent of each card’s plan, implementation and review read this project’s board and machines, and with messaging talk with the agents of its other cards (each card’s chat shows every message). They never move, merge or change cards or machines, and never see credentials, transcripts or other projects.' }));
     const syncIdea = () => {
       prefixField.hidden = autoMergeField.hidden = publication.value !== 'idea_branch';
       autoFixField.hidden = publication.value === 'verify';
@@ -385,7 +392,7 @@ export function mount(root, route, { setTitle }) {
       h('label', { class: 'check' }, install, h('span', { text: 'Install dependencies automatically before checks' })),
       limitsField,
       field('When a task is done', publication, publicationNote),
-      prefixField, autoMergeField, autoFixField, subagentsField,
+      prefixField, autoMergeField, autoFixField, subagentsField, agentAccessField,
       publisherField,
       existing && mergeRows(existing).length ? h('div', { class: 'field' }, h('span', { class: 'field-label', text: 'Where tasks merge' }),
         h('dl', { class: 'kv compact' }, mergeRows(existing)),
@@ -411,7 +418,7 @@ export function mount(root, route, { setTitle }) {
       const named = existing && publication.value !== 'verify' ? newBranchNames(newBranches.value) : [];
       const publicationBody = withNewBranches(publicationPayload({ existing, mode: publication.value, initialMode, publisher: publisher.value, initialPublisher, settings, initialSettings }), named);
       const payload = projectPayload(existing, { name: name.value.trim(), github_repo: repo.value.trim(), planner_harness: lead.value, test_command: checks.value.trim(),
-        auto_install_dependencies: install.checked, worker_ids: tickedWorkers(), allowed_harnesses: allowedNow(),
+        auto_install_dependencies: install.checked, worker_ids: tickedWorkers(), allowed_harnesses: allowedNow(), agent_kordlet_access: agentAccess.value,
         implement_timeout_s: implementLimit, timeout_s: otherLimit }, initialAllowed, publicationBody);
       save.disabled = true; error.textContent = '';
       try {

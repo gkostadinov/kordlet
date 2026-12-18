@@ -50,7 +50,7 @@ use crate::worker_reg::HARNESSES;
 /// The agents a managed project allows when the owner names none: v1's two.
 const DEFAULT_ALLOWED: [&str; 2] = ["codex", "claude"];
 const LEAD_ERROR: &str = "Choose Codex, Claude, OMP or Paseo as lead";
-const CREATE_KEYS: [&str; 9] = [
+const CREATE_KEYS: [&str; 10] = [
     "github_repo",
     "name",
     "planner_harness",
@@ -60,8 +60,9 @@ const CREATE_KEYS: [&str; 9] = [
     "idempotency_key",
     "auto_install_dependencies",
     "publication",
+    AGENT_KORDLET_ACCESS_KEY,
 ];
-const EDIT_KEYS: [&str; 11] = [
+const EDIT_KEYS: [&str; 12] = [
     "name",
     "planner_harness",
     "allowed_harnesses",
@@ -73,7 +74,31 @@ const EDIT_KEYS: [&str; 11] = [
     "direct_push",
     "timeout_s",
     "implement_timeout_s",
+    AGENT_KORDLET_ACCESS_KEY,
 ];
+
+/// AGENT-KORDLET-01: the project setting that says what its cards' agent sessions may do with Kordlet's own tools.
+pub const AGENT_KORDLET_ACCESS_KEY: &str = "agent_kordlet_access";
+/// AGENT-KORDLET-01: the values of [`AGENT_KORDLET_ACCESS_KEY`]: `off` (the default: a session gets no Kordlet tools),
+/// `read` (it reads its project's board and machines) and `read_message` (it also messages its project's other cards'
+/// agents).
+pub const AGENT_KORDLET_ACCESS: [&str; 3] = ["off", "read", "read_message"];
+
+/// AGENT-KORDLET-01: a project definition's agent access, `off` when it names none or one this build does not know.
+pub fn agent_kordlet_access(project: &Value) -> &'static str {
+    let named = project.get(AGENT_KORDLET_ACCESS_KEY).and_then(Value::as_str);
+    AGENT_KORDLET_ACCESS
+        .into_iter()
+        .find(|a| Some(*a) == named)
+        .unwrap_or("off")
+}
+
+fn agent_access_choice(value: &Value) -> Result<&'static str, Rejection> {
+    AGENT_KORDLET_ACCESS
+        .into_iter()
+        .find(|a| value.as_str() == Some(*a))
+        .ok_or_else(|| invalid("Card agents' Kordlet access must be off, read or read_message"))
+}
 
 /// The step time limits an owner may set on a managed project, in seconds: `timeout_s` for plan, test, review and the
 /// other stages, `implement_timeout_s` for implementation. A step keeps the limit it was created with, so a new limit
@@ -2006,6 +2031,10 @@ pub fn public(view: &dyn View, config: &Config, now: TsUs, project_id: &str, pro
         json!({"timeout_s": limit("plan"), "implement_timeout_s": limit("implement")}),
     );
     out.insert(
+        AGENT_KORDLET_ACCESS_KEY.to_string(),
+        json!(agent_kordlet_access(project)),
+    );
+    out.insert(
         "readiness".to_string(),
         json!({"status": status, "message": message, "workers": details}),
     );
@@ -3195,6 +3224,10 @@ pub fn create(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Decision, 
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(invalid("Automatic dependency setup must be boolean")),
     };
+    let agent_access = body
+        .get(AGENT_KORDLET_ACCESS_KEY)
+        .map(agent_access_choice)
+        .transpose()?;
     let project_id = project_id_for(&repo);
     let definitions = d.setting_map(MANAGED_PROJECTS);
     let taken = d.projects.contains_key(&project_id)
@@ -3251,6 +3284,9 @@ pub fn create(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Decision, 
         ("updated_at", json!(stamp)),
     ] {
         project.insert(key.to_string(), value);
+    }
+    if let Some(access) = agent_access {
+        project.insert(AGENT_KORDLET_ACCESS_KEY.to_string(), json!(access));
     }
     if let Some(publication) = body.get("publication") {
         apply_publication(&d, &project_id, &mut project, publication)?;
@@ -3518,7 +3554,15 @@ pub fn update(ctx: &mut Ctx<'_>, project_id: &str, body: &Map<String, Value>) ->
     // How a finished task is published, and how long the next step may run (a step keeps the limit it was created
     // with), change nothing a running step uses.
     // IDEAS-01: nor do the idea settings, which reach the ideas and steps created after them.
-    const WHILE_BUSY: [&str; 4] = ["direct_push", "idempotency_key", "timeout_s", "implement_timeout_s"];
+    // AGENT-KORDLET-01: nor does the agents' Kordlet access: a running session keeps what it started with, and its
+    // tools check the project's current access on every call, so turning it off ends their use at once.
+    const WHILE_BUSY: [&str; 5] = [
+        "direct_push",
+        "idempotency_key",
+        "timeout_s",
+        "implement_timeout_s",
+        AGENT_KORDLET_ACCESS_KEY,
+    ];
     // NEW-TARGET-BRANCH-01: naming new merge branches only adds branches, as the idea settings only add settings.
     let settings =
         |k: &str| k == "publication" && body.get(k).is_some_and(|p| settings_only(p) || new_branches_only(p));
@@ -3600,6 +3644,12 @@ pub fn update(ctx: &mut Ctx<'_>, project_id: &str, body: &Map<String, Value>) ->
                 .ok_or_else(|| invalid("A step time limit is a whole number of seconds from 60 to 14400"))?;
             project.insert(key.to_string(), json!(seconds));
         }
+    }
+    if let Some(access) = body.get(AGENT_KORDLET_ACCESS_KEY) {
+        project.insert(
+            AGENT_KORDLET_ACCESS_KEY.to_string(),
+            json!(agent_access_choice(access)?),
+        );
     }
     if let Some(direct_push) = body.get("direct_push") {
         // Merge into enrolled non-default branches without a PR; the default branch always uses one.
@@ -5517,6 +5567,70 @@ mod command_tests {
             assert!(update(&mut world, json!({"timeout_s": bad})).is_err(), "{bad}");
         }
         assert_eq!(policy(&world)["timeout_s"], json!(5400));
+    }
+
+    // AGENT-KORDLET-01: a project's agents get no Kordlet tools until the owner says so; the owner chooses `read` or
+    // `read_message` on create or edit (also while the project has work), and any other value is refused and changes
+    // nothing. The listing always says which access the project has.
+    #[test]
+    fn an_owner_sets_a_projects_agent_kordlet_access_and_it_defaults_to_off() {
+        let mut world = world();
+        let created = create(&mut world, "npm test").expect("created");
+        let id = created["id"].as_str().expect("an id").to_string();
+        assert_eq!(created[AGENT_KORDLET_ACCESS_KEY], json!("off"));
+        let policy = |world: &World| {
+            config::effective_project(&world.view, &world.config, &id)
+                .expect("enrolled")
+                .to_v1()
+        };
+        assert_eq!(agent_kordlet_access(&policy(&world)), "off");
+        let update = |world: &mut World, body: Value| {
+            world.answer(Command::Project(Cmd::Update {
+                project_id: id.clone(),
+                body: obj(body),
+            }))
+        };
+        for access in ["read", "read_message", "off"] {
+            let updated = update(&mut world, json!({AGENT_KORDLET_ACCESS_KEY: access})).expect("updated");
+            assert_eq!(updated["project"][AGENT_KORDLET_ACCESS_KEY], json!(access));
+            assert_eq!(agent_kordlet_access(&policy(&world)), access);
+        }
+        for bad in [json!("write"), json!(true), json!(null), json!(["read"])] {
+            assert!(
+                update(&mut world, json!({AGENT_KORDLET_ACCESS_KEY: bad})).is_err(),
+                "{bad}"
+            );
+        }
+        assert_eq!(agent_kordlet_access(&policy(&world)), "off");
+        // A stored value this build does not know reads as off.
+        assert_eq!(
+            agent_kordlet_access(&json!({AGENT_KORDLET_ACCESS_KEY: "everything"})),
+            "off"
+        );
+        assert_eq!(agent_kordlet_access(&json!({})), "off");
+        // A create may name it too, and refuses a value it does not know.
+        let mut other = self::world();
+        let body = with_github_preview(
+            obj(
+                json!({"github_repo": "owner/repo", "worker_ids": ["one"], "test_command": "npm test",
+                "idempotency_key": "create-access", AGENT_KORDLET_ACCESS_KEY: "read_message"}),
+            ),
+            json!({"available": true, "github_repo": "owner/repo", "name": "repo", "default_branch": "main",
+                "branches": [{"name": "main", "protected": true}]}),
+        );
+        let made = other.answer(Command::Project(Cmd::Create { body })).expect("created");
+        assert_eq!(made["project"][AGENT_KORDLET_ACCESS_KEY], json!("read_message"));
+        let mut third = self::world();
+        let body = with_github_preview(
+            obj(
+                json!({"github_repo": "owner/repo", "worker_ids": ["one"], "test_command": "npm test",
+                "idempotency_key": "create-admin", AGENT_KORDLET_ACCESS_KEY: "admin"}),
+            ),
+            json!({"available": true, "github_repo": "owner/repo", "name": "repo", "default_branch": "main",
+                "branches": [{"name": "main", "protected": true}]}),
+        );
+        assert!(third.answer(Command::Project(Cmd::Create { body })).is_err());
+        assert_eq!(third.setting(MANAGED_PROJECTS), None);
     }
 
     #[test]

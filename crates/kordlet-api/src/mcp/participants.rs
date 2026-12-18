@@ -17,6 +17,11 @@
 //! memory. Every use checks the registrar again: a removed or narrowed brain, a revoked or removed worker, or a
 //! project the registrar no longer has ends or narrows its participants at once.
 //!
+//! **A card's agent** (AGENT-KORDLET-01). A worker registers a participant for the session of a step it runs
+//! (`job_id`): only a card's running plan, implementation or review whose project gives its agents Kordlet access. It
+//! is bound to that step, its card and its project, gets only the card agent's tools (`super::card_agent`), and lives
+//! only while the step runs on that worker with the project's access still on: every use checks both again.
+//!
 //! **Bounds.** At most 4096 live participants; an index record lists them with their registrars, and each
 //! registration deletes the records of those that expired. No one registrar can take the pool: a worker or brain holds
 //! at most 128 live participants, and all of them together at most 3072, so the owner always has room for its 1024.
@@ -74,7 +79,21 @@ pub struct Participant {
     pub card_id: Option<String>,
     pub created_us: i64,
     pub expires_us: i64,
+    /// AGENT-KORDLET-01: the card agent session it is, when a worker registered it for a running step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<Box<AgentBinding>>,
     token_sha256: String,
+}
+
+/// AGENT-KORDLET-01: what a card agent's participant is bound to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentBinding {
+    /// The running step whose session it serves.
+    pub job_id: String,
+    pub card_id: String,
+    pub project: String,
+    /// `read` or `read_message`: the step's, narrowed by the project's current access on every use.
+    pub access: String,
 }
 
 impl Participant {
@@ -90,9 +109,14 @@ impl Participant {
 
     /// The view a registrar or the owner is shown (never the token's hash).
     pub fn view(&self) -> Value {
-        json!({"id": self.id, "label": self.label, "machine": self.machine, "projects": self.projects,
+        let mut view = json!({"id": self.id, "label": self.label, "machine": self.machine, "projects": self.projects,
             "registered_by": self.registered_by, "card_id": self.card_id,
-            "created_us": self.created_us, "expires_us": self.expires_us})
+            "created_us": self.created_us, "expires_us": self.expires_us});
+        if let Some(agent) = &self.agent {
+            view["agent"] = json!({"job_id": agent.job_id, "card_id": agent.card_id, "project": agent.project,
+                "access": agent.access});
+        }
+        view
     }
 }
 
@@ -112,6 +136,9 @@ pub struct Registration {
     pub card_id: Option<String>,
     #[serde(default)]
     pub ttl_s: Option<i64>,
+    /// AGENT-KORDLET-01: the running step whose card agent session this is (a worker registrar only).
+    #[serde(default)]
+    pub job_id: Option<String>,
 }
 
 /// One entry of the index: a participant's id, when it expires and its registrar.
@@ -210,6 +237,24 @@ pub async fn register(
     r: Registration,
 ) -> Result<(Participant, String), V2Error> {
     let (by, allowed, fixed_machine) = grantable(state, registrar)?;
+    // AGENT-KORDLET-01: a card agent's participant holds the step's project and card alone.
+    let agent = match &r.job_id {
+        None => None,
+        Some(job_id) => Some(Box::new(agent_binding(state, registrar, job_id, &allowed)?)),
+    };
+    let r = match &agent {
+        Some(binding) => {
+            if r.card_id.as_ref().is_some_and(|c| *c != binding.card_id) {
+                return Err(bad("card_id must be the card of the step"));
+            }
+            Registration {
+                projects: Some(vec![binding.project.clone()]),
+                card_id: Some(binding.card_id.clone()),
+                ..r
+            }
+        }
+        None => r,
+    };
     let label = r.label.trim().to_string();
     if !(1..=80).contains(&label.chars().count()) || !crate::mcp::tools_v1::printable(&label) {
         return Err(bad("label must be 1–80 printable characters"));
@@ -262,11 +307,18 @@ pub async fn register(
         card_id: r.card_id,
         created_us: now,
         expires_us: now + ttl * 1_000_000,
+        agent,
         token_sha256: token_hash(&token),
     };
     let value = serde_json::to_value(&participant).map_err(|_| ApiError::Internal)?;
     let expires = participant.expires_us;
     let by = participant.registered_by.clone();
+    // AGENT-KORDLET-01: a worker registering a card agent first gives back the room of its card agents whose step
+    // ended, which can no longer be used, so its sessions never run out of room before their tokens expire.
+    let prune = match (&participant.agent, by.strip_prefix("worker:")) {
+        (Some(_), Some(worker)) => Some((state.controller.live(), state.controller.config(), worker.to_string())),
+        _ => None,
+    };
     let stored = state
         .journal
         .writer()
@@ -275,6 +327,26 @@ pub async fn register(
                 read_index(tx)?.into_iter().partition(|(_, until, _)| *until > now);
             for (gone, _, _) in dead {
                 forget(tx, &gone)?;
+            }
+            if let Some((view, config, worker)) = &prune {
+                let mut kept = Vec::with_capacity(live.len());
+                for entry in live {
+                    let job = match entry.2 == by {
+                        true => tx
+                            .volatile(KIND, &entry.0, RECORD)?
+                            .and_then(|r| r.pointer("/agent/job_id").and_then(Value::as_str).map(str::to_string)),
+                        false => None,
+                    };
+                    let ended = job.is_some_and(|job| {
+                        kordlet_domain::agent_messages::sender(&**view, &config.domain, &job, Some(worker)).is_err()
+                    });
+                    if ended {
+                        forget(tx, &entry.0)?;
+                    } else {
+                        kept.push(entry);
+                    }
+                }
+                live = kept;
             }
             let refused = no_room(&live, &by);
             if refused.is_none() {
@@ -290,6 +362,51 @@ pub async fn register(
         return Err(V2Error::coded(ApiError::RateLimited(text), "too_many_participants"));
     }
     Ok((participant, token))
+}
+
+/// AGENT-KORDLET-01: the binding of a card agent's participant for step `job_id`, which `registrar` (a worker) runs
+/// now: a card's plan, implementation or review queued with Kordlet access that the project still gives.
+fn agent_binding(
+    state: &AppState,
+    registrar: &Identity,
+    job_id: &str,
+    allowed: &[String],
+) -> Result<AgentBinding, V2Error> {
+    let worker = match (&registrar.role, registrar.name.as_deref()) {
+        (Role::Worker, Some(name)) => name,
+        _ => {
+            return Err(ApiError::Forbidden("Only the worker running a step registers its card agent".into()).into());
+        }
+    };
+    let live = state.controller.live();
+    let config = state.controller.config();
+    let sender = kordlet_domain::agent_messages::sender(&*live, &config.domain, job_id, Some(worker))
+        .map_err(|e| V2Error::coded(ApiError::from(e), "agent_access_refused"))?;
+    if !allowed.contains(&sender.project) {
+        return Err(ApiError::Forbidden(format!("Project {} is outside the registrar's scope", sender.project)).into());
+    }
+    Ok(AgentBinding {
+        job_id: job_id.to_string(),
+        card_id: sender.card_id,
+        project: sender.project,
+        access: sender.access.to_string(),
+    })
+}
+
+/// AGENT-KORDLET-01: a card agent's binding as it holds now (its step still running on its worker, the project's
+/// access still on, narrowed to it), or `None` when the session may no longer use Kordlet's tools.
+fn agent_now(state: &AppState, p: &Participant, binding: &AgentBinding) -> Option<AgentBinding> {
+    let worker = p.registered_by.strip_prefix("worker:")?;
+    let live = state.controller.live();
+    let config = state.controller.config();
+    let sender = kordlet_domain::agent_messages::sender(&*live, &config.domain, &binding.job_id, Some(worker)).ok()?;
+    if sender.card_id != binding.card_id || sender.project != binding.project {
+        return None;
+    }
+    Some(AgentBinding {
+        access: kordlet_domain::agent_messages::narrower(&binding.access, sender.access).to_string(),
+        ..binding.clone()
+    })
 }
 
 /// Deletes participant `id` (a session that ends takes its own participant with it).
@@ -404,6 +521,12 @@ pub async fn load(state: &AppState, id: &str) -> Result<Option<Participant>, Api
     if p.projects.is_empty() {
         return Ok(None);
     }
+    if let Some(binding) = p.agent.clone() {
+        match agent_now(state, &p, &binding) {
+            Some(now) if now.access != "off" => p.agent = Some(Box::new(now)),
+            _ => return Ok(None),
+        }
+    }
     Ok(Some(p))
 }
 
@@ -438,10 +561,12 @@ async fn post_participant(
     let registration: Registration =
         serde_json::from_slice(&body).map_err(|_| bad("The body does not match the request schema"))?;
     let (participant, token) = register(&state, &registrar, registration).await?;
-    Ok(json_reply(
-        StatusCode::CREATED,
-        &json!({"participant": participant.view(), "token": token}),
-    ))
+    let mut answer = json!({"participant": participant.view(), "token": token});
+    // AGENT-KORDLET-01: a card agent's session starts knowing how many messages wait for its card.
+    if let Some(agent) = &participant.agent {
+        answer["unread"] = json!(super::card_agent::unread_count(&state, &agent.card_id).await?);
+    }
+    Ok(json_reply(StatusCode::CREATED, &answer))
 }
 
 /// Registration point: the projections this module contributes.

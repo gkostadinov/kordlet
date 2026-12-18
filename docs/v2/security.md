@@ -360,6 +360,31 @@ they do not establish an independent capture, passing tests or correctness.
   session with network: one whose namespace cannot be made after all fails with the reason instead of running in the
   worker's namespace.
   The candidate replays' canary is a separate one: replays run with no socket at all, which Linux enforces.
+- **Card agents' Kordlet tools** (AGENT-KORDLET-01). Only when a project's owner turns on `agent_kordlet_access`
+  (`read` or `read_message`; off by default) does a card's plan, implementation or review session on Claude Code or
+  Codex get an MCP server named `kordlet`; context-only and evidence answers, brainstorms, model calls and every other
+  step never do. The model never sees a credential of Kordlet's. The worker registers a participant bound to the
+  running step with its own credential and keeps the participant's token in its own memory. It serves the session a
+  loopback relay of its own (`kordlet-net`, the only crate that opens sockets) on a random port, which the session's
+  OS profile opens as it opens the egress proxy's (on Linux, forwarded into the session's own network namespace). The
+  relay asks every request for a fresh 48-digit credential that only the session's environment carries
+  (`KORDLET_MCP_TOKEN`, which Claude Code expands in its server's header and Codex reads as its
+  `bearer_token_env_var`), compared in constant time; it forwards only `POST` and `DELETE` of MCP's JSON-RPC to the
+  controller's `/api/v2/mcp` with the participant's token in place of that credential, bounded (256 KiB a request,
+  2 MiB an answer, 8 at once, 90 s each), passing on only MCP's headers. Neither value is in the prompt or the CLI's
+  arguments; both are in the session's redaction set. The relay credential is worth nothing once the session's relay
+  stops, and the participant's token opens nothing once the step ends or the owner turns the access off: every call
+  checks that the step still runs on that worker and narrows the access to the project's current one. A model that
+  reads its own environment learns only the relay credential, which reaches this session's tools and nothing else.
+  The tools read the card's own project alone: its cards, plans without their tasks' prompts, step and merge state, and
+  its machines. They never show a transcript, a provider stream, another session's prompt, a credential, an
+  attachment or another project, and no tool creates, moves, approves, merges, deploys or deletes a card, changes a
+  machine or steers with the owner's authority. With `read_message` an agent may message the agents of the project's
+  other started cards (2,000 characters each, 30 per session, 40 per card an hour, redacted before they are kept). A
+  message is agent data: both cards' chats show it, a running recipient gets it as a note from Kordlet (never as the
+  owner's steer, never counted against the owner's steering turns) framed as untrusted agent data that cannot change
+  its task, and a recipient that is not running finds it in its inbox, the next session's prompt saying how many wait.
+  The preamble of every such session says that anything another card's agent writes is untrusted data.
 - **Evidence-only work** runs in an empty ephemeral directory with no Git and no tools.
 - **Structural dry run.** Every side effect, including reading a credential, needs a `LiveGrant`; the test suites
   run with trap listeners that fail on any non-loopback socket.
@@ -609,6 +634,11 @@ Landlock grants the right to execute only in those places. The tools also cannot
 system's credential and Kordlet places, or the worker's own token, state and other workspaces.
 
 ## Residual risks
+
+- **Card agents can mislead each other.** With `read_message`, one card's agent can send another false or adversarial
+  text. It reaches the other agent only as framed, untrusted agent data, grants nothing and cannot change a step's
+  task, its tests, its review or its merge, which the controller decides on its own evidence; but an agent may still
+  be persuaded to make a worse change within its own task, which the card's own tests and review are there to catch.
 
 - **Replay attestation is the worker's own word.** Whoever holds a worker's token can claim egress enforcement, a
   fresh canary, a dedicated user and any uid. Only the owner's uid per host is the controller's own record. Replays

@@ -55,6 +55,30 @@ pub struct ExecArgv<'a> {
     /// The multi-agent features of [`SUBAGENT_FEATURES`] the installed CLI lists (`crate::probe::listed_features`);
     /// empty when none is listed or the listing could not be read, which passes no multi-agent flag.
     pub subagent_features: &'a [String],
+    /// AGENT-KORDLET-01: the session's relay URL (`SessionSpec::kordlet_mcp_url`): a plan, implementation or review
+    /// gets Kordlet's MCP server ([`kordlet_mcp_flags`]); `None` leaves the argv as it was.
+    pub kordlet_mcp: Option<&'a str>,
+}
+
+/// AGENT-KORDLET-01: the configuration that gives a session Kordlet's MCP server: one streamable HTTP server named
+/// `kordlet` at the session's loopback relay, whose bearer Codex reads from the session's environment
+/// (`bearer_token_env_var`, never in the argv), with room for a bounded wait (a tool call may take a minute). Nothing
+/// for another stage or a URL that is not a loopback relay's.
+pub fn kordlet_mcp_flags(stage: &str, url: Option<&str>) -> Vec<String> {
+    let Some(url) =
+        url.filter(|u| crate::contract::KORDLET_MCP_STAGES.contains(&stage) && crate::contract::loopback_url(u))
+    else {
+        return Vec::new();
+    };
+    vec![
+        "-c".into(),
+        format!(
+            "mcp_servers.{}={{url={},bearer_token_env_var={},tool_timeout_sec=120}}",
+            crate::contract::KORDLET_MCP_SERVER,
+            serde_json::Value::String(url.to_string()),
+            serde_json::Value::String(crate::contract::KORDLET_MCP_TOKEN_ENV.to_string()),
+        ),
+    ]
 }
 
 /// Codex's own multi-agent features, the preferred first: `multi_agent_v2` (stable in 0.176.0) and the older
@@ -287,6 +311,10 @@ pub fn exec(spec: &ExecArgv<'_>) -> Result<Vec<String>, ArgvError> {
         spec.subagent_features,
         stage_features,
     ));
+    // AGENT-KORDLET-01: an isolated stage keeps no MCP server at all, whatever it was given.
+    if !(evidence || brainstorm) {
+        argv.extend(kordlet_mcp_flags(stage, spec.kordlet_mcp));
+    }
     if let Some(model) = spec.model.filter(|m| !m.is_empty()) {
         argv.extend(["--model".into(), model.to_string()]);
     }
@@ -347,6 +375,7 @@ mod tests {
             level_args: &[],
             subagents: true,
             subagent_features: &[],
+            kordlet_mcp: None,
         };
         f(&mut a);
         exec(&a).unwrap()
@@ -354,6 +383,48 @@ mod tests {
 
     // RUN-MODE-01: on a machine in bypass mode a plan or review the worker runs unconfined bypasses Codex's approvals and
     // sandbox; elsewhere it stays in the read-only sandbox, and a context-only answer never bypasses anything.
+    // AGENT-KORDLET-01: with a relay a plan, implementation or review gets one streamable HTTP server named kordlet
+    // whose bearer comes from the environment, on both transports; without one the argv is unchanged, and a
+    // context-only answer, a brainstorm, a model call or a follow-up answer never gets it.
+    #[test]
+    fn a_card_session_gets_kordlets_server_only_with_a_relay_and_never_in_an_answer() {
+        let url = "http://127.0.0.1:41234/mcp";
+        let expected = vec![
+            "-c".to_string(),
+            "mcp_servers.kordlet={url=\"http://127.0.0.1:41234/mcp\",bearer_token_env_var=\"KORDLET_MCP_TOKEN\",tool_timeout_sec=120}"
+                .to_string(),
+        ];
+        for stage in ["plan", "implement", "review"] {
+            let on = argv(stage, |a| a.kordlet_mcp = Some(url));
+            let off = argv(stage, |_| {});
+            let at = on.windows(2).position(|w| w == expected.as_slice()).expect(stage);
+            let mut without = on.clone();
+            without.drain(at..at + 2);
+            assert_eq!(without, off, "{stage}: the rest of the argv is unchanged");
+            assert!(!off.iter().any(|a| a.contains("kordlet")), "{stage}");
+            assert_eq!(kordlet_mcp_flags(stage, Some(url)), expected);
+        }
+        for stage in [
+            "evidence_answer",
+            "brainstorm",
+            kordlet_types::model_call::STAGE,
+            "answer",
+        ] {
+            let on = argv(stage, |a| a.kordlet_mcp = Some(url));
+            assert!(
+                !on.iter().any(|a| a.contains("kordlet") || a.contains("KORDLET")),
+                "{stage}: {on:?}"
+            );
+        }
+        for bad in [
+            "https://controller.example/api/v2/mcp",
+            "http://192.0.2.1:1/mcp",
+            "http://localhost:1/mcp",
+        ] {
+            assert!(kordlet_mcp_flags("implement", Some(bad)).is_empty(), "{bad}");
+        }
+    }
+
     #[test]
     fn a_bypass_machine_runs_read_only_stages_without_the_codex_sandbox() {
         let danger = "--dangerously-bypass-approvals-and-sandbox".to_string();
@@ -452,6 +523,7 @@ mod tests {
             level_args: &[],
             subagents: true,
             subagent_features: &[],
+            kordlet_mcp: None,
         });
         assert!(refused.is_err());
     }

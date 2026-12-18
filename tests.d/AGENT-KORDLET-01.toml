@@ -1,0 +1,11 @@
+# Rust tests added by work package AGENT-KORDLET-01 (a project's card agents get Kordlet's own read tools, and with messaging talk with the agents of the project's other cards, through a worker-side loopback relay that never shows the model a credential of Kordlet's), per crate; counted on every Unix platform.
+package = "AGENT-KORDLET-01"
+
+[added]
+kordlet-api = 5
+kordlet-compat-v1 = 1
+kordlet-domain = 6
+kordlet-exec = 2
+kordlet-net = 2
+kordlet-proc = 1
+kordlet-worker = 6

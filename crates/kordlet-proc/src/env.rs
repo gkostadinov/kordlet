@@ -374,6 +374,12 @@ pub struct JobVars {
 /// build ends its turn waiting for a notification no one delivers, so the session ends with no result.
 pub const CLI_SETTING_NAMES: &[&str] = &["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "BASH_MAX_TIMEOUT_MS"];
 
+/// AGENT-KORDLET-01: the variable that carries a session's credential for its own loopback relay of Kordlet's tools
+/// ([`JobVars::with_mcp_token`]). The CLI sends it to that relay alone (Claude Code expands it in its MCP server's
+/// header, Codex reads it as the server's `bearer_token_env_var`); it is worth nothing anywhere else and dies with the
+/// session's relay.
+pub const MCP_TOKEN_NAME: &str = "KORDLET_MCP_TOKEN";
+
 /// The variables that name a session's temporary directory: the POSIX and Windows ones, and Claude Code's own
 /// temporary root (it reads `CLAUDE_CODE_TMPDIR`, else `/tmp`, never `TMPDIR`).
 pub const TEMP_NAMES: &[&str] = &["TMPDIR", "TMP", "TEMP", "CLAUDE_CODE_TMPDIR"];
@@ -468,6 +474,17 @@ impl JobVars {
         }
         self.cli_settings.retain(|(n, _)| n != name);
         self.cli_settings.push((name.to_string(), value.to_string()));
+        Ok(self)
+    }
+
+    /// These variables with [`MCP_TOKEN_NAME`] set to the session's relay credential, set last like a CLI setting: 32 to
+    /// 128 ASCII letters and digits; anything else is refused.
+    pub fn with_mcp_token(mut self, token: &str) -> Result<Self, JobEnvError> {
+        if !(32..=128).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(JobEnvError::InvalidMetadata);
+        }
+        self.cli_settings.retain(|(n, _)| n != MCP_TOKEN_NAME);
+        self.cli_settings.push((MCP_TOKEN_NAME.to_string(), token.to_string()));
         Ok(self)
     }
 
@@ -656,6 +673,37 @@ mod tests {
         let plain = build_env(&EnvSpec::InheritStripped, service(), &JobVars::default());
         assert_eq!(value(&plain, "KORDLET_TEST_INHERITED").as_deref(), Some("preserved"));
         assert!(value(&plain, "KORDLET_JOB_ID").is_none());
+    }
+
+    // AGENT-KORDLET-01: a session's relay credential reaches its child under its one name, over anything the worker's
+    // own environment held; a value that is not a plain token is refused.
+    #[test]
+    fn a_relay_credential_reaches_the_child_and_nothing_else_is_taken() {
+        let token = "ab".repeat(24);
+        let job = JobVars::default().with_mcp_token(&token).unwrap();
+        let mut worker = service();
+        worker.push((MCP_TOKEN_NAME.into(), "stale".into()));
+        let env = build_env(
+            &EnvSpec::InheritStripped.with_job(job.clone()),
+            worker,
+            &JobVars::default(),
+        );
+        assert_eq!(value(&env, MCP_TOKEN_NAME), Some(token.clone()));
+        // Set again, the newer value replaces the older.
+        let again = job.with_mcp_token(&"cd".repeat(24)).unwrap();
+        assert_eq!(again.cli_settings, vec![(MCP_TOKEN_NAME.to_string(), "cd".repeat(24))]);
+        for bad in [
+            "short",
+            "x y".repeat(20).as_str(),
+            "a\n".repeat(20).as_str(),
+            &"a".repeat(129),
+        ] {
+            assert_eq!(
+                JobVars::default().with_mcp_token(bad),
+                Err(JobEnvError::InvalidMetadata),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

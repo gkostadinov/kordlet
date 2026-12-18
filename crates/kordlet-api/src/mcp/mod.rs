@@ -1,5 +1,6 @@
 //! Mcp modules.
 
+pub mod card_agent;
 pub mod participants;
 pub mod server;
 pub mod tools_v1;
@@ -12,6 +13,7 @@ pub fn routes() -> axum::Router<crate::state::AppState> {
         .merge(tools_v1::routes())
         .merge(tools_v2::routes())
         .merge(participants::routes())
+        .merge(card_agent::routes())
 }
 
 /// Registration point: collects the projections of every module in this directory.
@@ -21,6 +23,7 @@ pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     all.extend(tools_v1::projection());
     all.extend(tools_v2::projection());
     all.extend(participants::projection());
+    all.extend(card_agent::projection());
     all
 }
 
@@ -31,5 +34,6 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
     all.extend(tools_v1::async_projection());
     all.extend(tools_v2::async_projection());
     all.extend(participants::async_projection());
+    all.extend(card_agent::async_projection());
     all
 }
