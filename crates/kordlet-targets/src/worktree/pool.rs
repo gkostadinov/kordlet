@@ -489,6 +489,15 @@ impl Workspace {
             .ok_or_else(|| checkout_failed("The warm worktree no longer leads to the project's mirror"))?;
         self.git
             .run_pinned(&pinned, &["switch", "-q", "-C", &branch], GIT_TIMEOUT)?;
+        // WARM-BUILD-01: a card worktree (an implementation's or a read-only agent stage's) starts its first build
+        // from a finished card worktree's build output, never a gate checkout (the trusted Test's).
+        if job.stage == IMPLEMENT || is_agent_stage(Some(&job.stage)) {
+            let seeded = super::seed::seed_builds(&warm_root.join("cards"), &path, &holder);
+            if !seeded.is_empty() {
+                let seeded: Vec<String> = seeded.iter().map(|p| p.display().to_string()).collect();
+                tracing::info!(target: "kordlet::worktree", %project, path = %path.display(), ?seeded, "the worktree's build directories were seeded from a finished card worktree");
+            }
+        }
         let now = kordlet_proc::clock::wall_us().0 as f64 / 1e6;
         self.registry
             .record(WARM_WORKTREES, &path, |e| {

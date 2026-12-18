@@ -1,0 +1,6 @@
+# A new card worktree starts its first build from a finished card worktree's build output, cloned copy-on-write, with
+# its own crates stamped so they rebuild from its own sources.
+package = "WARM-BUILD-01"
+
+[added]
+kordlet-targets = 4

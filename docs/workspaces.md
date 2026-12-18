@@ -89,3 +89,18 @@ test/deploy/merge logical argv must still exactly match local enrollment. Receip
 paths unnecessary in the controller's command evidence. Adapter scripts should
 use absolute local paths and read trusted worker context from their environment.
 This avoids fragile relative paths when source worktrees move.
+
+## Warm build output for new card worktrees
+
+Each card of a project builds in its own worktree. When a card's worktree is
+taken (an implementation, or a read-only agent stage such as a review), each
+Cargo build directory it lacks (`target` beside a `Cargo.toml`, at most three
+levels down) is cloned from the newest finished card worktree of the same
+project that has it. The clone is copy-on-write only (APFS clonefile, a
+reflink); on a filesystem that would copy instead nothing is seeded. A donor is
+used only while its lock is free, and the lock is held for the clone. Every file
+of the receiving crate's directories is then stamped with the time of the seed,
+so Cargo rebuilds that worktree's own crates from its own sources and reuses only
+dependency builds, whose sources live outside the worktree. Gate checkouts (the
+trusted Test) are never seeded. Seeding never fails a checkout; the worker log
+names what was seeded.

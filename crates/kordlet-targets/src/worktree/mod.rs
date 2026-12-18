@@ -11,5 +11,6 @@ pub mod mirror;
 pub mod pool;
 pub mod registry;
 pub mod retention;
+pub mod seed;
 pub mod sync;
 pub mod wtlock;
