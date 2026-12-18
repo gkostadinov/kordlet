@@ -736,8 +736,8 @@ pub const HOLD_LIMIT_S: f64 = 90.0 * 60.0;
 /// (a publisher that restarts, a lease that just expired).
 const LEASE_GRACE_US: i64 = 10 * 60 * TsUs::SECOND;
 
-/// The statuses in which a destination update is on its way to its merge by itself. `planned`, `implemented` and
-/// `tested` rest for the owner unless the card is on autopilot ([`update_going`]); a run whose merge succeeded is no
+/// The statuses in which a destination update is on its way to its merge by itself. `planned`, `implemented`,
+/// `tested` and `verified` rest for the owner unless the card is on autopilot ([`update_going`]); a run whose merge succeeded is no
 /// longer in flight, whatever its status (`deploying`).
 const GOING: [&str; 7] = [
     "planning",
@@ -892,7 +892,9 @@ fn update_going(here: &Here<'_>, run: &Value) -> bool {
     }
     match gs(run, "status") {
         Some("parked") => !crate::ideas::waits_on_owner(here.view, id),
-        Some("planned" | "implemented" | "tested") => on_autopilot(here.view, run),
+        // `verified`: the review passed and the merge is about to be queued (in the next decision): an update on
+        // autopilot between its review and its merge still holds the branch.
+        Some("planned" | "implemented" | "tested" | "verified") => on_autopilot(here.view, run),
         Some(status) => GOING.contains(&status),
         None => false,
     }
@@ -2962,24 +2964,27 @@ mod tests {
         );
         stop_on(&mut world, "run-root", "job-merge", E);
         assert_eq!(queue(&world), ["run-root"]);
-        // An update resting in Tested holds the branch only while its card is on autopilot.
-        let mut world = World::new();
-        publisher(&mut world);
-        stop_on(&mut world, "run-root", "job-merge", E);
-        let (update_id, _) = active_update(&world, "run-root").expect("started");
-        for job in world.steps(&update_id) {
-            world.patch("step", job["id"].as_str().unwrap(), json!({"status": "succeeded"}));
+        // An update resting in Tested, or Verified between its review and its merge, holds the branch only while its
+        // card is on autopilot.
+        for resting in ["tested", "verified"] {
+            let mut world = World::new();
+            publisher(&mut world);
+            stop_on(&mut world, "run-root", "job-merge", E);
+            let (update_id, _) = active_update(&world, "run-root").expect("started");
+            for job in world.steps(&update_id) {
+                world.patch("step", job["id"].as_str().unwrap(), json!({"status": "succeeded"}));
+            }
+            world.patch("run", &update_id, json!({"status": resting}));
+            let card_id = world.run(&update_id)["card_id"].as_str().unwrap().to_string();
+            world.patch("card", &card_id, json!({"autopilot": true}));
+            other_task(&mut world, "c", "Third task", "failed");
+            stop_on(&mut world, "run-c", "job-c-merge", E);
+            assert_eq!(queue(&world), ["run-c"], "on autopilot it moves on by itself");
+            world.patch("card", &card_id, json!({"autopilot": false}));
+            tick(&mut world);
+            assert!(queue(&world).is_empty(), "resting for the owner, it holds nothing");
+            assert!(active_update(&world, "run-c").is_some());
         }
-        world.patch("run", &update_id, json!({"status": "tested"}));
-        let card_id = world.run(&update_id)["card_id"].as_str().unwrap().to_string();
-        world.patch("card", &card_id, json!({"autopilot": true}));
-        other_task(&mut world, "c", "Third task", "failed");
-        stop_on(&mut world, "run-c", "job-c-merge", E);
-        assert_eq!(queue(&world), ["run-c"], "on autopilot it moves on by itself");
-        world.patch("card", &card_id, json!({"autopilot": false}));
-        tick(&mut world);
-        assert!(queue(&world).is_empty(), "resting for the owner, it holds nothing");
-        assert!(active_update(&world, "run-c").is_some());
         // A run whose merge succeeded and now deploys is no longer in flight.
         let mut world = World::new();
         publisher(&mut world);
